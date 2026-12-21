@@ -958,10 +958,11 @@ describe('fidelity fixes and sweep', () => {
         }
         issues { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id } }
         pullRequest(number: ${pr.number}) {
-          id number title body state isDraft merged mergeable mergeStateStatus headRefName baseRefName
+          id number title body state isDraft merged mergeable mergeStateStatus reviewDecision headRefName baseRefName
           files { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { path additions deletions changeType } }
           comments { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id } }
           labels { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id name color description } }
+          reviews { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id body state author { login } submittedAt } }
           url createdAt updatedAt author { login } additions deletions changedFiles repository { name } mergedAt
         }
         pullRequests { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id } }
@@ -983,6 +984,8 @@ describe('fidelity fixes and sweep', () => {
     assert.equal(m4b.errors, undefined, JSON.stringify(m4b.errors));
     const m4c = await gql(url, `mutation { markPullRequestReadyForReview(input: { pullRequestId: "${pr.node_id}" }) { pullRequest { id isDraft } clientMutationId } }`);
     assert.equal(m4c.errors, undefined, JSON.stringify(m4c.errors));
+    const m4d = await gql(url, `mutation { addPullRequestReview(input: { pullRequestId: "${pr.node_id}", event: APPROVE, body: "lgtm" }) { pullRequestReview { id state } clientMutationId } }`);
+    assert.equal(m4d.errors, undefined, JSON.stringify(m4d.errors));
     const m5 = await gql(url, `mutation { mergePullRequest(input: { pullRequestId: "${pr.node_id}" }) { pullRequest { id } clientMutationId } }`);
     assert.equal(m5.errors, undefined, JSON.stringify(m5.errors));
   });
@@ -1204,6 +1207,152 @@ describe('fidelity fixes and sweep', () => {
     const evs = (await (await fetch(`${url}/__sandbox/events?type=pull_request`)).json()).events;
     assert.ok(evs.some((e) => e.action === 'ready_for_review' && e.payload.number === pr.number));
     assert.ok(evs.some((e) => e.action === 'converted_to_draft' && e.payload.number === pr.number));
+  });
+
+  it('supports PR reviews, inline comments with replies, dismissals, reviewDecision, MCP parity, events, and snapshot round-trip', async () => {
+    const url = server.baseUrl;
+    await fetch(`${url}/__sandbox/reset`, { method: 'POST' });
+    await fetch(`${url}/api/v3/user/repos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'review-demo' }),
+    });
+    const base = `${url}/api/v3/repos/viewer/review-demo`;
+
+    const init = await putFile(base, 'app.js', 'const a = 1;\nconst b = 2;\n', 'init');
+    await createBranch(base, 'feat', init.commit.sha);
+    await putFile(base, 'new.js', 'line1\nline2\nline3\n', 'add new.js', 'feat');
+
+    const pr = await (await fetch(`${base}/pulls`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Review PR', head: 'feat', base: 'main' }),
+    })).json();
+
+    const getDecision = async () => {
+      const g = await gql(url, `{
+        repository(owner: "viewer", name: "review-demo") {
+          pullRequest(number: ${pr.number}) {
+            reviewDecision
+            reviews { totalCount nodes { id state body author { login } } }
+          }
+        }
+      }`);
+      assert.equal(g.errors, undefined, JSON.stringify(g.errors));
+      return g.data.repository.pullRequest;
+    };
+
+    // Initially null decision.
+    assert.equal((await getDecision()).reviewDecision, null);
+
+    // Invalid review event -> 422.
+    assert.equal((await fetch(`${base}/pulls/${pr.number}/reviews`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ event: 'INVALID' }),
+    })).status, 422);
+
+    // Verify changed file from diff to anchor inline comment on real line.
+    const diffFiles = await (await fetch(`${base}/pulls/${pr.number}/files`)).json();
+    assert.equal(diffFiles[0].filename, 'new.js');
+
+    // Submit REQUEST_CHANGES with inline comment anchored to new.js:2 RIGHT.
+    const r1Res = await fetch(`${base}/pulls/${pr.number}/reviews`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        event: 'REQUEST_CHANGES',
+        body: 'Please rename line 2',
+        author: 'alice',
+        comments: [{ path: 'new.js', line: 2, position: 2, side: 'RIGHT', body: 'rename this var' }],
+      }),
+    });
+    assert.equal(r1Res.status, 200);
+    const r1 = await r1Res.json();
+    assert.equal(r1.state, 'CHANGES_REQUESTED');
+    assert.equal((await getDecision()).reviewDecision, 'CHANGES_REQUESTED');
+
+    // GET single review.
+    const r1Get = await (await fetch(`${base}/pulls/${pr.number}/reviews/${r1.id}`)).json();
+    assert.equal(r1Get.id, r1.id);
+    assert.equal(r1Get.user.login, 'alice');
+
+    // Inline comment listed with path/line/side/position; reply via POST /comments with in_reply_to.
+    const comments1 = await (await fetch(`${base}/pulls/${pr.number}/comments`)).json();
+    assert.equal(comments1.length, 1);
+    assert.equal(comments1[0].path, 'new.js');
+    assert.equal(comments1[0].line, 2);
+    assert.equal(comments1[0].position, 2);
+    assert.equal(comments1[0].side, 'RIGHT');
+
+    const replyRes = await fetch(`${base}/pulls/${pr.number}/comments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ body: 'Done!', in_reply_to: comments1[0].id }),
+    });
+    assert.equal(replyRes.status, 201);
+    const reply = await replyRes.json();
+    assert.equal(reply.in_reply_to_id, comments1[0].id);
+    assert.equal(reply.path, 'new.js');
+    assert.equal(reply.line, 2);
+
+    // Same reviewer APPROVEs -> latest non-dismissed wins.
+    const r2 = await (await fetch(`${base}/pulls/${pr.number}/reviews`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ event: 'APPROVE', body: 'Looks good now', author: 'alice' }),
+    })).json();
+    assert.equal(r2.state, 'APPROVED');
+    assert.equal((await getDecision()).reviewDecision, 'APPROVED');
+
+    // COMMENT review does not overwrite APPROVED.
+    const mcpComment = await mcpCall(url, 'create_review', {
+      repo: 'viewer/review-demo',
+      pull_number: pr.number,
+      event: 'COMMENT',
+      body: 'Minor nit',
+      author: 'alice',
+    });
+    assert.equal(mcpComment.isError, false);
+    assert.equal(mcpComment.structuredContent.state, 'COMMENTED');
+    assert.equal((await getDecision()).reviewDecision, 'APPROVED');
+
+    // MCP list_reviews parity with REST.
+    const mcpList = await mcpCall(url, 'list_reviews', { repo: 'viewer/review-demo', pull_number: pr.number });
+    assert.equal(mcpList.isError, false);
+    const restList = await (await fetch(`${base}/pulls/${pr.number}/reviews`)).json();
+    assert.deepEqual(mcpList.structuredContent.map((r) => r.id), restList.map((r) => r.id));
+
+    // Dismiss latest approval -> alice falls back to prior CHANGES_REQUESTED.
+    const dismissRes = await fetch(`${base}/pulls/${pr.number}/reviews/${r2.id}/dismissals`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'Re-review needed' }),
+    });
+    assert.equal(dismissRes.status, 200);
+    const dismissed = await dismissRes.json();
+    assert.equal(dismissed.state, 'DISMISSED');
+    assert.equal(dismissed.dismissal_message, 'Re-review needed');
+    assert.equal((await getDecision()).reviewDecision, 'CHANGES_REQUESTED');
+
+    // Events emitted.
+    const revEvs = (await (await fetch(`${url}/__sandbox/events?type=pull_request_review`)).json()).events;
+    assert.ok(revEvs.some((e) => e.action === 'submitted' && e.payload.state === 'CHANGES_REQUESTED'));
+    assert.ok(revEvs.some((e) => e.action === 'submitted' && e.payload.state === 'APPROVED'));
+    assert.ok(revEvs.some((e) => e.action === 'dismissed' && e.payload.id === r2.id));
+    const rcEvs = (await (await fetch(`${url}/__sandbox/events?type=pull_request_review_comment`)).json()).events;
+    assert.equal(rcEvs.length, 2);
+
+    // Snapshot round-trip preserves reviews and inline comments byte-identically.
+    const snap1 = await (await fetch(`${url}/__sandbox/snapshot`)).text();
+    await fetch(`${url}/__sandbox/reset`, { method: 'POST' });
+    assert.equal((await fetch(`${url}/__sandbox/snapshot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: snap1,
+    })).status, 200);
+    assert.equal(await (await fetch(`${url}/__sandbox/snapshot`)).text(), snap1);
+    assert.equal((await (await fetch(`${base}/pulls/${pr.number}/comments`)).json()).length, 2);
   });
 });
 

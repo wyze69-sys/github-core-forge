@@ -3,7 +3,7 @@
 // X-GitHub-Request-Id header; errors are JSON with a string message, never HTML.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { CHECK_CONCLUSIONS, CHECK_STATUSES, Store, nodeId, type CheckConclusion, type CheckRunRec, type CheckStatus, type PullRec, type RepoRec } from './store.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, Store, nodeId, type CheckConclusion, type CheckRunRec, type CheckStatus, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState } from './store.ts';
 import {
   blobAtPath, branchRef, buildTreeFromFiles, commitTree, commitsExclusive, emptyTreeSha, ident,
   isAncestor, listFiles, mergeBase, parseCommit, parseTree, readObject, reachableCommits,
@@ -1197,6 +1197,87 @@ async function routePulls(
     return true;
   }
 
+  // /pulls/{n}/reviews — list and submit PR reviews.
+  if (parts.length === 6 && parts[5] === 'reviews') {
+    if (method === 'GET') {
+      const reviews = [...repo.reviews.values()]
+        .filter((r) => r.pullNumber === pull.number)
+        .sort((a, b) => a.id - b.id);
+      sendJson(res, 200, reviews.map((r) => reviewJson(store, repo, r, origin)));
+      return true;
+    }
+    if (method === 'POST') {
+      const body = await jsonBody(req, res);
+      if (body === undefined) return true;
+      const out = submitPullReview(store, repo, pull, {
+        event: body.event,
+        body: body.body,
+        comments: body.comments,
+        author: body.author,
+      });
+      if ('error' in out) {
+        validationFailed(res, 'PullRequestReview', 'event', 'invalid', out.error);
+        return true;
+      }
+      sendJson(res, 200, reviewJson(store, repo, out.review, origin));
+      return true;
+    }
+    return false;
+  }
+
+  // /pulls/{n}/reviews/{id} — read one review.
+  if (parts.length === 7 && parts[5] === 'reviews' && method === 'GET') {
+    const reviewId = Number(parts[6]);
+    const review = Number.isInteger(reviewId) ? repo.reviews.get(reviewId) : undefined;
+    if (review === undefined || review.pullNumber !== pull.number) {
+      notFound(res);
+      return true;
+    }
+    sendJson(res, 200, reviewJson(store, repo, review, origin));
+    return true;
+  }
+
+  // /pulls/{n}/reviews/{id}/dismissals — dismiss an APPROVED or CHANGES_REQUESTED review.
+  if (parts.length === 8 && parts[5] === 'reviews' && parts[7] === 'dismissals' && method === 'PUT') {
+    const reviewId = Number(parts[6]);
+    const body = await jsonBody(req, res);
+    if (body === undefined) return true;
+    const out = dismissPullReview(store, repo, pull, reviewId, body.message);
+    if (out === 'not-found') {
+      notFound(res);
+      return true;
+    }
+    if ('error' in out) {
+      validationFailed(res, 'PullRequestReview', 'state', 'invalid', out.error);
+      return true;
+    }
+    sendJson(res, 200, reviewJson(store, repo, out.review, origin));
+    return true;
+  }
+
+  // /pulls/{n}/comments — list and create inline review comments (including replies).
+  if (parts.length === 6 && parts[5] === 'comments') {
+    if (method === 'GET') {
+      const comments = [...repo.reviewComments.values()]
+        .filter((c) => c.pullNumber === pull.number)
+        .sort((a, b) => a.id - b.id);
+      sendJson(res, 200, comments.map((c) => reviewCommentJson(store, repo, c, origin)));
+      return true;
+    }
+    if (method === 'POST') {
+      const body = await jsonBody(req, res);
+      if (body === undefined) return true;
+      const out = createPullReviewComment(store, repo, pull, body);
+      if ('error' in out) {
+        validationFailed(res, 'PullRequestReviewComment', 'body', 'invalid', out.error);
+        return true;
+      }
+      sendJson(res, 201, reviewCommentJson(store, repo, out.comment, origin));
+      return true;
+    }
+    return false;
+  }
+
   // /pulls/{n}/files — three-dot file-level diff from merge base to head.
   if (parts.length === 6 && parts[5] === 'files' && method === 'GET') {
     const login = store.login();
@@ -1291,6 +1372,311 @@ export function setPullDraftState(
     base: pull.baseRef,
   });
   return { changed: true };
+}
+
+const REVIEW_EVENT_TO_STATE: Record<string, ReviewState> = {
+  APPROVE: 'APPROVED',
+  REQUEST_CHANGES: 'CHANGES_REQUESTED',
+  COMMENT: 'COMMENTED',
+};
+
+export function reviewJson(store: Store, repo: RepoRec, review: PullReviewRec, origin: string): Record<string, unknown> {
+  const login = store.login();
+  return {
+    id: review.id,
+    node_id: nodeId('PullRequestReview', repo.id * 100000 + review.id),
+    user: { login: review.author, id: 1000, node_id: nodeId('User', 1000), type: 'User' },
+    body: review.body,
+    state: review.state,
+    commit_id: review.commitId,
+    submitted_at: review.submittedAt,
+    html_url: `${origin}/${login}/${repo.name}/pull/${review.pullNumber}#pullrequestreview-${review.id}`,
+    pull_request_url: `${origin}/api/v3/repos/${login}/${repo.name}/pulls/${review.pullNumber}`,
+    ...(review.dismissalMessage !== null ? { dismissal_message: review.dismissalMessage } : {}),
+  };
+}
+
+export function reviewCommentJson(store: Store, repo: RepoRec, comment: PullReviewCommentRec, origin: string): Record<string, unknown> {
+  const login = store.login();
+  return {
+    id: comment.id,
+    node_id: nodeId('PullRequestReviewComment', repo.id * 100000 + comment.id),
+    pull_request_review_id: comment.reviewId,
+    path: comment.path,
+    position: comment.position,
+    line: comment.line,
+    side: comment.side,
+    commit_id: comment.commitId,
+    original_commit_id: comment.commitId,
+    body: comment.body,
+    user: { login: comment.author, id: 1000, node_id: nodeId('User', 1000), type: 'User' },
+    in_reply_to_id: comment.inReplyToId,
+    created_at: comment.createdAt,
+    updated_at: comment.createdAt,
+    url: `${origin}/api/v3/repos/${login}/${repo.name}/pulls/comments/${comment.id}`,
+    html_url: `${origin}/${login}/${repo.name}/pull/${comment.pullNumber}#discussion_r${comment.id}`,
+    pull_request_url: `${origin}/api/v3/repos/${login}/${repo.name}/pulls/${comment.pullNumber}`,
+  };
+}
+
+export function evaluatePullReviews(
+  repo: RepoRec,
+  pull: { number: number },
+): { approvalsCount: number; changesRequestedCount: number; latestByAuthor: Map<string, 'APPROVED' | 'CHANGES_REQUESTED'> } {
+  const reviews = [...repo.reviews.values()]
+    .filter((r) => r.pullNumber === pull.number)
+    .sort((a, b) => a.id - b.id);
+  const latestByAuthor = new Map<string, 'APPROVED' | 'CHANGES_REQUESTED'>();
+  for (const r of reviews) {
+    if (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED') {
+      latestByAuthor.set(r.author, r.state);
+    }
+  }
+  let approvalsCount = 0;
+  let changesRequestedCount = 0;
+  for (const st of latestByAuthor.values()) {
+    if (st === 'APPROVED') approvalsCount += 1;
+    else changesRequestedCount += 1;
+  }
+  return { approvalsCount, changesRequestedCount, latestByAuthor };
+}
+
+export function pullReviewDecision(
+  repo: RepoRec,
+  pull: { number: number },
+  requiredApprovingCount = 0,
+): 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null {
+  const { approvalsCount, changesRequestedCount } = evaluatePullReviews(repo, pull);
+  if (changesRequestedCount > 0) return 'CHANGES_REQUESTED';
+  if (requiredApprovingCount > 0 && approvalsCount < requiredApprovingCount) return 'REVIEW_REQUIRED';
+  if (approvalsCount > 0) return 'APPROVED';
+  return null;
+}
+
+interface ParsedInlineComment {
+  path: string;
+  body: string;
+  line: number | null;
+  position: number | null;
+  side: ReviewCommentSide;
+}
+
+function parseInlineComment(raw: unknown): ParsedInlineComment | string {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return 'inline comment must be an object';
+  }
+  const obj = raw as Record<string, unknown>;
+  const cPath = typeof obj.path === 'string' ? obj.path : '';
+  const body = typeof obj.body === 'string' ? obj.body : '';
+  if (cPath === '') return 'inline comment path is required';
+  if (body === '') return 'inline comment body is required';
+  let line: number | null = null;
+  if (obj.line !== undefined && obj.line !== null) {
+    if (typeof obj.line !== 'number' || !Number.isInteger(obj.line) || obj.line < 1) {
+      return 'inline comment line must be a positive integer';
+    }
+    line = obj.line;
+  }
+  let position: number | null = null;
+  if (obj.position !== undefined && obj.position !== null) {
+    if (typeof obj.position !== 'number' || !Number.isInteger(obj.position) || obj.position < 1) {
+      return 'inline comment position must be a positive integer';
+    }
+    position = obj.position;
+  }
+  let side: ReviewCommentSide = 'RIGHT';
+  if (obj.side !== undefined && obj.side !== null) {
+    if (obj.side !== 'LEFT' && obj.side !== 'RIGHT') {
+      return 'inline comment side must be LEFT or RIGHT';
+    }
+    side = obj.side;
+  }
+  return { path: cPath, body, line, position, side };
+}
+
+export function submitPullReview(
+  store: Store,
+  repo: RepoRec,
+  pull: PullRec,
+  input: { event: unknown; body?: unknown; comments?: unknown; author?: unknown },
+): { review: PullReviewRec; comments: PullReviewCommentRec[] } | { error: string } {
+  const event = typeof input.event === 'string' ? input.event : '';
+  const state = REVIEW_EVENT_TO_STATE[event];
+  if (state === undefined) {
+    return { error: 'event must be one of: APPROVE, REQUEST_CHANGES, COMMENT' };
+  }
+  const body = typeof input.body === 'string' ? input.body : '';
+  const parsedComments: ParsedInlineComment[] = [];
+  if (input.comments !== undefined && input.comments !== null) {
+    if (!Array.isArray(input.comments)) return { error: 'comments must be an array' };
+    for (const rawComment of input.comments) {
+      const parsed = parseInlineComment(rawComment);
+      if (typeof parsed === 'string') return { error: parsed };
+      parsedComments.push(parsed);
+    }
+  }
+  const author = typeof input.author === 'string' && input.author !== '' ? input.author : store.login();
+  const commitId = repo.refs.get(branchRef(pull.headRef)) ?? pull.headSha;
+  const submittedAt = store.nowIso();
+  const reviewId = repo.nextReviewId++;
+  const review: PullReviewRec = {
+    id: reviewId,
+    pullNumber: pull.number,
+    author,
+    state,
+    body,
+    commitId,
+    submittedAt,
+    dismissalMessage: null,
+    seq: reviewId,
+  };
+  repo.reviews.set(reviewId, review);
+  const tick = store.nextTick();
+  pull.updatedSeq = tick;
+  const shadow = repo.issues.get(pull.number);
+  if (shadow !== undefined) shadow.updatedSeq = tick;
+  store.recordEvent('pull_request_review', 'submitted', repo.name, {
+    id: review.id,
+    pull_number: pull.number,
+    state: review.state,
+    author: review.author,
+    commit_id: review.commitId,
+  });
+
+  const createdComments: PullReviewCommentRec[] = [];
+  for (const item of parsedComments) {
+    const commentId = repo.nextReviewCommentId++;
+    const rec: PullReviewCommentRec = {
+      id: commentId,
+      pullNumber: pull.number,
+      reviewId: review.id,
+      author,
+      body: item.body,
+      path: item.path,
+      line: item.line,
+      position: item.position,
+      side: item.side,
+      commitId,
+      inReplyToId: null,
+      createdAt: submittedAt,
+      seq: commentId,
+    };
+    repo.reviewComments.set(commentId, rec);
+    createdComments.push(rec);
+    store.recordEvent('pull_request_review_comment', 'created', repo.name, {
+      id: rec.id,
+      pull_number: pull.number,
+      review_id: review.id,
+      path: rec.path,
+      line: rec.line,
+      side: rec.side,
+    });
+  }
+  return { review, comments: createdComments };
+}
+
+export function dismissPullReview(
+  store: Store,
+  repo: RepoRec,
+  pull: PullRec,
+  reviewId: number,
+  rawMessage: unknown,
+): { review: PullReviewRec } | { error: string } | 'not-found' {
+  const review = Number.isInteger(reviewId) ? repo.reviews.get(reviewId) : undefined;
+  if (review === undefined || review.pullNumber !== pull.number) return 'not-found';
+  const message = typeof rawMessage === 'string' ? rawMessage : '';
+  if (message === '') return { error: 'dismissal message is required' };
+  if (review.state !== 'APPROVED' && review.state !== 'CHANGES_REQUESTED') {
+    return { error: `cannot dismiss a review in state ${review.state}` };
+  }
+  review.state = 'DISMISSED';
+  review.dismissalMessage = message;
+  const tick = store.nextTick();
+  pull.updatedSeq = tick;
+  const shadow = repo.issues.get(pull.number);
+  if (shadow !== undefined) shadow.updatedSeq = tick;
+  store.recordEvent('pull_request_review', 'dismissed', repo.name, {
+    id: review.id,
+    pull_number: pull.number,
+    message,
+  });
+  return { review };
+}
+
+export function createPullReviewComment(
+  store: Store,
+  repo: RepoRec,
+  pull: PullRec,
+  raw: Record<string, unknown>,
+): { comment: PullReviewCommentRec } | { error: string } {
+  const body = typeof raw.body === 'string' ? raw.body : '';
+  if (body === '') return { error: 'body is required' };
+  const author = typeof raw.author === 'string' && raw.author !== '' ? raw.author : store.login();
+  const createdAt = store.nowIso();
+  const replyRaw = raw.in_reply_to ?? raw.in_reply_to_id;
+  let rec: PullReviewCommentRec;
+  if (replyRaw !== undefined && replyRaw !== null) {
+    if (typeof replyRaw !== 'number' || !Number.isInteger(replyRaw) || replyRaw < 1) {
+      return { error: 'in_reply_to must be a positive integer' };
+    }
+    const parent = repo.reviewComments.get(replyRaw);
+    if (parent === undefined || parent.pullNumber !== pull.number) {
+      return { error: `parent review comment ${replyRaw} not found on PR #${pull.number}` };
+    }
+    const commentId = repo.nextReviewCommentId++;
+    rec = {
+      id: commentId,
+      pullNumber: pull.number,
+      reviewId: parent.reviewId,
+      author,
+      body,
+      path: parent.path,
+      line: parent.line,
+      position: parent.position,
+      side: parent.side,
+      commitId: parent.commitId,
+      inReplyToId: parent.id,
+      createdAt,
+      seq: commentId,
+    };
+  } else {
+    const parsed = parseInlineComment(raw);
+    if (typeof parsed === 'string') return { error: parsed };
+    const commitId = typeof raw.commit_id === 'string' && raw.commit_id !== ''
+      ? raw.commit_id
+      : (repo.refs.get(branchRef(pull.headRef)) ?? pull.headSha);
+    const commentId = repo.nextReviewCommentId++;
+    rec = {
+      id: commentId,
+      pullNumber: pull.number,
+      reviewId: null,
+      author,
+      body: parsed.body,
+      path: parsed.path,
+      line: parsed.line,
+      position: parsed.position,
+      side: parsed.side,
+      commitId,
+      inReplyToId: null,
+      createdAt,
+      seq: commentId,
+    };
+  }
+  repo.reviewComments.set(rec.id, rec);
+  const tick = store.nextTick();
+  pull.updatedSeq = tick;
+  const shadow = repo.issues.get(pull.number);
+  if (shadow !== undefined) shadow.updatedSeq = tick;
+  store.recordEvent('pull_request_review_comment', 'created', repo.name, {
+    id: rec.id,
+    pull_number: pull.number,
+    review_id: rec.reviewId,
+    path: rec.path,
+    line: rec.line,
+    side: rec.side,
+    ...(rec.inReplyToId !== null ? { in_reply_to_id: rec.inReplyToId } : {}),
+  });
+  return { comment: rec };
 }
 
 export function checkRunJson(store: Store, repo: RepoRec, checkRun: CheckRunRec, origin: string): Record<string, unknown> {

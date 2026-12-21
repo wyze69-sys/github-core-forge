@@ -5,7 +5,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { PACKAGE_VERSION, Store, type RepoRec } from './store.ts';
-import { MERGE_METHODS, checkRunJson, commentJson, ensureBranch, forgeAuthor, issueJson, performPullMerge, pullJson, readBody, repoJson, resolveCheckRuns, setPullDraftState, upsertCheckRun, type MergeMethod } from './rest.ts';
+import { MERGE_METHODS, checkRunJson, commentJson, ensureBranch, forgeAuthor, issueJson, performPullMerge, pullJson, readBody, repoJson, resolveCheckRuns, reviewCommentJson, reviewJson, setPullDraftState, submitPullReview, upsertCheckRun, type MergeMethod } from './rest.ts';
 import { blobAtPath, branchRef, commitTree, emptyTreeSha, listFiles, readObject, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 
 const SERVER_INFO = { name: 'github-core-forge', version: PACKAGE_VERSION };
@@ -118,6 +118,20 @@ const TOOLS: ToolDef[] = [
     repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     ref: { type: 'string', description: 'Branch name, ref, or commit sha.' },
   }, ['repo', 'ref']),
+  tool('create_review', 'Submit a review (APPROVE, REQUEST_CHANGES, or COMMENT) on a pull request with optional inline comments.', {
+    owner: { type: 'string', description: 'The repository owner login.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
+    pull_number: { type: 'number', description: 'The pull request number.' },
+    event: { type: 'string', description: 'APPROVE, REQUEST_CHANGES, or COMMENT.' },
+    body: { type: 'string', description: 'Optional review summary body.' },
+    comments: { type: 'array', description: 'Optional inline comments [{path, line, side, position, body}].' },
+    author: { type: 'string', description: 'Optional reviewer login override.' },
+  }, ['repo', 'pull_number', 'event']),
+  tool('list_reviews', 'List reviews submitted on a pull request.', {
+    owner: { type: 'string', description: 'The repository owner login.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
+    pull_number: { type: 'number', description: 'The pull request number.' },
+  }, ['repo', 'pull_number']),
 ];
 
 /** The tools/list answer is a constant: two calls must be byte for byte identical. */
@@ -449,6 +463,39 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
         total_count: result.checkRuns.length,
         check_runs: result.checkRuns.map((c) => checkRunJson(store, repo, c, origin)),
       });
+    }
+    case 'create_review': {
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
+      const rawNumber = args.pull_number ?? args.pullNumber ?? args.number;
+      const number = typeof rawNumber === 'number' ? rawNumber : Number(rawNumber);
+      const pull = Number.isInteger(number) ? repo.pulls.get(number) : undefined;
+      if (pull === undefined) return toolErr('Pull request not found');
+      const out = submitPullReview(store, repo, pull, {
+        event: args.event,
+        body: args.body,
+        comments: args.comments,
+        author: args.author,
+      });
+      if ('error' in out) return toolErr(out.error);
+      return toolOk({
+        ...reviewJson(store, repo, out.review, origin),
+        comments: out.comments.map((c) => reviewCommentJson(store, repo, c, origin)),
+      });
+    }
+    case 'list_reviews': {
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
+      const rawNumber = args.pull_number ?? args.pullNumber ?? args.number;
+      const number = typeof rawNumber === 'number' ? rawNumber : Number(rawNumber);
+      const pull = Number.isInteger(number) ? repo.pulls.get(number) : undefined;
+      if (pull === undefined) return toolErr('Pull request not found');
+      const reviews = [...repo.reviews.values()]
+        .filter((r) => r.pullNumber === pull.number)
+        .sort((a, b) => a.id - b.id);
+      return toolOk(reviews.map((r) => reviewJson(store, repo, r, origin)));
     }
     default:
       return null;

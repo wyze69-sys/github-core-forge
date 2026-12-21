@@ -5,8 +5,8 @@
 // clients feature-detect, Relay node(id:) reads, and operation batching.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { nodeId, type IssueRec, type PullRec, type RepoRec, type Store } from './store.ts';
-import { computePullFileDiffs, performPullMerge, pullMergeable, pullMergeableState, readBody, sendJson, setPullDraftState, type MergeMethod } from './rest.ts';
+import { nodeId, type IssueRec, type PullRec, type PullReviewRec, type RepoRec, type Store } from './store.ts';
+import { computePullFileDiffs, performPullMerge, pullMergeable, pullMergeableState, pullReviewDecision, readBody, sendJson, setPullDraftState, submitPullReview, type MergeMethod } from './rest.ts';
 
 // ---------------------------------------------------------------- lexer
 
@@ -542,6 +542,9 @@ const SCHEMA_ENUM_TYPES: Record<string, string[]> = {
   PatchStatus: ['ADDED', 'DELETED', 'MODIFIED'],
   OrderDirection: ['ASC', 'DESC'],
   IssueOrderField: ['CREATED_AT', 'UPDATED_AT', 'COMMENTS'],
+  PullRequestReviewState: ['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED'],
+  PullRequestReviewEvent: ['APPROVE', 'REQUEST_CHANGES', 'COMMENT'],
+  PullRequestReviewDecision: ['APPROVED', 'CHANGES_REQUESTED', 'REVIEW_REQUIRED'],
 };
 
 const SCHEMA_INTERFACE_TYPES: Record<string, Record<string, string>> = {
@@ -557,6 +560,7 @@ const SCHEMA_OBJECT_TYPES: Record<string, Record<string, string>> = {
     mergePullRequest: 'MergePullRequestPayload',
     markPullRequestReadyForReview: 'MarkPullRequestReadyForReviewPayload',
     convertPullRequestToDraft: 'ConvertPullRequestToDraftPayload',
+    addPullRequestReview: 'AddPullRequestReviewPayload',
     addComment: 'AddCommentPayload',
   },
   User: { login: 'String!', id: 'ID!', name: 'String!' },
@@ -604,6 +608,8 @@ const SCHEMA_OBJECT_TYPES: Record<string, Record<string, string>> = {
     merged: 'Boolean!',
     mergeable: 'MergeableState!',
     mergeStateStatus: 'MergeStateStatus!',
+    reviewDecision: 'PullRequestReviewDecision',
+    reviews: 'PullRequestReviewConnection!',
     headRefName: 'String!',
     baseRefName: 'String!',
     files: 'PullRequestChangedFileConnection!',
@@ -654,6 +660,15 @@ const SCHEMA_OBJECT_TYPES: Record<string, Record<string, string>> = {
   CommentEdge: { node: 'IssueComment', cursor: 'String!' },
   LabelConnection: { nodes: '[Label!]!', pageInfo: 'PageInfo!', totalCount: 'Int!' },
   Label: { id: 'ID!', name: 'String!', color: 'String!', description: 'String' },
+  PullRequestReview: {
+    id: 'ID!',
+    body: 'String!',
+    state: 'PullRequestReviewState!',
+    author: 'User',
+    submittedAt: 'String!',
+  },
+  PullRequestReviewConnection: { nodes: '[PullRequestReview!]!', pageInfo: 'PageInfo!', totalCount: 'Int!' },
+  AddPullRequestReviewPayload: { pullRequestReview: 'PullRequestReview', clientMutationId: 'String' },
 };
 
 const INTROSPECTION_META_TYPES = new Set(['__Schema', '__Type', '__Field', '__EnumValue']);
@@ -846,6 +861,20 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
       if ('error' in out) throw new FieldError(out.error);
       return new GObj('ConvertPullRequestToDraftPayload', { pullRequest: pullGObj(found.repo, found.pull) });
     }
+    case 'addPullRequestReview': {
+      const found = findPullByGlobalId(store, String(input.pullRequestId ?? ''));
+      if (found === null) throw new FieldError('pull request not found for addPullRequestReview');
+      const out = submitPullReview(store, found.repo, found.pull, {
+        event: input.event,
+        body: input.body,
+        comments: input.comments,
+        author: input.author,
+      });
+      if ('error' in out) throw new FieldError(out.error);
+      return new GObj('AddPullRequestReviewPayload', {
+        pullRequestReview: new GObj('PullRequestReview', { repo: found.repo, review: out.review }),
+      });
+    }
     case 'addComment': {
       const subjectId = String(input.subjectId ?? '');
       let found = findIssueByGlobalId(store, subjectId);
@@ -985,6 +1014,15 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
         case 'merged': return pull.merged;
         case 'mergeable': return mergeableOf(repo, pull);
         case 'mergeStateStatus': return pullMergeableState(repo, pull).state.toUpperCase();
+        case 'reviewDecision': return pullReviewDecision(repo, pull);
+        case 'reviews': {
+          const items = [...repo.reviews.values()]
+            .filter((r) => r.pullNumber === pull.number)
+            .sort((a, b) => a.id - b.id)
+            .map((review) => new GObj('PullRequestReview', { repo, review }));
+          const connection = paginate(items, (item) => (item.data.review as PullReviewRec).seq, args);
+          return connectionGObj('PullRequestReviewConnection', connection);
+        }
         case 'headRefName': return pull.headRef;
         case 'baseRefName': return pull.baseRef;
         case 'url': return `https://forge.local/${store.login()}/${repo.name}/pull/${pull.number}`;
@@ -1035,9 +1073,24 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
     case 'IssueCommentConnection':
     case 'PullRequestChangedFileConnection':
     case 'LabelConnection':
+    case 'PullRequestReviewConnection':
       if (field === 'nodes') return data.nodes as GObj[];
       if (field === 'pageInfo') return data.pageInfo as GObj;
       if (field === 'totalCount') return data.totalCount as number;
+      break;
+    case 'PullRequestReview': {
+      const repo = data.repo as RepoRec;
+      const review = data.review as PullReviewRec;
+      if (field === 'id') return nodeId('PullRequestReview', repo.id * 100000 + review.id);
+      if (field === 'body') return review.body;
+      if (field === 'state') return review.state;
+      if (field === 'author') return new GObj('User', { login: review.author });
+      if (field === 'submittedAt') return review.submittedAt;
+      break;
+    }
+    case 'AddPullRequestReviewPayload':
+      if (field === 'pullRequestReview') return data.pullRequestReview as GObj;
+      if (field === 'clientMutationId') return null;
       break;
     case 'Label':
       if (field === 'id') return data.id as string;

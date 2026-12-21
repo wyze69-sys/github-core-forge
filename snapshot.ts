@@ -2,11 +2,13 @@
 // strictly validated restoration. Maps are always emitted in sorted key order
 // so export -> reset -> import -> export is byte-identical.
 
-import { CHECK_CONCLUSIONS, CHECK_STATUSES, checkKeys, isRecord, type CheckConclusion, type CheckRunRec, type CheckStatus, type EventType, type ForgeEvent, type GitObject, type IssueCommentRec, type IssueRec, type LabelRec, type PullRec, type RepoRec, type Store } from './store.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, checkKeys, isRecord, type CheckConclusion, type CheckRunRec, type CheckStatus, type EventType, type ForgeEvent, type GitObject, type IssueCommentRec, type IssueRec, type LabelRec, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState, type Store } from './store.ts';
 
 const OBJECT_TYPES = new Set<string>(['blob', 'tree', 'commit', 'tag']);
 const ISSUE_STATES = new Set<string>(['open', 'closed']);
-const EVENT_TYPES = new Set<string>(['repository', 'create', 'push', 'issues', 'issue_comment', 'pull_request', 'check_run']);
+const REVIEW_STATES = new Set<string>(['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED']);
+const REVIEW_SIDES = new Set<string>(['LEFT', 'RIGHT']);
+const EVENT_TYPES = new Set<string>(['repository', 'create', 'push', 'issues', 'issue_comment', 'pull_request', 'pull_request_review', 'pull_request_review_comment', 'check_run']);
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 function isNonNegInt(v: unknown): v is number {
@@ -43,6 +45,8 @@ export function exportSnapshot(store: Store): Record<string, unknown> {
     seq: repo.seq,
     nextNumber: repo.nextNumber,
     nextCheckRunId: repo.nextCheckRunId,
+    nextReviewId: repo.nextReviewId,
+    nextReviewCommentId: repo.nextReviewCommentId,
     objects: [...repo.objects.entries()]
       .sort(([a], [b]) => cmpStr(a, b))
       .map(([sha, obj]) => ({ sha, type: obj.type, data: obj.data.toString('base64') })),
@@ -95,6 +99,36 @@ export function exportSnapshot(store: Store): Record<string, unknown> {
         completedAt: c.completedAt,
         seq: c.seq,
       })),
+    reviews: [...repo.reviews.values()]
+      .sort((a, b) => a.id - b.id)
+      .map((rv) => ({
+        id: rv.id,
+        pullNumber: rv.pullNumber,
+        author: rv.author,
+        state: rv.state,
+        body: rv.body,
+        commitId: rv.commitId,
+        submittedAt: rv.submittedAt,
+        dismissalMessage: rv.dismissalMessage,
+        seq: rv.seq,
+      })),
+    reviewComments: [...repo.reviewComments.values()]
+      .sort((a, b) => a.id - b.id)
+      .map((rc) => ({
+        id: rc.id,
+        pullNumber: rc.pullNumber,
+        reviewId: rc.reviewId,
+        author: rc.author,
+        body: rc.body,
+        path: rc.path,
+        line: rc.line,
+        position: rc.position,
+        side: rc.side,
+        commitId: rc.commitId,
+        inReplyToId: rc.inReplyToId,
+        createdAt: rc.createdAt,
+        seq: rc.seq,
+      })),
   }));
 
   return {
@@ -144,7 +178,8 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
     if (!isRecord(r)) return `${label} must be an object`;
     const rErr = checkKeys(r, [
       'id', 'name', 'description', 'isPrivate', 'defaultBranch', 'seq', 'nextNumber', 'nextCheckRunId',
-      'objects', 'refs', 'labels', 'issues', 'pulls', 'checkRuns',
+      'nextReviewId', 'nextReviewCommentId',
+      'objects', 'refs', 'labels', 'issues', 'pulls', 'checkRuns', 'reviews', 'reviewComments',
     ], label);
     if (rErr !== null) return rErr;
 
@@ -161,6 +196,10 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
     if (!isNonNegInt(r.seq)) return `${label}.seq must be a non-negative integer`;
     if (!isNonNegInt(r.nextNumber) || r.nextNumber < 1) return `${label}.nextNumber must be a positive integer`;
     if (!isNonNegInt(r.nextCheckRunId) || r.nextCheckRunId < 1) return `${label}.nextCheckRunId must be a positive integer`;
+    const nextReviewId = r.nextReviewId === undefined ? 1 : r.nextReviewId;
+    if (!isNonNegInt(nextReviewId) || nextReviewId < 1) return `${label}.nextReviewId must be a positive integer`;
+    const nextReviewCommentId = r.nextReviewCommentId === undefined ? 1 : r.nextReviewCommentId;
+    if (!isNonNegInt(nextReviewCommentId) || nextReviewCommentId < 1) return `${label}.nextReviewCommentId must be a positive integer`;
 
     if (!Array.isArray(r.objects)) return `${label}.objects must be an array`;
     const objects = new Map<string, GitObject>();
@@ -317,6 +356,78 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
       });
     }
 
+    const reviews = new Map<number, PullReviewRec>();
+    if (r.reviews !== undefined) {
+      if (!Array.isArray(r.reviews)) return `${label}.reviews must be an array`;
+      for (let j = 0; j < r.reviews.length; j += 1) {
+        const rv = r.reviews[j];
+        const rvLabel = `${label}.reviews[${j}]`;
+        if (!isRecord(rv)) return `${rvLabel} must be an object`;
+        const rvErr = checkKeys(rv, ['id', 'pullNumber', 'author', 'state', 'body', 'commitId', 'submittedAt', 'dismissalMessage', 'seq'], rvLabel);
+        if (rvErr !== null) return rvErr;
+        if (!isNonNegInt(rv.id) || rv.id < 1) return `${rvLabel}.id must be a positive integer`;
+        if (!isNonNegInt(rv.pullNumber) || rv.pullNumber < 1) return `${rvLabel}.pullNumber must be a positive integer`;
+        if (typeof rv.author !== 'string' || rv.author === '') return `${rvLabel}.author must be a non-empty string`;
+        if (typeof rv.state !== 'string' || !REVIEW_STATES.has(rv.state)) return `${rvLabel}.state is invalid`;
+        if (typeof rv.body !== 'string') return `${rvLabel}.body must be a string`;
+        if (typeof rv.commitId !== 'string') return `${rvLabel}.commitId must be a string`;
+        if (typeof rv.submittedAt !== 'string') return `${rvLabel}.submittedAt must be a string`;
+        if (rv.dismissalMessage !== null && typeof rv.dismissalMessage !== 'string') return `${rvLabel}.dismissalMessage must be a string or null`;
+        if (!isNonNegInt(rv.seq)) return `${rvLabel}.seq must be a non-negative integer`;
+        reviews.set(rv.id, {
+          id: rv.id,
+          pullNumber: rv.pullNumber,
+          author: rv.author,
+          state: rv.state as ReviewState,
+          body: rv.body,
+          commitId: rv.commitId,
+          submittedAt: rv.submittedAt,
+          dismissalMessage: rv.dismissalMessage,
+          seq: rv.seq,
+        });
+      }
+    }
+
+    const reviewComments = new Map<number, PullReviewCommentRec>();
+    if (r.reviewComments !== undefined) {
+      if (!Array.isArray(r.reviewComments)) return `${label}.reviewComments must be an array`;
+      for (let j = 0; j < r.reviewComments.length; j += 1) {
+        const rc = r.reviewComments[j];
+        const rcLabel = `${label}.reviewComments[${j}]`;
+        if (!isRecord(rc)) return `${rcLabel} must be an object`;
+        const rcErr = checkKeys(rc, ['id', 'pullNumber', 'reviewId', 'author', 'body', 'path', 'line', 'position', 'side', 'commitId', 'inReplyToId', 'createdAt', 'seq'], rcLabel);
+        if (rcErr !== null) return rcErr;
+        if (!isNonNegInt(rc.id) || rc.id < 1) return `${rcLabel}.id must be a positive integer`;
+        if (!isNonNegInt(rc.pullNumber) || rc.pullNumber < 1) return `${rcLabel}.pullNumber must be a positive integer`;
+        if (rc.reviewId !== null && (!isNonNegInt(rc.reviewId) || rc.reviewId < 1)) return `${rcLabel}.reviewId must be a positive integer or null`;
+        if (typeof rc.author !== 'string' || rc.author === '') return `${rcLabel}.author must be a non-empty string`;
+        if (typeof rc.body !== 'string') return `${rcLabel}.body must be a string`;
+        if (typeof rc.path !== 'string' || rc.path === '') return `${rcLabel}.path must be a non-empty string`;
+        if (rc.line !== null && (!isNonNegInt(rc.line) || rc.line < 1)) return `${rcLabel}.line must be a positive integer or null`;
+        if (rc.position !== null && (!isNonNegInt(rc.position) || rc.position < 1)) return `${rcLabel}.position must be a positive integer or null`;
+        if (typeof rc.side !== 'string' || !REVIEW_SIDES.has(rc.side)) return `${rcLabel}.side must be LEFT or RIGHT`;
+        if (typeof rc.commitId !== 'string') return `${rcLabel}.commitId must be a string`;
+        if (rc.inReplyToId !== null && (!isNonNegInt(rc.inReplyToId) || rc.inReplyToId < 1)) return `${rcLabel}.inReplyToId must be a positive integer or null`;
+        if (typeof rc.createdAt !== 'string') return `${rcLabel}.createdAt must be a string`;
+        if (!isNonNegInt(rc.seq)) return `${rcLabel}.seq must be a non-negative integer`;
+        reviewComments.set(rc.id, {
+          id: rc.id,
+          pullNumber: rc.pullNumber,
+          reviewId: rc.reviewId,
+          author: rc.author,
+          body: rc.body,
+          path: rc.path,
+          line: rc.line,
+          position: rc.position,
+          side: rc.side as ReviewCommentSide,
+          commitId: rc.commitId,
+          inReplyToId: rc.inReplyToId,
+          createdAt: rc.createdAt,
+          seq: rc.seq,
+        });
+      }
+    }
+
     repos.push({
       id: r.id,
       name: r.name,
@@ -332,6 +443,10 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
       nextNumber: r.nextNumber,
       checkRuns,
       nextCheckRunId: r.nextCheckRunId,
+      reviews,
+      nextReviewId,
+      reviewComments,
+      nextReviewCommentId,
     });
   }
 

@@ -206,10 +206,11 @@ describe('standalone server', () => {
       'create_pull_request', 'mark_pull_request_ready', 'list_pull_requests', 'get_pull_request', 'merge_pull_request',
       'add_comment',
       'create_check_run', 'list_check_runs',
+      'create_review', 'list_reviews',
     ]) {
       assert.ok(names.includes(expected), `missing MCP tool: ${expected}`);
     }
-    assert.equal(names.length, 17);
+    assert.equal(names.length, 19);
 
     const callRes = await fetch(`${server.baseUrl}/mcp`, {
       method: 'POST',
@@ -959,7 +960,7 @@ describe('standalone server', () => {
     const schema = await gql(`{ __schema { types { name fields { name } } } }`);
     const types = Object.fromEntries(schema.data.__schema.types.map((t) => [t.name, t.fields.map((f) => f.name)]));
     assert.deepEqual(types.Query, ['viewer', 'repository', 'node']);
-    assert.deepEqual(types.Mutation, ['createIssue', 'closeIssue', 'createPullRequest', 'mergePullRequest', 'markPullRequestReadyForReview', 'convertPullRequestToDraft', 'addComment']);
+    assert.deepEqual(types.Mutation, ['createIssue', 'closeIssue', 'createPullRequest', 'mergePullRequest', 'markPullRequestReadyForReview', 'convertPullRequestToDraft', 'addPullRequestReview', 'addComment']);
     assert.ok(!types.Repository.includes('labels'));
     assert.ok(!types.User.includes('avatarUrl'));
     assert.ok(!types.IssueConnection.includes('edges'));

@@ -35,6 +35,8 @@ export type EventType =
   | 'issues'
   | 'issue_comment'
   | 'pull_request'
+  | 'pull_request_review'
+  | 'pull_request_review_comment'
   | 'check_run';
 
 export interface ForgeEvent {
@@ -107,6 +109,37 @@ export interface CheckRunRec {
   seq: number;
 }
 
+export type ReviewState = 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED' | 'DISMISSED';
+export type ReviewCommentSide = 'LEFT' | 'RIGHT';
+
+export interface PullReviewRec {
+  id: number;
+  pullNumber: number;
+  author: string;
+  state: ReviewState;
+  body: string;
+  commitId: string;
+  submittedAt: string;
+  dismissalMessage: string | null;
+  seq: number;
+}
+
+export interface PullReviewCommentRec {
+  id: number;
+  pullNumber: number;
+  reviewId: number | null;
+  author: string;
+  body: string;
+  path: string;
+  line: number | null;
+  position: number | null;
+  side: ReviewCommentSide;
+  commitId: string;
+  inReplyToId: number | null;
+  createdAt: string;
+  seq: number;
+}
+
 export interface RepoRec {
   id: number;
   name: string;
@@ -126,6 +159,10 @@ export interface RepoRec {
   /** `${headSha}\n${name}` -> check run record (re-runs update in place). */
   checkRuns: Map<string, CheckRunRec>;
   nextCheckRunId: number;
+  reviews: Map<number, PullReviewRec>;
+  nextReviewId: number;
+  reviewComments: Map<number, PullReviewCommentRec>;
+  nextReviewCommentId: number;
 }
 
 /** Fixed base instant for the logical clock: 2026-01-01T00:00:00Z. */
@@ -244,6 +281,10 @@ export class Store {
       nextNumber: 1,
       checkRuns: new Map(),
       nextCheckRunId: 1,
+      reviews: new Map(),
+      nextReviewId: 1,
+      reviewComments: new Map(),
+      nextReviewCommentId: 1,
     };
     this.repoIdSeq += 1;
     this.repos.set(name, repo);
