@@ -2,8 +2,9 @@
 // strictly validated restoration. Maps are always emitted in sorted key order
 // so export -> reset -> import -> export is byte-identical.
 
-import { CHECK_CONCLUSIONS, CHECK_STATUSES, checkKeys, isRecord, type BranchProtectionRec, type CheckConclusion, type CheckRunRec, type CheckStatus, type EventType, type ForgeEvent, type GitObject, type IssueCommentRec, type IssueRec, type LabelRec, type MutationOrigin, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState, type ScenarioActionSpec, type ScenarioMatchSpec, type ScenarioTriggerRec, type Store, type TraceActor, type TraceEntry, type TraceSurface } from './store.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, checkKeys, isRecord, isValidActorName, isValidTraceActor, type ActorActionSpec, type ActorMatchSpec, type ActorRuleRec, type BranchProtectionRec, type CheckConclusion, type CheckRunRec, type CheckStatus, type EventType, type ForgeEvent, type GitObject, type IssueCommentRec, type IssueRec, type LabelRec, type MutationOrigin, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState, type ScenarioActionSpec, type ScenarioMatchSpec, type ScenarioTriggerRec, type Store, type TraceActor, type TraceEntry, type TraceSurface } from './store.ts';
 import { parseScenarioAction, parseScenarioMatch } from './scenarios.ts';
+import { parseActorAction, parseActorMatch } from './actors.ts';
 
 const OBJECT_TYPES = new Set<string>(['blob', 'tree', 'commit', 'tag']);
 const ISSUE_STATES = new Set<string>(['open', 'closed']);
@@ -11,8 +12,7 @@ const REVIEW_STATES = new Set<string>(['APPROVED', 'CHANGES_REQUESTED', 'COMMENT
 const REVIEW_SIDES = new Set<string>(['LEFT', 'RIGHT']);
 const EVENT_TYPES = new Set<string>(['repository', 'create', 'push', 'issues', 'issue_comment', 'pull_request', 'pull_request_review', 'pull_request_review_comment', 'check_run']);
 const TRACE_SURFACES = new Set<string>(['rest', 'graphql', 'mcp', 'git', 'sandbox']);
-const TRACE_ACTORS = new Set<string>(['agent', 'evaluator', 'scenario']);
-const MUTATION_ORIGINS = new Set<string>(['direct', 'merge', 'seed', 'scenario']);
+const MUTATION_ORIGINS = new Set<string>(['direct', 'merge', 'seed', 'scenario', 'actor']);
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 function isNonNegInt(v: unknown): v is number {
@@ -34,11 +34,12 @@ function decodeBase64Strict(raw: unknown, label: string): Buffer | string {
 interface ParsedSnapshot {
   version: 1 | 2 | 3;
   viewerLogin: string | null;
-  counters: { repoIdSeq: number; tickSeq: number; eventSeq: number; traceSeq: number; scenarioTriggerSeq: number };
+  counters: { repoIdSeq: number; tickSeq: number; eventSeq: number; traceSeq: number; scenarioTriggerSeq: number; actorRuleSeq: number };
   repos: RepoRec[];
   events: ForgeEvent[];
   trace: TraceEntry[];
   scenarios: ScenarioTriggerRec[];
+  actors: ActorRuleRec[];
 }
 
 export function exportSnapshot(store: Store): Record<string, unknown> {
@@ -190,6 +191,17 @@ export function exportSnapshot(store: Store): Record<string, unknown> {
       firedCount: s.firedCount,
       maxFires: s.maxFires,
     })),
+    actors: store.actors.map((a) => ({
+      id: a.id,
+      name: a.name,
+      when: a.when,
+      match: a.match,
+      action: a.action,
+      maxFires: a.maxFires,
+      triggeredByActors: a.triggeredByActors,
+      matchCount: a.matchCount,
+      firedCount: a.firedCount,
+    })),
   };
 }
 
@@ -199,7 +211,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
   }
   const version = raw.version;
   const rootAllowed = version === 3
-    ? ['version', 'viewerLogin', 'counters', 'repos', 'events', 'trace', 'scenarios']
+    ? ['version', 'viewerLogin', 'counters', 'repos', 'events', 'trace', 'scenarios', 'actors']
     : (version === 2
       ? ['version', 'viewerLogin', 'counters', 'repos', 'events']
       : ['version', 'viewerLogin', 'counters', 'repos']);
@@ -208,7 +220,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
   if (raw.viewerLogin !== null && typeof raw.viewerLogin !== 'string') return 'snapshot.viewerLogin must be a string or null';
   if (!isRecord(raw.counters)) return 'snapshot.counters must be an object';
   const counterAllowed = version === 3
-    ? ['repoIdSeq', 'tickSeq', 'eventSeq', 'traceSeq', 'scenarioTriggerSeq']
+    ? ['repoIdSeq', 'tickSeq', 'eventSeq', 'traceSeq', 'scenarioTriggerSeq', 'actorRuleSeq']
     : (version === 2 ? ['repoIdSeq', 'tickSeq', 'eventSeq'] : ['repoIdSeq', 'tickSeq']);
   const cErr = checkKeys(raw.counters, counterAllowed, 'snapshot.counters');
   if (cErr !== null) return cErr;
@@ -220,6 +232,8 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
   if (!isNonNegInt(traceSeq)) return 'snapshot.counters.traceSeq must be a non-negative integer';
   const scenarioTriggerSeq = version === 3 ? raw.counters.scenarioTriggerSeq : 0;
   if (!isNonNegInt(scenarioTriggerSeq)) return 'snapshot.counters.scenarioTriggerSeq must be a non-negative integer';
+  const actorRuleSeq = version === 3 && raw.counters.actorRuleSeq !== undefined ? raw.counters.actorRuleSeq : 0;
+  if (!isNonNegInt(actorRuleSeq)) return 'snapshot.counters.actorRuleSeq must be a non-negative integer';
   if (!Array.isArray(raw.repos)) return 'snapshot.repos must be an array';
 
   const repos: RepoRec[] = [];
@@ -595,7 +609,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
       if (typeof tr.timestamp !== 'string') return `${tLabel}.timestamp must be a string`;
       if (typeof tr.op !== 'string' || tr.op === '') return `${tLabel}.op must be a non-empty string`;
       if (typeof tr.surface !== 'string' || !TRACE_SURFACES.has(tr.surface)) return `${tLabel}.surface is invalid`;
-      if (typeof tr.actor !== 'string' || !TRACE_ACTORS.has(tr.actor)) return `${tLabel}.actor is invalid`;
+      if (!isValidTraceActor(tr.actor)) return `${tLabel}.actor is invalid`;
       if (tr.repo !== null && (typeof tr.repo !== 'string' || tr.repo === '')) return `${tLabel}.repo must be a non-empty string or null`;
       if (tr.number !== null && (!isNonNegInt(tr.number) || tr.number < 1)) return `${tLabel}.number must be a positive integer or null`;
       if (tr.branch !== null && typeof tr.branch !== 'string') return `${tLabel}.branch must be a string or null`;
@@ -652,14 +666,49 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
     }
   }
 
+  const actors: ActorRuleRec[] = [];
+  if (version === 3 && raw.actors !== undefined) {
+    if (!Array.isArray(raw.actors)) return 'snapshot.actors must be an array';
+    for (let i = 0; i < raw.actors.length; i += 1) {
+      const ar = raw.actors[i];
+      const aLabel = `snapshot.actors[${i}]`;
+      if (!isRecord(ar)) return `${aLabel} must be an object`;
+      const aErr = checkKeys(ar, ['id', 'name', 'when', 'match', 'action', 'maxFires', 'triggeredByActors', 'matchCount', 'firedCount'], aLabel);
+      if (aErr !== null) return aErr;
+      if (!isNonNegInt(ar.id) || ar.id < 1) return `${aLabel}.id must be a positive integer`;
+      if (!isValidActorName(ar.name)) return `${aLabel}.name must match [A-Za-z0-9._-]+`;
+      if (typeof ar.when !== 'string' || ar.when === '') return `${aLabel}.when must be a non-empty string`;
+      const match = parseActorMatch(ar.match, `${aLabel}.match`);
+      if (typeof match === 'string') return match;
+      const action = parseActorAction(ar.action, `${aLabel}.action`);
+      if (typeof action === 'string') return action;
+      if (!isNonNegInt(ar.maxFires) || ar.maxFires < 1) return `${aLabel}.maxFires must be a positive integer`;
+      if (typeof ar.triggeredByActors !== 'boolean') return `${aLabel}.triggeredByActors must be a boolean`;
+      if (!isNonNegInt(ar.matchCount)) return `${aLabel}.matchCount must be a non-negative integer`;
+      if (!isNonNegInt(ar.firedCount)) return `${aLabel}.firedCount must be a non-negative integer`;
+      actors.push({
+        id: ar.id,
+        name: ar.name,
+        when: ar.when,
+        match: match as ActorMatchSpec,
+        action: action as ActorActionSpec,
+        maxFires: ar.maxFires,
+        triggeredByActors: ar.triggeredByActors,
+        matchCount: ar.matchCount,
+        firedCount: ar.firedCount,
+      });
+    }
+  }
+
   return {
     version,
     viewerLogin: raw.viewerLogin,
-    counters: { repoIdSeq: raw.counters.repoIdSeq, tickSeq: raw.counters.tickSeq, eventSeq, traceSeq, scenarioTriggerSeq },
+    counters: { repoIdSeq: raw.counters.repoIdSeq, tickSeq: raw.counters.tickSeq, eventSeq, traceSeq, scenarioTriggerSeq, actorRuleSeq },
     repos,
     events,
     trace,
     scenarios,
+    actors,
   };
 }
 
@@ -673,4 +722,5 @@ export function applySnapshot(store: Store, snap: ParsedSnapshot): void {
   store.events = snap.events;
   store.trace = snap.trace;
   store.scenarios = snap.scenarios;
+  store.actors = snap.actors;
 }

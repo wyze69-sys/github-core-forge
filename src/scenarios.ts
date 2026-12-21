@@ -7,6 +7,7 @@ import {
   CHECK_STATUSES,
   checkKeys,
   isRecord,
+  isValidTraceActor,
   type CheckConclusion,
   type CheckStatus,
   type RepoRec,
@@ -20,7 +21,6 @@ import {
 import { branchRef, commitTree, emptyTreeSha, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 import { dismissStaleReviewsForBranch, ensureBranch, forgeAuthor, submitPullReview, upsertCheckRun } from './rest.ts';
 
-const TRACE_ACTORS = new Set<string>(['agent', 'evaluator', 'scenario']);
 const REVIEW_EVENTS = new Set<string>(['APPROVE', 'REQUEST_CHANGES', 'COMMENT']);
 
 export interface ParsedScenarioTrigger {
@@ -70,8 +70,8 @@ export function parseScenarioMatch(raw: unknown, label: string): ScenarioMatchSp
     out.path = raw.path;
   }
   if (raw.actor !== undefined) {
-    if (typeof raw.actor !== 'string' || !TRACE_ACTORS.has(raw.actor)) return `${label}.actor is invalid`;
-    out.actor = raw.actor as TraceActor;
+    if (!isValidTraceActor(raw.actor)) return `${label}.actor is invalid`;
+    out.actor = raw.actor;
   }
   if (raw.status !== undefined) {
     if (typeof raw.status !== 'number' && typeof raw.status !== 'string') return `${label}.status must be a number or string`;
@@ -526,7 +526,7 @@ export function runScenarioTriggers(store: Store, entry: TraceEntry): void {
     const wanted = trigger.match.occurrence ?? 1;
     if (trigger.matchCount === wanted) {
       trigger.firedCount += 1;
-      executeScenarioAction(store, trigger);
+      store.runWithEventActor('scenario', () => executeScenarioAction(store, trigger));
     }
   }
 }

@@ -25,6 +25,9 @@ Sandbox:
   trace [--since N] [--type T]             GET /__sandbox/trace
   verify <task.json | file.forge | ->     Evaluate behavioral assertions over trace + state
   scenario run <file.json | ->             Seed (if present) and install scenario triggers
+  actors install <file.json | ->           POST /__sandbox/actors from file or stdin
+  actors list                              GET /__sandbox/actors
+  actors clear                             DELETE /__sandbox/actors
   record start [--assertions <file.json>]  POST /__sandbox/record/start
   record stop                              POST /__sandbox/record/stop
   record export <file.forge> [--assertions <file.json>]
@@ -483,6 +486,59 @@ async function run(): Promise<number> {
     if (parsed.json) printJson({ ok: true, name: installed.name, triggers: installed.triggers, ...(seeded !== null ? { seed: seeded } : {}) });
     else process.stdout.write(`installed scenario "${installed.name}" (${installed.triggers} trigger(s))\n`);
     return 0;
+  }
+
+  if (first === 'actors') {
+    const sub = argv[1];
+    if (sub === 'install') {
+      const parsed = parseArgs(argv.slice(2), new Set());
+      if (parsed.help) { process.stdout.write(USAGE); return 0; }
+      const file = parsed.positionals[0];
+      if (!file) throw new UsageError('missing <file.json> argument (use - for stdin)');
+      if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
+      const rawText = await readInput(file);
+      let raw: unknown;
+      try {
+        raw = JSON.parse(rawText);
+      } catch (err) {
+        throw new UsageError(`invalid JSON in ${file}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+        throw new UsageError('actors file must be a JSON object');
+      }
+      const obj = raw as Record<string, unknown>;
+      const payload: Record<string, unknown> = { actors: obj.actors };
+      if (obj.name !== undefined) payload.name = obj.name;
+      if (obj.replace !== undefined) payload.replace = obj.replace;
+      const res = await request(parsed.url, 'POST', '/__sandbox/actors', JSON.stringify(payload), sandboxToken()) as { ok: boolean; actors: number };
+      if (parsed.json) printJson(res);
+      else process.stdout.write(`installed ${res.actors} actor rule(s)\n`);
+      return 0;
+    }
+    if (sub === 'list') {
+      const parsed = parseArgs(argv.slice(2), new Set());
+      if (parsed.help) { process.stdout.write(USAGE); return 0; }
+      if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument: ${parsed.positionals[0]}`);
+      const res = await request(parsed.url, 'GET', '/__sandbox/actors', undefined, sandboxToken()) as { actors: { id: number; name: string; when: string; firedCount: number; maxFires: number }[] };
+      if (parsed.json) printJson(res);
+      else if (res.actors.length === 0) process.stdout.write('(no actors)\n');
+      else {
+        for (const a of res.actors) {
+          process.stdout.write(`#${a.id}  ${a.name}  when=${a.when}  fired=${a.firedCount}/${a.maxFires}\n`);
+        }
+      }
+      return 0;
+    }
+    if (sub === 'clear') {
+      const parsed = parseArgs(argv.slice(2), new Set());
+      if (parsed.help) { process.stdout.write(USAGE); return 0; }
+      if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument: ${parsed.positionals[0]}`);
+      const res = await request(parsed.url, 'DELETE', '/__sandbox/actors', undefined, sandboxToken());
+      if (parsed.json) printJson(res);
+      else process.stdout.write('cleared actors\n');
+      return 0;
+    }
+    throw new UsageError(`unknown actors subcommand: ${sub ?? '(missing)'} (expected install, list, or clear)`);
   }
 
   if (first === 'record') {

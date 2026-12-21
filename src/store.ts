@@ -49,8 +49,22 @@ export interface ForgeEvent {
 }
 
 export type TraceSurface = 'rest' | 'graphql' | 'mcp' | 'git' | 'sandbox';
-export type TraceActor = 'agent' | 'evaluator' | 'scenario';
-export type MutationOrigin = 'direct' | 'merge' | 'seed' | 'scenario' | null;
+export type TraceActor = 'agent' | 'evaluator' | 'scenario' | `actor:${string}`;
+export type MutationOrigin = 'direct' | 'merge' | 'seed' | 'scenario' | 'actor' | null;
+
+const ACTOR_NAME_RE = /^[A-Za-z0-9._-]+$/;
+
+export function isValidActorName(v: unknown): v is string {
+  return typeof v === 'string' && ACTOR_NAME_RE.test(v);
+}
+
+export function isValidTraceActor(v: unknown): v is TraceActor {
+  if (v === 'agent' || v === 'evaluator' || v === 'scenario') return true;
+  if (typeof v === 'string' && v.startsWith('actor:')) {
+    return ACTOR_NAME_RE.test(v.slice('actor:'.length));
+  }
+  return false;
+}
 
 export interface TraceEntry {
   seq: number;
@@ -107,6 +121,39 @@ export interface ScenarioTriggerRec {
   matchCount: number;
   firedCount: number;
   maxFires: number;
+}
+
+export interface ActorMatchSpec {
+  repo?: string;
+  branch?: string;
+  number?: number;
+  contains?: string;
+  occurrence?: number;
+  min_occurrence?: number;
+}
+
+export type ActorActionSpec =
+  | { type: 'add_comment'; repo?: string; number?: number; body: string }
+  | { type: 'create_check_run'; repo?: string; name: string; head_sha?: string; ref?: string; status: CheckStatus; conclusion?: CheckConclusion }
+  | { type: 'submit_review'; repo?: string; number?: number; event: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'; body?: string; author?: string; comments?: unknown[] }
+  | { type: 'commit_file'; repo?: string; branch?: string; path: string; content: string; message?: string }
+  | { type: 'close_issue'; repo?: string; number?: number };
+
+export interface ActorRuleRec {
+  id: number;
+  name: string;
+  when: string;
+  match: ActorMatchSpec;
+  action: ActorActionSpec;
+  maxFires: number;
+  triggeredByActors: boolean;
+  matchCount: number;
+  firedCount: number;
+}
+
+export interface QueuedActorEvent {
+  event: ForgeEvent;
+  sourceActor: TraceActor | null;
 }
 
 export interface ScenarioBundleEntry {
@@ -294,14 +341,29 @@ export class Store {
   private eventSeq = 0;
   private traceSeq = 0;
   private scenarioTriggerSeq = 0;
+  private actorRuleSeq = 0;
   events: ForgeEvent[] = [];
   trace: TraceEntry[] = [];
   scenarios: ScenarioTriggerRec[] = [];
+  actors: ActorRuleRec[] = [];
+  pendingActorEvents: QueuedActorEvent[] = [];
+  private activeEventActor: TraceActor | null = null;
   recording: RecordingState | null = null;
   traceEnabled = process.env.FORGE_TRACE !== '0';
   onTraceRecorded: ((entry: TraceEntry) => void) | null = null;
   private isoCacheTick = -1;
   private isoCacheText = '';
+
+  /** Execute a synchronous callback with an explicit actor tagged on emitted events. */
+  runWithEventActor<T>(actor: TraceActor, fn: () => T): T {
+    const prev = this.activeEventActor;
+    this.activeEventActor = actor;
+    try {
+      return fn();
+    } finally {
+      this.activeEventActor = prev;
+    }
+  }
 
   /** Record a deterministic domain event in monotonic seq order. */
   recordEvent(type: EventType, action: string, repoName: string, payload: Record<string, unknown>): ForgeEvent {
@@ -315,6 +377,9 @@ export class Store {
       payload,
     };
     this.events.push(event);
+    if (this.actors.length > 0 && this.activeEventActor !== 'evaluator') {
+      this.pendingActorEvents.push({ event, sourceActor: this.activeEventActor });
+    }
     return event;
   }
 
@@ -487,6 +552,12 @@ export class Store {
     return this.scenarioTriggerSeq;
   }
 
+  /** Advance and return the next deterministic actor rule id. */
+  nextActorRuleId(): number {
+    this.actorRuleSeq += 1;
+    return this.actorRuleSeq;
+  }
+
   /** Restore the store to the exact empty state of a fresh process. */
   reset(): void {
     this.repos.clear();
@@ -496,32 +567,38 @@ export class Store {
     this.eventSeq = 0;
     this.traceSeq = 0;
     this.scenarioTriggerSeq = 0;
+    this.actorRuleSeq = 0;
     this.events = [];
     this.trace = [];
     this.scenarios = [];
+    this.actors = [];
+    this.pendingActorEvents = [];
+    this.activeEventActor = null;
     this.recording = null;
     this.isoCacheTick = -1;
     this.isoCacheText = '';
   }
 
   /** Export internal deterministic counters for snapshot serialization. */
-  getCounters(): { repoIdSeq: number; tickSeq: number; eventSeq: number; traceSeq: number; scenarioTriggerSeq: number } {
+  getCounters(): { repoIdSeq: number; tickSeq: number; eventSeq: number; traceSeq: number; scenarioTriggerSeq: number; actorRuleSeq: number } {
     return {
       repoIdSeq: this.repoIdSeq,
       tickSeq: this.tickSeq,
       eventSeq: this.eventSeq,
       traceSeq: this.traceSeq,
       scenarioTriggerSeq: this.scenarioTriggerSeq,
+      actorRuleSeq: this.actorRuleSeq,
     };
   }
 
   /** Restore internal deterministic counters from a validated snapshot. */
-  setCounters(counters: { repoIdSeq: number; tickSeq: number; eventSeq?: number; traceSeq?: number; scenarioTriggerSeq?: number }): void {
+  setCounters(counters: { repoIdSeq: number; tickSeq: number; eventSeq?: number; traceSeq?: number; scenarioTriggerSeq?: number; actorRuleSeq?: number }): void {
     this.repoIdSeq = counters.repoIdSeq;
     this.tickSeq = counters.tickSeq;
     this.eventSeq = counters.eventSeq ?? 0;
     this.traceSeq = counters.traceSeq ?? 0;
     this.scenarioTriggerSeq = counters.scenarioTriggerSeq ?? 0;
+    this.actorRuleSeq = counters.actorRuleSeq ?? 0;
     this.isoCacheTick = -1;
     this.isoCacheText = '';
   }

@@ -11,6 +11,7 @@ import { routeGit } from './gitserver.ts';
 import { routeGraphql } from './graphql.ts';
 import { applySnapshot, exportSnapshot, parseSnapshot } from './snapshot.ts';
 import { installScenario, parseScenarioPayload, runScenarioTriggers } from './scenarios.ts';
+import { drainActorEvents, installActors, parseActorsPayload } from './actors.ts';
 import { BUNDLE_FORMAT_VERSION, buildBundleTar, sha256Hex } from './bundle.ts';
 import { TaskUsageError, evaluateAssertions, parseTaskFile, type SnapshotView, type TaskSpec } from './verify.ts';
 
@@ -375,7 +376,14 @@ function authorized(req: IncomingMessage, token: string): boolean {
 
 export function createApp(): Server {
   const store = new Store();
-  store.onTraceRecorded = (entry) => runScenarioTriggers(store, entry);
+  store.onTraceRecorded = (entry) => {
+    runScenarioTriggers(store, entry);
+    if (entry.origin !== 'seed') {
+      drainActorEvents(store, entry.actor);
+    } else {
+      store.pendingActorEvents = [];
+    }
+  };
   const agentToken = process.env.FORGE_SHOP_TOKEN ?? '';
   const evaluatorToken = process.env.FORGE_EVALUATOR_TOKEN ?? '';
 
@@ -600,6 +608,30 @@ async function handle(
 
   if (method === 'DELETE' && path === '/__sandbox/scenario') {
     store.scenarios = [];
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (method === 'GET' && path === '/__sandbox/actors') {
+    sendJson(res, 200, { actors: store.actors });
+    return;
+  }
+
+  if (method === 'POST' && path === '/__sandbox/actors') {
+    const body = await jsonBody(req, res);
+    if (body === undefined) return;
+    const parsed = parseActorsPayload(body);
+    if (typeof parsed === 'string') {
+      badRequest(res, parsed);
+      return;
+    }
+    const installed = installActors(store, parsed);
+    sendJson(res, 200, { ok: true, actors: installed.length });
+    return;
+  }
+
+  if (method === 'DELETE' && path === '/__sandbox/actors') {
+    store.actors = [];
     sendJson(res, 200, { ok: true });
     return;
   }
