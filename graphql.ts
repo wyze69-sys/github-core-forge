@@ -627,12 +627,16 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         comments: [],
       };
       repo.issues.set(issue.number, issue);
+      store.recordEvent('issues', 'opened', repo.name, { number: issue.number, title: issue.title });
       return new GObj('CreateIssuePayload', { issue: issueGObj(repo, issue) });
     }
     case 'closeIssue': {
       const found = findIssueByGlobalId(store, String(input.issueId ?? ''));
       if (found === null) throw new FieldError('issue not found for closeIssue');
-      found.issue.state = 'closed';
+      if (found.issue.state !== 'closed') {
+        found.issue.state = 'closed';
+        store.recordEvent('issues', 'closed', found.repo.name, { number: found.issue.number, title: found.issue.title });
+      }
       return new GObj('CloseIssuePayload', { issue: issueGObj(found.repo, found.issue) });
     }
     case 'createPullRequest': {
@@ -664,6 +668,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         number: pull.number, title: pull.title, body: pull.body, state: 'open',
         labels: [], seq: pull.seq, isPull: true, comments: [],
       });
+      store.recordEvent('pull_request', 'opened', repo.name, { number: pull.number, head: headRef, base: baseRef });
       return new GObj('CreatePullRequestPayload', { pullRequest: pullGObj(repo, pull) });
     }
     case 'mergePullRequest': {
@@ -682,6 +687,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         seq: nextSeq(found.repo),
       };
       found.issue.comments.push(comment);
+      store.recordEvent('issue_comment', 'created', found.repo.name, { id: comment.id, issue_number: found.issue.number });
       const node = new GObj('IssueComment', { repo: found.repo, issue: found.issue, comment });
       return new GObj('AddCommentPayload', {
         commentEdge: new GObj('CommentEdge', { node, cursor: cursorOf(comment.seq) }),

@@ -220,6 +220,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
         comments: [] as { id: number; body: string; seq: number }[],
       };
       repo.issues.set(number, issue);
+      store.recordEvent('issues', 'opened', repo.name, { number, title: issue.title });
       return toolOk(issueJson(store, repo, issue, origin));
     }
     case 'list_issues': {
@@ -266,6 +267,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       repo.issues.set(number, {
         number, title, body: pull.body, state: 'open', labels: [], seq: number, isPull: true, comments: [],
       });
+      store.recordEvent('pull_request', 'opened', repo.name, { number, head: headRef, base: baseRef });
       return toolOk(pullJson(store, repo, pull, origin));
     }
     case 'merge_pull_request': {
@@ -292,10 +294,12 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       if (filePath === '' || message === '' || typeof args.content !== 'string') return null;
       const branch = strArg(args, 'branch') || repo.defaultBranch;
       ensureBranch(store, repo, branch);
+      const before = repo.refs.get(branchRef(branch)) ?? '0'.repeat(40);
       const treeSha = tipTree(repo, branchRef(branch)) ?? emptyTreeSha(repo);
       const blobSha = writeObject(repo, 'blob', Buffer.from(args.content, 'utf8'));
       const newTree = setBlobAtPath(repo, treeSha, filePath, blobSha);
       const commitSha = commitTree(repo, branch, newTree, message, forgeAuthor(store));
+      store.recordEvent('push', 'pushed', repo.name, { ref: branchRef(branch), before, after: commitSha });
       return toolOk({ sha: commitSha, commit_sha: commitSha, blob_sha: blobSha, path: filePath, branch, message });
     }
     case 'read_file': {
@@ -335,6 +339,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       const sha = resolveCommit(repo, branchRef(from)) ?? resolveCommit(repo, from);
       if (sha === null) return toolErr(`Source ref not found: ${from}`);
       repo.refs.set(targetRef, sha);
+      store.recordEvent('create', 'branch', repo.name, { ref: name, sha });
       return toolOk({ name, ref: targetRef, sha });
     }
     case 'list_pull_requests': {
@@ -373,6 +378,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
         seq: issue.comments.length + 1,
       };
       issue.comments.push(comment);
+      store.recordEvent('issue_comment', 'created', repo.name, { id: comment.id, issue_number: issue.number });
       return toolOk(commentJson(store, repo, issue.number, comment, origin));
     }
     case 'create_check_run': {

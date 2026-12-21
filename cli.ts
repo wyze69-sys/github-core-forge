@@ -16,6 +16,7 @@ Sandbox:
   health                                   GET /healthz
   reset                                    POST /__sandbox/reset
   seed <file.json | ->                     POST /__sandbox/seed from file or stdin
+  events [--since N] [--type T]            GET /__sandbox/events
   snapshot export [file]                   GET /__sandbox/snapshot to file or stdout
   snapshot import <file | ->               POST /__sandbox/snapshot from file or stdin
 
@@ -52,6 +53,8 @@ interface ParsedArgs {
   state?: string;
   title?: string;
   body?: string;
+  since?: number;
+  type?: string;
 }
 
 function takeValue(argv: string[], i: number, flag: string): string {
@@ -117,6 +120,19 @@ function parseArgs(argv: string[], allowedFlags: Set<string>): ParsedArgs {
       }
       if (arg === '--body') {
         out.body = takeValue(argv, i, '--body');
+        i += 1;
+        continue;
+      }
+      if (arg === '--since') {
+        const raw = takeValue(argv, i, '--since');
+        const num = Number(raw);
+        if (!Number.isInteger(num) || num < 0) throw new UsageError(`invalid --since: ${raw}`);
+        out.since = num;
+        i += 1;
+        continue;
+      }
+      if (arg === '--type') {
+        out.type = takeValue(argv, i, '--type');
         i += 1;
         continue;
       }
@@ -249,6 +265,27 @@ async function run(): Promise<number> {
     else {
       for (const r of data.repos) {
         process.stdout.write(`${r.name}  branches=[${r.branches.join(',')}]  issues=${r.issues.length}  head=${r.head_sha?.slice(0, 7) ?? 'empty'}\n`);
+      }
+    }
+    return 0;
+  }
+
+  if (first === 'events') {
+    const parsed = parseArgs(argv.slice(1), new Set(['--since', '--type']));
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument: ${parsed.positionals[0]}`);
+    const params = new URLSearchParams();
+    if (parsed.since !== undefined) params.set('since', String(parsed.since));
+    if (parsed.type !== undefined) params.set('type', parsed.type);
+    const qs = params.toString();
+    const data = await request(parsed.url, 'GET', `/__sandbox/events${qs ? `?${qs}` : ''}`) as {
+      events: { seq: number; type: string; action: string; repo: string; payload: Record<string, unknown> }[];
+    };
+    if (parsed.json) printJson(data);
+    else if (data.events.length === 0) process.stdout.write('(no events)\n');
+    else {
+      for (const e of data.events) {
+        process.stdout.write(`#${e.seq}  ${e.type}.${e.action}  ${e.repo}  ${JSON.stringify(e.payload)}\n`);
       }
     }
     return 0;

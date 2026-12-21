@@ -2,10 +2,11 @@
 // strictly validated restoration. Maps are always emitted in sorted key order
 // so export -> reset -> import -> export is byte-identical.
 
-import { CHECK_CONCLUSIONS, CHECK_STATUSES, checkKeys, isRecord, type CheckConclusion, type CheckRunRec, type CheckStatus, type GitObject, type IssueCommentRec, type IssueRec, type LabelRec, type PullRec, type RepoRec, type Store } from './store.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, checkKeys, isRecord, type CheckConclusion, type CheckRunRec, type CheckStatus, type EventType, type ForgeEvent, type GitObject, type IssueCommentRec, type IssueRec, type LabelRec, type PullRec, type RepoRec, type Store } from './store.ts';
 
 const OBJECT_TYPES = new Set<string>(['blob', 'tree', 'commit', 'tag']);
 const ISSUE_STATES = new Set<string>(['open', 'closed']);
+const EVENT_TYPES = new Set<string>(['repository', 'create', 'push', 'issues', 'issue_comment', 'pull_request', 'check_run']);
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 function isNonNegInt(v: unknown): v is number {
@@ -25,10 +26,11 @@ function decodeBase64Strict(raw: unknown, label: string): Buffer | string {
 }
 
 interface ParsedSnapshot {
-  version: 1;
+  version: 1 | 2;
   viewerLogin: string | null;
-  counters: { repoIdSeq: number; tickSeq: number };
+  counters: { repoIdSeq: number; tickSeq: number; eventSeq: number };
   repos: RepoRec[];
+  events: ForgeEvent[];
 }
 
 export function exportSnapshot(store: Store): Record<string, unknown> {
@@ -92,23 +94,40 @@ export function exportSnapshot(store: Store): Record<string, unknown> {
   }));
 
   return {
-    version: 1,
+    version: 2,
     viewerLogin: store.viewerLogin,
     counters: store.getCounters(),
     repos,
+    events: store.events.map((e) => ({
+      seq: e.seq,
+      timestamp: e.timestamp,
+      type: e.type,
+      action: e.action,
+      repo: e.repo,
+      payload: e.payload,
+    })),
   };
 }
 
 export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | string {
-  const rootErr = checkKeys(raw, ['version', 'viewerLogin', 'counters', 'repos'], 'snapshot');
+  if (raw.version !== 1 && raw.version !== 2) {
+    return `unsupported snapshot version: ${String(raw.version)} (expected 1 or 2)`;
+  }
+  const version = raw.version;
+  const rootAllowed = version === 2
+    ? ['version', 'viewerLogin', 'counters', 'repos', 'events']
+    : ['version', 'viewerLogin', 'counters', 'repos'];
+  const rootErr = checkKeys(raw, rootAllowed, 'snapshot');
   if (rootErr !== null) return rootErr;
-  if (raw.version !== 1) return `unsupported snapshot version: ${String(raw.version)} (expected 1)`;
   if (raw.viewerLogin !== null && typeof raw.viewerLogin !== 'string') return 'snapshot.viewerLogin must be a string or null';
   if (!isRecord(raw.counters)) return 'snapshot.counters must be an object';
-  const cErr = checkKeys(raw.counters, ['repoIdSeq', 'tickSeq'], 'snapshot.counters');
+  const counterAllowed = version === 2 ? ['repoIdSeq', 'tickSeq', 'eventSeq'] : ['repoIdSeq', 'tickSeq'];
+  const cErr = checkKeys(raw.counters, counterAllowed, 'snapshot.counters');
   if (cErr !== null) return cErr;
   if (!isNonNegInt(raw.counters.repoIdSeq)) return 'snapshot.counters.repoIdSeq must be a non-negative integer';
   if (!isNonNegInt(raw.counters.tickSeq)) return 'snapshot.counters.tickSeq must be a non-negative integer';
+  const eventSeq = version === 2 ? raw.counters.eventSeq : 0;
+  if (!isNonNegInt(eventSeq)) return 'snapshot.counters.eventSeq must be a non-negative integer';
   if (!Array.isArray(raw.repos)) return 'snapshot.repos must be an array';
 
   const repos: RepoRec[] = [];
@@ -302,11 +321,38 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
     });
   }
 
+  const events: ForgeEvent[] = [];
+  if (version === 2) {
+    if (!Array.isArray(raw.events)) return 'snapshot.events must be an array';
+    for (let i = 0; i < raw.events.length; i += 1) {
+      const ev = raw.events[i];
+      const evLabel = `snapshot.events[${i}]`;
+      if (!isRecord(ev)) return `${evLabel} must be an object`;
+      const evErr = checkKeys(ev, ['seq', 'timestamp', 'type', 'action', 'repo', 'payload'], evLabel);
+      if (evErr !== null) return evErr;
+      if (!isNonNegInt(ev.seq) || ev.seq < 1) return `${evLabel}.seq must be a positive integer`;
+      if (typeof ev.timestamp !== 'string') return `${evLabel}.timestamp must be a string`;
+      if (typeof ev.type !== 'string' || !EVENT_TYPES.has(ev.type)) return `${evLabel}.type is invalid`;
+      if (typeof ev.action !== 'string' || ev.action === '') return `${evLabel}.action must be a non-empty string`;
+      if (typeof ev.repo !== 'string' || ev.repo === '') return `${evLabel}.repo must be a non-empty string`;
+      if (!isRecord(ev.payload)) return `${evLabel}.payload must be an object`;
+      events.push({
+        seq: ev.seq,
+        timestamp: ev.timestamp,
+        type: ev.type as EventType,
+        action: ev.action,
+        repo: ev.repo,
+        payload: ev.payload,
+      });
+    }
+  }
+
   return {
-    version: 1,
+    version,
     viewerLogin: raw.viewerLogin,
-    counters: { repoIdSeq: raw.counters.repoIdSeq, tickSeq: raw.counters.tickSeq },
+    counters: { repoIdSeq: raw.counters.repoIdSeq, tickSeq: raw.counters.tickSeq, eventSeq },
     repos,
+    events,
   };
 }
 
@@ -317,4 +363,5 @@ export function applySnapshot(store: Store, snap: ParsedSnapshot): void {
   for (const repo of snap.repos) {
     store.repos.set(repo.name, repo);
   }
+  store.events = snap.events;
 }

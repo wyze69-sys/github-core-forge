@@ -291,7 +291,7 @@ async function uploadPack(req: IncomingMessage, res: ServerResponse, repo: RepoR
 }
 
 /** The receive-pack POST: ref-update commands, a pack, and a report-status reply. */
-async function receivePack(req: IncomingMessage, res: ServerResponse, repo: RepoRec): Promise<void> {
+async function receivePack(store: Store, req: IncomingMessage, res: ServerResponse, repo: RepoRec): Promise<void> {
   const body = await readBody(req);
   const { packets, rest } = parsePackets(body);
   const commandLines = packets
@@ -355,6 +355,17 @@ async function receivePack(req: IncomingMessage, res: ServerResponse, repo: Repo
       }
     }
     repo.refs.set(command.ref, command.newOid);
+    if (current === ZERO_OID && command.ref.startsWith('refs/heads/')) {
+      store.recordEvent('create', 'branch', repo.name, {
+        ref: command.ref.slice('refs/heads/'.length),
+        sha: command.newOid,
+      });
+    }
+    store.recordEvent('push', 'pushed', repo.name, {
+      ref: command.ref,
+      before: current,
+      after: command.newOid,
+    });
     report.push(`ok ${command.ref}`);
   }
 
@@ -393,7 +404,7 @@ export async function routeGit(
       return true;
     }
     if (sub === 'git-receive-pack' && (req.method ?? 'GET') === 'POST') {
-      await receivePack(req, res, repo);
+      await receivePack(store, req, res, repo);
       return true;
     }
   } catch {

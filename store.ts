@@ -28,6 +28,24 @@ export function checkKeys(obj: Record<string, unknown>, allowed: string[], label
   return null;
 }
 
+export type EventType =
+  | 'repository'
+  | 'create'
+  | 'push'
+  | 'issues'
+  | 'issue_comment'
+  | 'pull_request'
+  | 'check_run';
+
+export interface ForgeEvent {
+  seq: number;
+  timestamp: string;
+  type: EventType;
+  action: string;
+  repo: string;
+  payload: Record<string, unknown>;
+}
+
 export interface GitObject {
   type: 'blob' | 'tree' | 'commit' | 'tag';
   /** Raw object payload (for a commit: the header lines plus message; for a tree: binary entries). */
@@ -115,8 +133,39 @@ export class Store {
   viewerLogin: string | null = null;
   private repoIdSeq = 5000;
   private tickSeq = 0;
+  private eventSeq = 0;
+  events: ForgeEvent[] = [];
   private isoCacheTick = -1;
   private isoCacheText = '';
+
+  /** Record a deterministic domain event in monotonic seq order. */
+  recordEvent(type: EventType, action: string, repoName: string, payload: Record<string, unknown>): ForgeEvent {
+    this.eventSeq += 1;
+    const event: ForgeEvent = {
+      seq: this.eventSeq,
+      timestamp: this.peekIso(),
+      type,
+      action,
+      repo: `${this.login()}/${repoName}`,
+      payload,
+    };
+    this.events.push(event);
+    return event;
+  }
+
+  /** Return recorded events in monotonic seq order, optionally filtered. */
+  getEvents(opts: { since?: number; type?: string } = {}): ForgeEvent[] {
+    let items = this.events;
+    if (opts.since !== undefined) {
+      const since = opts.since;
+      items = items.filter((e) => e.seq > since);
+    }
+    if (opts.type !== undefined && opts.type !== '') {
+      const wanted = opts.type;
+      items = items.filter((e) => e.type === wanted);
+    }
+    return items;
+  }
 
   /** The ISO string for a tick: a pure function of the tick, so it is memoized. */
   private isoFor(tick: number): string {
@@ -188,6 +237,12 @@ export class Store {
     };
     this.repoIdSeq += 1;
     this.repos.set(name, repo);
+    this.recordEvent('repository', 'created', name, {
+      id: repo.id,
+      name: repo.name,
+      default_branch: repo.defaultBranch,
+      private: repo.isPrivate,
+    });
     return repo;
   }
 
@@ -214,19 +269,22 @@ export class Store {
     this.viewerLogin = null;
     this.repoIdSeq = 5000;
     this.tickSeq = 0;
+    this.eventSeq = 0;
+    this.events = [];
     this.isoCacheTick = -1;
     this.isoCacheText = '';
   }
 
   /** Export internal deterministic counters for snapshot serialization. */
-  getCounters(): { repoIdSeq: number; tickSeq: number } {
-    return { repoIdSeq: this.repoIdSeq, tickSeq: this.tickSeq };
+  getCounters(): { repoIdSeq: number; tickSeq: number; eventSeq: number } {
+    return { repoIdSeq: this.repoIdSeq, tickSeq: this.tickSeq, eventSeq: this.eventSeq };
   }
 
   /** Restore internal deterministic counters from a validated snapshot. */
-  setCounters(counters: { repoIdSeq: number; tickSeq: number }): void {
+  setCounters(counters: { repoIdSeq: number; tickSeq: number; eventSeq?: number }): void {
     this.repoIdSeq = counters.repoIdSeq;
     this.tickSeq = counters.tickSeq;
+    this.eventSeq = counters.eventSeq ?? 0;
     this.isoCacheTick = -1;
     this.isoCacheText = '';
   }

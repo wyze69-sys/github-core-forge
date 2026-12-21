@@ -85,10 +85,12 @@ function parseSeed(raw: Record<string, unknown>): SeedRepo[] | string {
 function commitSeedFiles(store: Store, repo: NonNullable<ReturnType<Store['createRepo']>>, branch: string, files: SeedFile[]): void {
   ensureBranch(store, repo, branch);
   for (const file of files) {
+    const before = repo.refs.get(branchRef(branch)) ?? '0'.repeat(40);
     const treeSha = tipTree(repo, branchRef(branch)) ?? emptyTreeSha(repo);
     const blobSha = writeObject(repo, 'blob', Buffer.from(file.content, 'utf8'));
     const newTree = setBlobAtPath(repo, treeSha, file.path, blobSha);
-    commitTree(repo, branch, newTree, `seed: ${file.path}`, forgeAuthor(store));
+    const commitSha = commitTree(repo, branch, newTree, `seed: ${file.path}`, forgeAuthor(store));
+    store.recordEvent('push', 'pushed', repo.name, { ref: branchRef(branch), before, after: commitSha });
   }
 }
 
@@ -110,6 +112,7 @@ function applySeed(store: Store, repos: SeedRepo[]): Record<string, unknown> {
       repo.issues.set(number, {
         number, title: iss.title, body: iss.body, state: 'open', labels: [], seq: number, isPull: false, comments: [],
       });
+      store.recordEvent('issues', 'opened', repo.name, { number, title: iss.title });
       issueNumbers.push(number);
     }
     const branches = [...repo.refs.keys()]
@@ -203,6 +206,22 @@ async function handle(store: Store, token: string, req: IncomingMessage, res: Se
     } catch (err) {
       badRequest(res, err instanceof Error ? err.message : String(err));
     }
+    return;
+  }
+
+  if (method === 'GET' && path === '/__sandbox/events') {
+    const sinceParam = url.searchParams.get('since');
+    let since: number | undefined;
+    if (sinceParam !== null && sinceParam !== '') {
+      const parsed = Number(sinceParam);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        badRequest(res, 'query parameter "since" must be a non-negative integer');
+        return;
+      }
+      since = parsed;
+    }
+    const typeParam = url.searchParams.get('type') ?? undefined;
+    sendJson(res, 200, { events: store.getEvents({ since, type: typeParam }) });
     return;
   }
 

@@ -349,7 +349,13 @@ async function routeRepoSub(
       validationFailed(res, 'Reference', 'sha', 'invalid');
       return true;
     }
+    const existed = repo.refs.has(ref);
+    const before = repo.refs.get(ref) ?? '0'.repeat(40);
     repo.refs.set(ref, sha);
+    if (!existed && ref.startsWith('refs/heads/')) {
+      store.recordEvent('create', 'branch', repo.name, { ref: ref.slice('refs/heads/'.length), sha });
+    }
+    store.recordEvent('push', 'pushed', repo.name, { ref, before, after: sha });
     sendJson(res, 201, { ref, node_id: nodeId('Ref', repo.id), url: `${origin}/api/v3/repos/${store.login()}/${repo.name}/git/refs/${ref}`, object: { sha, type: 'commit' } });
     return true;
   }
@@ -576,6 +582,7 @@ async function routeIssues(
         comments: [] as { id: number; body: string; seq: number }[],
       };
       repo.issues.set(number, issue);
+      store.recordEvent('issues', 'opened', repo.name, { number, title: issue.title });
       sendJson(res, 201, issueJson(store, repo, issue, origin));
       return true;
     }
@@ -604,6 +611,7 @@ async function routeIssues(
         seq: issue.comments.length + 1,
       };
       issue.comments.push(comment);
+      store.recordEvent('issue_comment', 'created', repo.name, { id: comment.id, issue_number: issue.number });
       sendJson(res, 201, commentJson(store, repo, issue.number, comment, origin));
       return true;
     }
@@ -625,6 +633,7 @@ async function routeIssues(
       if (body === undefined) return true;
       if (typeof body.title === 'string') issue.title = body.title;
       if (typeof body.body === 'string') issue.body = body.body;
+      const prevState = issue.state;
       if (body.state === 'open' || body.state === 'closed') issue.state = body.state;
       if (Array.isArray(body.labels)) {
         const labelNames = body.labels.filter((l): l is string => typeof l === 'string');
@@ -635,6 +644,12 @@ async function routeIssues(
           }
         }
         issue.labels = labelNames;
+      }
+      if (prevState !== issue.state) {
+        store.recordEvent('issues', issue.state === 'closed' ? 'closed' : 'opened', repo.name, {
+          number: issue.number,
+          title: issue.title,
+        });
       }
       sendJson(res, 200, issueJson(store, repo, issue, origin));
       return true;
@@ -727,6 +742,11 @@ async function routeContents(
     const blobSha = writeObject(repo, 'blob', Buffer.from(contentB64, 'base64'));
     const newTree = setBlobAtPath(repo, treeSha, filePath, blobSha);
     const commitSha = commitTree(repo, branch, newTree, message, forgeAuthor(store));
+    store.recordEvent('push', 'pushed', repo.name, {
+      ref: branchRef(branch),
+      before: parentSha ?? '0'.repeat(40),
+      after: commitSha,
+    });
     const stamp = store.peekIso();
     sendJson(res, existing !== null ? 200 : 201, {
       content: {
@@ -778,6 +798,11 @@ async function routeContents(
       return true;
     }
     const commitSha = commitTree(repo, branch, newTree, message, forgeAuthor(store));
+    store.recordEvent('push', 'pushed', repo.name, {
+      ref: branchRef(branch),
+      before: parentSha ?? '0'.repeat(40),
+      after: commitSha,
+    });
     const stamp = store.peekIso();
     sendJson(res, 200, {
       content: null,
@@ -842,7 +867,10 @@ export function ensureBranch(store: Store, repo: RepoRec, branch: string): void 
   if (repo.refs.has(ref)) return;
   if (branch === repo.defaultBranch) return;
   const baseTip = repo.refs.get(branchRef(repo.defaultBranch));
-  if (baseTip !== undefined) repo.refs.set(ref, baseTip);
+  if (baseTip !== undefined) {
+    repo.refs.set(ref, baseTip);
+    store.recordEvent('create', 'branch', repo.name, { ref: branch, sha: baseTip });
+  }
 }
 
 
@@ -1003,6 +1031,11 @@ async function routePulls(
         isPull: true,
         comments: [],
       });
+      store.recordEvent('pull_request', 'opened', repo.name, {
+        number,
+        head: headRef,
+        base: baseRef,
+      });
       sendJson(res, 201, pullJson(store, repo, pull, origin));
       return true;
     }
@@ -1125,6 +1158,13 @@ export function upsertCheckRun(
     existing.status = status;
     existing.conclusion = conclusion;
     existing.completedAt = status === 'completed' ? now : null;
+    store.recordEvent('check_run', status === 'completed' ? 'completed' : 'created', repo.name, {
+      id: existing.id,
+      name: existing.name,
+      head_sha: existing.headSha,
+      status: existing.status,
+      conclusion: existing.conclusion,
+    });
     return { checkRun: existing, created: false };
   }
   const id = repo.nextCheckRunId;
@@ -1140,6 +1180,13 @@ export function upsertCheckRun(
     seq: id,
   };
   repo.checkRuns.set(key, checkRun);
+  store.recordEvent('check_run', status === 'completed' ? 'completed' : 'created', repo.name, {
+    id: checkRun.id,
+    name: checkRun.name,
+    head_sha: checkRun.headSha,
+    status: checkRun.status,
+    conclusion: checkRun.conclusion,
+  });
   return { checkRun, created: true };
 }
 
@@ -1205,5 +1252,16 @@ export function performSquashMerge(store: Store, repo: RepoRec, pull: PullShape 
   pull.mergeSha = mergeSha;
   const shadow = repo.issues.get(pull.number);
   if (shadow !== undefined) shadow.state = 'closed';
+  store.recordEvent('push', 'pushed', repo.name, {
+    ref: branchRef(pull.baseRef),
+    before: baseTip,
+    after: mergeSha,
+  });
+  store.recordEvent('pull_request', 'merged', repo.name, {
+    number: pull.number,
+    head: pull.headRef,
+    base: pull.baseRef,
+    merge_commit_sha: mergeSha,
+  });
   return { status: 'merged', sha: mergeSha };
 }
