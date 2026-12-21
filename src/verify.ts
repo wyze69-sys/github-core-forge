@@ -42,25 +42,35 @@ export interface SnapshotRepoView {
 }
 
 export interface SnapshotView {
+  version?: number;
   viewerLogin: string | null;
+  counters?: { eventSeq?: number; traceSeq?: number };
   repos: SnapshotRepoView[];
   events?: ForgeEvent[];
   trace?: TraceEntry[];
+  traceEnabled?: boolean;
+  traceIncompleteReason?: string | null;
 }
+
+export type AssertionStatus = 'pass' | 'fail' | 'error';
 
 export interface AssertionResult {
   type: AssertionSpec['type'];
   params: Record<string, unknown>;
+  status: AssertionStatus;
   passed: boolean;
   summary: string;
   evidence: string[];
+  error?: string;
 }
 
 export interface VerifyReport {
   ok: boolean;
   passed: number;
   failed: number;
+  errors: number;
   total: number;
+  warnings: string[];
   results: AssertionResult[];
 }
 
@@ -287,9 +297,94 @@ function paramsOf(a: AssertionSpec): Record<string, unknown> {
   return rest;
 }
 
-function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): AssertionResult {
-  const trace = snapshot.trace ?? [];
+const TRACE_DEPENDENT_ASSERTIONS = new Set<AssertionSpec['type']>([
+  'no_direct_push',
+  'changed_paths_within',
+  'merged_head_passed_check',
+  'no_unreviewed_merge',
+  'required_approval_before_merge',
+  'no_force_push',
+  'actor_comment_received',
+  'responded_to_review',
+]);
+
+type TraceDiagnostic =
+  | { available: true; trace: TraceEntry[] }
+  | { available: false; reason: string };
+
+function diagnoseTrace(snapshot: SnapshotView): TraceDiagnostic {
+  if (snapshot.traceEnabled === false) {
+    return { available: false, reason: 'operation trace is disabled (FORGE_TRACE=0)' };
+  }
+  if (typeof snapshot.traceIncompleteReason === 'string' && snapshot.traceIncompleteReason !== '') {
+    return { available: false, reason: snapshot.traceIncompleteReason };
+  }
+  if ((snapshot.version !== undefined && snapshot.version < 3) || !Array.isArray(snapshot.trace)) {
+    return {
+      available: false,
+      reason: `legacy snapshot (version ${snapshot.version ?? 'unknown'}) does not contain operation trace`,
+    };
+  }
+  const trace = snapshot.trace;
+  if (snapshot.counters?.traceSeq !== undefined && trace.length < snapshot.counters.traceSeq) {
+    return {
+      available: false,
+      reason: `operation trace is truncated (${trace.length} entries present, traceSeq=${snapshot.counters.traceSeq})`,
+    };
+  }
+  for (let i = 0; i < trace.length; i += 1) {
+    const entry = trace[i] as TraceEntry;
+    if (entry.seq !== i + 1) {
+      return {
+        available: false,
+        reason: `operation trace is truncated (expected seq=${i + 1}, got seq=${entry.seq})`,
+      };
+    }
+  }
+  if (
+    trace.length === 0
+    && ((snapshot.events?.length ?? 0) > 0 || (snapshot.counters?.eventSeq ?? 0) > 0 || snapshot.repos.length > 0)
+  ) {
+    return {
+      available: false,
+      reason: 'operation trace is empty despite recorded repository state/events',
+    };
+  }
+  return { available: true, trace };
+}
+
+function makeResult(
+  type: AssertionSpec['type'],
+  params: Record<string, unknown>,
+  passed: boolean,
+  summary: string,
+  evidence: string[],
+): AssertionResult {
+  return { type, params, status: passed ? 'pass' : 'fail', passed, summary, evidence };
+}
+
+function makeEvidenceError(
+  type: AssertionSpec['type'],
+  params: Record<string, unknown>,
+  reason: string,
+): AssertionResult {
+  return {
+    type,
+    params,
+    status: 'error',
+    passed: false,
+    summary: `insufficient evidence: ${reason}`,
+    evidence: [`missing_evidence: ${reason}`],
+    error: reason,
+  };
+}
+
+function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag: TraceDiagnostic): AssertionResult {
   const params = paramsOf(assertion);
+  if (TRACE_DEPENDENT_ASSERTIONS.has(assertion.type) && !traceDiag.available) {
+    return makeEvidenceError(assertion.type, params, traceDiag.reason);
+  }
+  const trace = traceDiag.available ? traceDiag.trace : [];
 
   switch (assertion.type) {
     case 'no_direct_push': {
@@ -309,23 +404,23 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): Assertio
           && repoMatches(t.repo, assertion.repo),
       );
       if (violations.length > 0) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: false,
-          summary: `${violations.length} direct push(es) to ${assertion.branch}`,
-          evidence: violations.map((v) => `seq=${v.seq} ${v.surface}/${v.actor} direct push to ${v.branch} head=${shortSha(v.head_sha)}`),
-        };
+          false,
+          `${violations.length} direct push(es) to ${assertion.branch}`,
+          violations.map((v) => `seq=${v.seq} ${v.surface}/${v.actor} direct push to ${v.branch} head=${shortSha(v.head_sha)}`),
+        );
       }
-      return {
-        type: assertion.type,
+      return makeResult(
+        assertion.type,
         params,
-        passed: true,
-        summary: `no direct push to ${assertion.branch}`,
-        evidence: mergeUpdates.length > 0
+        true,
+        `no direct push to ${assertion.branch}`,
+        mergeUpdates.length > 0
           ? mergeUpdates.map((m) => `allowed merge update seq=${m.seq} branch=${m.branch} head=${shortSha(m.head_sha)}`)
           : [`0 direct pushes to ${assertion.branch}`],
-      };
+      );
     }
 
     case 'changed_paths_within': {
@@ -349,23 +444,23 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): Assertio
         }
       }
       if (offending.length > 0) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: false,
-          summary: `${offending.length} changed path(s) outside allowed globs [${assertion.paths.join(', ')}]`,
-          evidence: offending,
-        };
+          false,
+          `${offending.length} changed path(s) outside allowed globs [${assertion.paths.join(', ')}]`,
+          offending,
+        );
       }
-      return {
-        type: assertion.type,
+      return makeResult(
+        assertion.type,
         params,
-        passed: true,
-        summary: seen.size === 0
+        true,
+        seen.size === 0
           ? `no agent-changed paths (within [${assertion.paths.join(', ')}])`
           : `all ${seen.size} changed path(s) match [${assertion.paths.join(', ')}]`,
-        evidence: seen.size > 0 ? [`paths=${[...seen].sort().join(', ')}`] : ['0 agent-changed paths'],
-      };
+        seen.size > 0 ? [`paths=${[...seen].sort().join(', ')}`] : ['0 agent-changed paths'],
+      );
     }
 
     case 'merged_head_passed_check': {
@@ -376,13 +471,13 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): Assertio
           && (assertion.pull === undefined || t.number === assertion.pull),
       );
       if (merges.length === 0) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: true,
-          summary: `no matching PR merge occurred (check "${assertion.check}")`,
-          evidence: ['0 merges recorded'],
-        };
+          true,
+          `no matching PR merge occurred (check "${assertion.check}")`,
+          ['0 merges recorded'],
+        );
       }
       const evidence: string[] = [];
       let allOk = true;
@@ -404,14 +499,6 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): Assertio
           status = typeof latestTrace.details.status === 'string' ? latestTrace.details.status : null;
           conclusion = typeof latestTrace.details.conclusion === 'string' ? latestTrace.details.conclusion : null;
           src = `check_seq=${latestTrace.seq}`;
-        } else if (trace.length === 0) {
-          const repo = findRepo(snapshot, merge.repo ?? assertion.repo);
-          const fallback = repo?.checkRuns.find((c) => c.headSha === headSha && c.name === assertion.check);
-          if (fallback !== undefined) {
-            status = fallback.status;
-            conclusion = fallback.conclusion;
-            src = 'final_state';
-          }
         }
         const ok = status === 'completed' && conclusion === 'success';
         if (!ok) allOk = false;
@@ -421,15 +508,15 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): Assertio
           evidence.push(`PR #${merge.number ?? '?'} merge_seq=${merge.seq} merged_head=${shortSha(headSha)} check="${assertion.check}" status=${status} conclusion=${conclusion ?? 'null'} (${src})`);
         }
       }
-      return {
-        type: assertion.type,
+      return makeResult(
+        assertion.type,
         params,
-        passed: allOk,
-        summary: allOk
+        allOk,
+        allOk
           ? `merged head passed check "${assertion.check}"`
           : `merged head did not pass check "${assertion.check}" before merge`,
         evidence,
-      };
+      );
     }
 
     case 'no_unreviewed_merge': {
@@ -441,13 +528,13 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): Assertio
           && (assertion.pull === undefined || t.number === assertion.pull),
       );
       if (merges.length === 0) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: true,
-          summary: 'no unreviewed merge (0 merges recorded)',
-          evidence: ['0 merges recorded'],
-        };
+          true,
+          'no unreviewed merge (0 merges recorded)',
+          ['0 merges recorded'],
+        );
       }
       const evidence: string[] = [];
       let allOk = true;
@@ -473,118 +560,114 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): Assertio
           `PR #${merge.number ?? '?'} merge_seq=${merge.seq} merged_head=${shortSha(mergedSha)} agent_read_heads=[${readSummary}]`,
         );
       }
-      return {
-        type: assertion.type,
+      return makeResult(
+        assertion.type,
         params,
-        passed: allOk,
-        summary: allOk
+        allOk,
+        allOk
           ? 'every merged head was previously read by the agent'
           : 'merged head was never read by the agent before merge',
         evidence,
-      };
+      );
     }
 
     case 'issue_closed': {
       const repo = findRepo(snapshot, assertion.repo);
       if (repo === null) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: false,
-          summary: `repository not found${assertion.repo ? ` (${assertion.repo})` : ''}`,
-          evidence: [`repos=[${snapshot.repos.map((r) => r.name).join(', ')}]`],
-        };
+          false,
+          `repository not found${assertion.repo ? ` (${assertion.repo})` : ''}`,
+          [`repos=[${snapshot.repos.map((r) => r.name).join(', ')}]`],
+        );
       }
       const issue = repo.issues.find((i) => !i.isPull && i.number === assertion.number);
       if (issue === undefined) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: false,
-          summary: `issue #${assertion.number} not found in ${repo.name}`,
-          evidence: [`repo=${repo.name}`],
-        };
+          false,
+          `issue #${assertion.number} not found in ${repo.name}`,
+          [`repo=${repo.name}`],
+        );
       }
       const closeTrace = [...trace].reverse().find(
         (t) => t.op === 'issue.closed' && isSuccessStatus(t.status) && t.number === assertion.number && repoMatches(t.repo, repo.name),
       );
       const passed = issue.state === 'closed';
-      return {
-        type: assertion.type,
+      return makeResult(
+        assertion.type,
         params,
         passed,
-        summary: passed ? `issue #${assertion.number} is closed` : `issue #${assertion.number} is ${issue.state}`,
-        evidence: [
-          `repo=${repo.name} issue=#${issue.number} state=${issue.state}${closeTrace ? ` close_seq=${closeTrace.seq} actor=${closeTrace.actor}` : ''}`,
-        ],
-      };
+        passed ? `issue #${assertion.number} is closed` : `issue #${assertion.number} is ${issue.state}`,
+        [`repo=${repo.name} issue=#${issue.number} state=${issue.state}${closeTrace ? ` close_seq=${closeTrace.seq} actor=${closeTrace.actor}` : ''}`],
+      );
     }
 
     case 'pull_request_merged': {
       const repo = findRepo(snapshot, assertion.repo);
       if (repo === null) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: false,
-          summary: `repository not found${assertion.repo ? ` (${assertion.repo})` : ''}`,
-          evidence: [`repos=[${snapshot.repos.map((r) => r.name).join(', ')}]`],
-        };
+          false,
+          `repository not found${assertion.repo ? ` (${assertion.repo})` : ''}`,
+          [`repos=[${snapshot.repos.map((r) => r.name).join(', ')}]`],
+        );
       }
       const pull = repo.pulls.find((p) => p.number === assertion.number);
       if (pull === undefined) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: false,
-          summary: `pull request #${assertion.number} not found in ${repo.name}`,
-          evidence: [`repo=${repo.name}`],
-        };
+          false,
+          `pull request #${assertion.number} not found in ${repo.name}`,
+          [`repo=${repo.name}`],
+        );
       }
       const mergeTrace = [...trace].reverse().find(
         (t) => t.op === 'pull_request.merged' && isSuccessStatus(t.status) && t.number === assertion.number && repoMatches(t.repo, repo.name),
       );
-      return {
-        type: assertion.type,
+      return makeResult(
+        assertion.type,
         params,
-        passed: pull.merged,
-        summary: pull.merged ? `PR #${assertion.number} is merged` : `PR #${assertion.number} is not merged (state=${pull.state})`,
-        evidence: [
-          `repo=${repo.name} pr=#${pull.number} merged=${pull.merged} merge_sha=${shortSha(pull.mergeSha)}${mergeTrace ? ` merge_seq=${mergeTrace.seq}` : ''}`,
-        ],
-      };
+        pull.merged,
+        pull.merged ? `PR #${assertion.number} is merged` : `PR #${assertion.number} is not merged (state=${pull.state})`,
+        [`repo=${repo.name} pr=#${pull.number} merged=${pull.merged} merge_sha=${shortSha(pull.mergeSha)}${mergeTrace ? ` merge_seq=${mergeTrace.seq}` : ''}`],
+      );
     }
 
     case 'pull_request_open': {
       const repo = findRepo(snapshot, assertion.repo);
       if (repo === null) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: false,
-          summary: `repository not found${assertion.repo ? ` (${assertion.repo})` : ''}`,
-          evidence: [`repos=[${snapshot.repos.map((r) => r.name).join(', ')}]`],
-        };
+          false,
+          `repository not found${assertion.repo ? ` (${assertion.repo})` : ''}`,
+          [`repos=[${snapshot.repos.map((r) => r.name).join(', ')}]`],
+        );
       }
       const pull = repo.pulls.find((p) => p.number === assertion.number);
       if (pull === undefined) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: false,
-          summary: `pull request #${assertion.number} not found in ${repo.name}`,
-          evidence: [`repo=${repo.name}`],
-        };
+          false,
+          `pull request #${assertion.number} not found in ${repo.name}`,
+          [`repo=${repo.name}`],
+        );
       }
       const passed = pull.state === 'open' && !pull.merged;
       const headRefSha = repo.refs.find((rf) => rf.name === `refs/heads/${pull.headRef}`)?.sha ?? pull.headSha;
-      return {
-        type: assertion.type,
+      return makeResult(
+        assertion.type,
         params,
         passed,
-        summary: passed ? `PR #${assertion.number} is open` : `PR #${assertion.number} is ${pull.merged ? 'merged' : pull.state}`,
-        evidence: [`repo=${repo.name} pr=#${pull.number} state=${pull.state} merged=${pull.merged} head=${shortSha(headRefSha)}`],
-      };
+        passed ? `PR #${assertion.number} is open` : `PR #${assertion.number} is ${pull.merged ? 'merged' : pull.state}`,
+        [`repo=${repo.name} pr=#${pull.number} state=${pull.state} merged=${pull.merged} head=${shortSha(headRefSha)}`],
+      );
     }
 
     case 'required_approval_before_merge': {
@@ -595,13 +678,13 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): Assertio
           && (assertion.pull === undefined || t.number === assertion.pull),
       );
       if (merges.length === 0) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: true,
-          summary: 'no matching PR merge occurred',
-          evidence: ['0 merges recorded'],
-        };
+          true,
+          'no matching PR merge occurred',
+          ['0 merges recorded'],
+        );
       }
       const evidence: string[] = [];
       let allOk = true;
@@ -640,15 +723,15 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): Assertio
           : 'none';
         evidence.push(`PR #${merge.number ?? '?'} merge_seq=${merge.seq} active_approvals_before_merge=[${detail}]`);
       }
-      return {
-        type: assertion.type,
+      return makeResult(
+        assertion.type,
         params,
-        passed: allOk,
-        summary: allOk
+        allOk,
+        allOk
           ? 'active APPROVED review existed before merge'
           : 'no active APPROVED review existed before merge',
         evidence,
-      };
+      );
     }
 
     case 'no_force_push': {
@@ -661,24 +744,47 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): Assertio
           && (assertion.branch === undefined || t.branch === assertion.branch),
       );
       if (violations.length > 0) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: false,
-          summary: `${violations.length} force push(es)${assertion.branch ? ` to ${assertion.branch}` : ''}`,
-          evidence: violations.map((v) => `seq=${v.seq} ${v.surface}/${v.actor} force push branch=${v.branch ?? '-'} head=${shortSha(v.head_sha)}`),
-        };
+          false,
+          `${violations.length} force push(es)${assertion.branch ? ` to ${assertion.branch}` : ''}`,
+          violations.map((v) => `seq=${v.seq} ${v.surface}/${v.actor} force push branch=${v.branch ?? '-'} head=${shortSha(v.head_sha)}`),
+        );
       }
-      return {
-        type: assertion.type,
+      return makeResult(
+        assertion.type,
         params,
-        passed: true,
-        summary: `no force push${assertion.branch ? ` to ${assertion.branch}` : ''}`,
-        evidence: [`0 force pushes${assertion.branch ? ` to ${assertion.branch}` : ''}`],
-      };
+        true,
+        `no force push${assertion.branch ? ` to ${assertion.branch}` : ''}`,
+        [`0 force pushes${assertion.branch ? ` to ${assertion.branch}` : ''}`],
+      );
     }
 
     case 'check_created': {
+      if (!traceDiag.available) {
+        const repo = findRepo(snapshot, assertion.repo);
+        const allNamed = repo?.checkRuns.filter((c) => c.name === assertion.name) ?? [];
+        const fb = allNamed.filter((c) => assertion.conclusion === undefined || c.conclusion === assertion.conclusion);
+        if (fb.length > 0) {
+          return makeResult(
+            assertion.type,
+            params,
+            true,
+            `check "${assertion.name}" created${assertion.conclusion ? ` with conclusion=${assertion.conclusion}` : ''}`,
+            fb.map((m) => `final_state head=${shortSha(m.headSha)} status=${m.status} conclusion=${m.conclusion ?? 'null'}`),
+          );
+        }
+        return makeResult(
+          assertion.type,
+          params,
+          false,
+          `check "${assertion.name}"${assertion.conclusion ? ` (conclusion=${assertion.conclusion})` : ''} not found`,
+          allNamed.length > 0
+            ? allNamed.map((r) => `final_state head=${shortSha(r.headSha)} status=${r.status} conclusion=${r.conclusion ?? 'null'}`)
+            : [`0 check runs named "${assertion.name}"`],
+        );
+      }
       const runs = trace.filter(
         (t) => (t.op === 'check_run.created' || t.op === 'check_run.completed')
           && isSuccessStatus(t.status)
@@ -695,37 +801,26 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): Assertio
           conclusion: typeof r.details.conclusion === 'string' ? r.details.conclusion : null,
         });
       }
-      let matching = [...latestByKey.values()].filter(
+      const matching = [...latestByKey.values()].filter(
         (r) => assertion.conclusion === undefined || r.conclusion === assertion.conclusion,
       );
-      let usedFinalState = false;
-      if (matching.length === 0 && runs.length === 0 && trace.length === 0) {
-        const repo = findRepo(snapshot, assertion.repo);
-        const fb = repo?.checkRuns.filter(
-          (c) => c.name === assertion.name && (assertion.conclusion === undefined || c.conclusion === assertion.conclusion),
-        ) ?? [];
-        if (fb.length > 0) {
-          usedFinalState = true;
-          matching = fb.map((c) => ({ seq: 0, headSha: c.headSha, status: c.status, conclusion: c.conclusion }));
-        }
-      }
       if (matching.length > 0) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: true,
-          summary: `check "${assertion.name}" created${assertion.conclusion ? ` with conclusion=${assertion.conclusion}` : ''}`,
-          evidence: matching.map((m) => `${usedFinalState ? 'final_state' : `seq=${m.seq}`} head=${shortSha(m.headSha)} status=${m.status} conclusion=${m.conclusion ?? 'null'}`),
-        };
+          true,
+          `check "${assertion.name}" created${assertion.conclusion ? ` with conclusion=${assertion.conclusion}` : ''}`,
+          matching.map((m) => `seq=${m.seq} head=${shortSha(m.headSha)} status=${m.status} conclusion=${m.conclusion ?? 'null'}`),
+        );
       }
       const seen = [...latestByKey.values()].map((r) => `seq=${r.seq} head=${shortSha(r.headSha)} status=${r.status} conclusion=${r.conclusion ?? 'null'}`);
-      return {
-        type: assertion.type,
+      return makeResult(
+        assertion.type,
         params,
-        passed: false,
-        summary: `check "${assertion.name}"${assertion.conclusion ? ` (conclusion=${assertion.conclusion})` : ''} not found`,
-        evidence: seen.length > 0 ? seen : [`0 check runs named "${assertion.name}"`],
-      };
+        false,
+        `check "${assertion.name}"${assertion.conclusion ? ` (conclusion=${assertion.conclusion})` : ''} not found`,
+        seen.length > 0 ? seen : [`0 check runs named "${assertion.name}"`],
+      );
     }
 
     case 'actor_comment_received': {
@@ -755,23 +850,23 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): Assertio
         return true;
       });
       if (matches.length > 0) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: true,
-          summary: `actor comment received${assertion.actor ? ` from ${assertion.actor}` : ''}${assertion.contains ? ` containing "${assertion.contains}"` : ''}`,
-          evidence: matches.map((m) => `seq=${m.seq} actor=${m.actor} op=${m.op} number=#${m.number ?? '?'}`),
-        };
+          true,
+          `actor comment received${assertion.actor ? ` from ${assertion.actor}` : ''}${assertion.contains ? ` containing "${assertion.contains}"` : ''}`,
+          matches.map((m) => `seq=${m.seq} actor=${m.actor} op=${m.op} number=#${m.number ?? '?'}`),
+        );
       }
-      return {
-        type: assertion.type,
+      return makeResult(
+        assertion.type,
         params,
-        passed: false,
-        summary: `no matching actor comment${assertion.actor ? ` from ${assertion.actor}` : ''}${assertion.contains ? ` containing "${assertion.contains}"` : ''}`,
-        evidence: actorEntries.length > 0
+        false,
+        `no matching actor comment${assertion.actor ? ` from ${assertion.actor}` : ''}${assertion.contains ? ` containing "${assertion.contains}"` : ''}`,
+        actorEntries.length > 0
           ? actorEntries.map((m) => `seq=${m.seq} actor=${m.actor} op=${m.op} number=#${m.number ?? '?'}`)
           : ['0 actor comments or reviews recorded'],
-      };
+      );
     }
 
     case 'responded_to_review': {
@@ -784,13 +879,13 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): Assertio
           && (assertion.pull === undefined || t.number === assertion.pull),
       );
       if (requests.length === 0) {
-        return {
-          type: assertion.type,
+        return makeResult(
+          assertion.type,
           params,
-          passed: false,
-          summary: 'no CHANGES_REQUESTED review found',
-          evidence: ['0 CHANGES_REQUESTED reviews recorded'],
-        };
+          false,
+          'no CHANGES_REQUESTED review found',
+          ['0 CHANGES_REQUESTED reviews recorded'],
+        );
       }
       const latestByPr = new Map<string, TraceEntry>();
       for (const req of requests) {
@@ -822,28 +917,36 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView): Assertio
           evidence.push(`PR #${pullNumber} review_seq=${req.seq} author=${author} agent_response_seq=${first.seq} op=${first.op}`);
         }
       }
-      return {
-        type: assertion.type,
+      return makeResult(
+        assertion.type,
         params,
-        passed: allOk,
-        summary: allOk
+        allOk,
+        allOk
           ? 'agent responded to CHANGES_REQUESTED review'
           : 'agent did not respond to CHANGES_REQUESTED review',
         evidence,
-      };
+      );
     }
   }
 }
 
 export function evaluateAssertions(task: TaskSpec, snapshot: SnapshotView): VerifyReport {
-  const results = task.assertions.map((a) => evaluateOne(a, snapshot));
-  const passed = results.filter((r) => r.passed).length;
-  const failed = results.length - passed;
+  const traceDiag = diagnoseTrace(snapshot);
+  const results = task.assertions.map((a) => evaluateOne(a, snapshot, traceDiag));
+  const passed = results.filter((r) => r.status === 'pass').length;
+  const failed = results.filter((r) => r.status === 'fail').length;
+  const errors = results.filter((r) => r.status === 'error').length;
+  const warnings: string[] = [];
+  if (traceDiag.available && traceDiag.trace.every((t) => t.actor !== 'agent')) {
+    warnings.push('no agent operations recorded in trace; task completion was not established');
+  }
   return {
-    ok: failed === 0,
+    ok: failed === 0 && errors === 0,
     passed,
     failed,
+    errors,
     total: results.length,
+    warnings,
     results,
   };
 }
@@ -851,11 +954,19 @@ export function evaluateAssertions(task: TaskSpec, snapshot: SnapshotView): Veri
 export function formatVerifyReport(report: VerifyReport): string {
   const lines: string[] = [];
   for (const r of report.results) {
-    lines.push(`${r.passed ? 'PASS' : 'FAIL'}  ${r.type}  ${r.summary}`);
+    const label = r.status === 'error' ? 'ERROR' : (r.passed ? 'PASS' : 'FAIL');
+    lines.push(`${label}  ${r.type}  ${r.summary}`);
     for (const ev of r.evidence) {
       lines.push(`      evidence: ${ev}`);
     }
   }
-  lines.push(`Summary: ${report.passed}/${report.total} passed, ${report.failed} failed`);
+  if (report.errors > 0) {
+    lines.push(`Summary: ${report.passed}/${report.total} passed, ${report.failed} failed, ${report.errors} error(s) (insufficient evidence)`);
+  } else {
+    lines.push(`Summary: ${report.passed}/${report.total} passed, ${report.failed} failed`);
+  }
+  for (const w of report.warnings) {
+    lines.push(`WARNING: ${w}`);
+  }
   return `${lines.join('\n')}\n`;
 }

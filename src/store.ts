@@ -350,6 +350,7 @@ export class Store {
   private activeEventActor: TraceActor | null = null;
   recording: RecordingState | null = null;
   traceEnabled = process.env.FORGE_TRACE !== '0';
+  traceIncompleteReason: string | null = null;
   onTraceRecorded: ((entry: TraceEntry) => void) | null = null;
   private isoCacheTick = -1;
   private isoCacheText = '';
@@ -575,6 +576,8 @@ export class Store {
     this.pendingActorEvents = [];
     this.activeEventActor = null;
     this.recording = null;
+    this.traceEnabled = process.env.FORGE_TRACE !== '0';
+    this.traceIncompleteReason = null;
     this.isoCacheTick = -1;
     this.isoCacheText = '';
   }

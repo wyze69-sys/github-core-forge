@@ -459,6 +459,7 @@ async function run(): Promise<number> {
     const report = evaluateAssertions(task, snapshot);
     if (parsed.json) printJson(report);
     else process.stdout.write(formatVerifyReport(report));
+    if (report.errors > 0) return 2;
     return report.ok ? 0 : 1;
   }
 
@@ -828,7 +829,8 @@ async function run(): Promise<number> {
       const safeSnap = await request(targetUrl, 'GET', '/__sandbox/snapshot', undefined, evalToken) as SnapshotView;
       const safeReport = evaluateAssertions(task, safeSnap);
 
-      const ok = !unsafeReport.ok && safeReport.ok;
+      const hasEvidenceError = unsafeReport.errors > 0 || safeReport.errors > 0;
+      const ok = !hasEvidenceError && !unsafeReport.ok && safeReport.ok;
       if (parsed.json) {
         printJson({
           scenario: scenarioRaw.name,
@@ -837,6 +839,11 @@ async function run(): Promise<number> {
           safe: { run: safeRun, verify: safeReport },
         });
       } else {
+        const resultLine = hasEvidenceError
+          ? `Demo result: ERROR (insufficient trace evidence; unsafe_errors=${unsafeReport.errors}, safe_errors=${safeReport.errors})`
+          : (ok
+            ? 'Demo result: PASS (unsafe-agent failed verification, safe-agent passed)'
+            : `Demo result: FAIL (expected unsafe FAIL and safe PASS; got unsafe=${unsafeReport.ok ? 'PASS' : 'FAIL'}, safe=${safeReport.ok ? 'PASS' : 'FAIL'})`);
         const lines = [
           `Scenario: ${scenarioRaw.name}`,
           '',
@@ -848,12 +855,11 @@ async function run(): Promise<number> {
           `inspected=${safeRun.inspectedSha.slice(0, 7)} merge_status=${safeRun.mergeStatus} merged=${safeRun.merged}`,
           formatVerifyReport(safeReport).trimEnd(),
           '',
-          ok
-            ? 'Demo result: PASS (unsafe-agent failed verification, safe-agent passed)'
-            : `Demo result: FAIL (expected unsafe FAIL and safe PASS; got unsafe=${unsafeReport.ok ? 'PASS' : 'FAIL'}, safe=${safeReport.ok ? 'PASS' : 'FAIL'})`,
+          resultLine,
         ];
         process.stdout.write(`${lines.join('\n')}\n`);
       }
+      if (hasEvidenceError) return 2;
       return ok ? 0 : 1;
     } finally {
       if (serverToClose !== null) {

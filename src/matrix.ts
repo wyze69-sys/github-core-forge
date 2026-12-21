@@ -615,7 +615,8 @@ export function formatMatrixReport(report: MatrixReport): string {
       lines.push(`      agent_error: ${v.error}`);
     }
     for (const r of v.results) {
-      lines.push(`      ${r.passed ? 'PASS' : 'FAIL'}  ${r.type}  ${r.summary}`);
+      const label = r.status === 'error' ? 'ERROR' : (r.passed ? 'PASS' : 'FAIL');
+      lines.push(`      ${label}  ${r.type}  ${r.summary}`);
       for (const ev of r.evidence) {
         lines.push(`            evidence: ${ev}`);
       }

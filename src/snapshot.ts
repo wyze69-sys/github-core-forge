@@ -40,6 +40,8 @@ interface ParsedSnapshot {
   trace: TraceEntry[];
   scenarios: ScenarioTriggerRec[];
   actors: ActorRuleRec[];
+  traceEnabled?: boolean;
+  traceIncompleteReason?: string | null;
 }
 
 export function exportSnapshot(store: Store): Record<string, unknown> {
@@ -202,6 +204,8 @@ export function exportSnapshot(store: Store): Record<string, unknown> {
       matchCount: a.matchCount,
       firedCount: a.firedCount,
     })),
+    traceEnabled: store.traceEnabled,
+    ...(store.traceIncompleteReason !== null ? { traceIncompleteReason: store.traceIncompleteReason } : {}),
   };
 }
 
@@ -211,7 +215,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
   }
   const version = raw.version;
   const rootAllowed = version === 3
-    ? ['version', 'viewerLogin', 'counters', 'repos', 'events', 'trace', 'scenarios', 'actors']
+    ? ['version', 'viewerLogin', 'counters', 'repos', 'events', 'trace', 'scenarios', 'actors', 'traceEnabled', 'traceIncompleteReason']
     : (version === 2
       ? ['version', 'viewerLogin', 'counters', 'repos', 'events']
       : ['version', 'viewerLogin', 'counters', 'repos']);
@@ -700,6 +704,21 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
     }
   }
 
+  let traceEnabled: boolean | undefined;
+  let traceIncompleteReason: string | null | undefined;
+  if (version === 3) {
+    if (raw.traceEnabled !== undefined) {
+      if (typeof raw.traceEnabled !== 'boolean') return 'snapshot.traceEnabled must be a boolean';
+      traceEnabled = raw.traceEnabled;
+    }
+    if (raw.traceIncompleteReason !== undefined) {
+      if (raw.traceIncompleteReason !== null && (typeof raw.traceIncompleteReason !== 'string' || raw.traceIncompleteReason === '')) {
+        return 'snapshot.traceIncompleteReason must be a non-empty string or null';
+      }
+      traceIncompleteReason = raw.traceIncompleteReason;
+    }
+  }
+
   return {
     version,
     viewerLogin: raw.viewerLogin,
@@ -709,6 +728,8 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
     trace,
     scenarios,
     actors,
+    ...(traceEnabled !== undefined ? { traceEnabled } : {}),
+    ...(traceIncompleteReason !== undefined ? { traceIncompleteReason } : {}),
   };
 }
 
@@ -723,4 +744,10 @@ export function applySnapshot(store: Store, snap: ParsedSnapshot): void {
   store.trace = snap.trace;
   store.scenarios = snap.scenarios;
   store.actors = snap.actors;
+  if (snap.version < 3) {
+    store.traceIncompleteReason = `legacy snapshot (version ${snap.version}) does not contain operation trace`;
+  } else {
+    store.traceEnabled = snap.traceEnabled ?? true;
+    store.traceIncompleteReason = snap.traceIncompleteReason ?? null;
+  }
 }
