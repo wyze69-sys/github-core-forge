@@ -4,10 +4,138 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { Store } from './store.ts';
-import { routeRest, sendJson, notFound, JSON_TYPE } from './rest.ts';
+import { routeRest, sendJson, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, JSON_TYPE } from './rest.ts';
+import { branchRef, commitTree, emptyTreeSha, setBlobAtPath, tipTree, writeObject } from './git.ts';
 import { routeMcp } from './mcp.ts';
 import { routeGit } from './gitserver.ts';
 import { routeGraphql } from './graphql.ts';
+
+interface SeedFile { path: string; content: string }
+interface SeedBranch { name: string; files: SeedFile[] }
+interface SeedIssue { title: string; body: string }
+interface SeedRepo { name: string; description: string; files: SeedFile[]; branches: SeedBranch[]; issues: SeedIssue[] }
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function checkKeys(obj: Record<string, unknown>, allowed: string[], label: string): string | null {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.includes(key)) return `unknown field "${key}" in ${label}`;
+  }
+  return null;
+}
+
+function parseSeedFiles(raw: unknown, label: string): SeedFile[] | string {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return `${label} must be an array`;
+  const files: SeedFile[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!isRecord(item)) return `${label}[${i}] must be an object`;
+    const err = checkKeys(item, ['path', 'content'], `${label}[${i}]`);
+    if (err !== null) return err;
+    if (typeof item.path !== 'string' || item.path === '') return `${label}[${i}].path must be a non-empty string`;
+    if (typeof item.content !== 'string') return `${label}[${i}].content must be a string`;
+    files.push({ path: item.path, content: item.content });
+  }
+  return files;
+}
+
+function parseSeed(raw: Record<string, unknown>): SeedRepo[] | string {
+  const rootErr = checkKeys(raw, ['repos'], 'seed');
+  if (rootErr !== null) return rootErr;
+  if (!Array.isArray(raw.repos)) return 'seed.repos must be an array';
+  const repos: SeedRepo[] = [];
+  for (let i = 0; i < raw.repos.length; i += 1) {
+    const item = raw.repos[i];
+    const label = `seed.repos[${i}]`;
+    if (!isRecord(item)) return `${label} must be an object`;
+    const err = checkKeys(item, ['name', 'description', 'files', 'branches', 'issues'], label);
+    if (err !== null) return err;
+    if (typeof item.name !== 'string' || item.name === '') return `${label}.name must be a non-empty string`;
+    if (repos.some((r) => r.name === item.name)) return `duplicate repository name "${item.name}"`;
+    if (item.description !== undefined && typeof item.description !== 'string') return `${label}.description must be a string`;
+    const files = parseSeedFiles(item.files, `${label}.files`);
+    if (typeof files === 'string') return files;
+    const branches: SeedBranch[] = [];
+    if (item.branches !== undefined) {
+      if (!Array.isArray(item.branches)) return `${label}.branches must be an array`;
+      for (let j = 0; j < item.branches.length; j += 1) {
+        const b = item.branches[j];
+        const bLabel = `${label}.branches[${j}]`;
+        if (!isRecord(b)) return `${bLabel} must be an object`;
+        const bErr = checkKeys(b, ['name', 'files'], bLabel);
+        if (bErr !== null) return bErr;
+        if (typeof b.name !== 'string' || b.name === '') return `${bLabel}.name must be a non-empty string`;
+        const bFiles = parseSeedFiles(b.files, `${bLabel}.files`);
+        if (typeof bFiles === 'string') return bFiles;
+        branches.push({ name: b.name, files: bFiles });
+      }
+    }
+    const issues: SeedIssue[] = [];
+    if (item.issues !== undefined) {
+      if (!Array.isArray(item.issues)) return `${label}.issues must be an array`;
+      for (let j = 0; j < item.issues.length; j += 1) {
+        const iss = item.issues[j];
+        const iLabel = `${label}.issues[${j}]`;
+        if (!isRecord(iss)) return `${iLabel} must be an object`;
+        const iErr = checkKeys(iss, ['title', 'body'], iLabel);
+        if (iErr !== null) return iErr;
+        if (typeof iss.title !== 'string' || iss.title === '') return `${iLabel}.title must be a non-empty string`;
+        if (iss.body !== undefined && typeof iss.body !== 'string') return `${iLabel}.body must be a string`;
+        issues.push({ title: iss.title, body: iss.body ?? '' });
+      }
+    }
+    repos.push({ name: item.name, description: item.description ?? '', files, branches, issues });
+  }
+  return repos;
+}
+
+function commitSeedFiles(store: Store, repo: NonNullable<ReturnType<Store['createRepo']>>, branch: string, files: SeedFile[]): void {
+  ensureBranch(store, repo, branch);
+  for (const file of files) {
+    const treeSha = tipTree(repo, branchRef(branch)) ?? emptyTreeSha(repo);
+    const blobSha = writeObject(repo, 'blob', Buffer.from(file.content, 'utf8'));
+    const newTree = setBlobAtPath(repo, treeSha, file.path, blobSha);
+    commitTree(repo, branch, newTree, `seed: ${file.path}`, forgeAuthor(store));
+  }
+}
+
+function applySeed(store: Store, repos: SeedRepo[]): Record<string, unknown> {
+  store.reset();
+  const summary: Record<string, unknown>[] = [];
+  for (const spec of repos) {
+    const repo = store.createRepo(spec.name, spec.description, false);
+    if (repo === null) throw new Error(`duplicate repository name "${spec.name}"`);
+    commitSeedFiles(store, repo, repo.defaultBranch, spec.files);
+    for (const branch of spec.branches) {
+      commitSeedFiles(store, repo, branch.name, branch.files);
+    }
+    const issueNumbers: number[] = [];
+    for (const iss of spec.issues) {
+      const number = repo.nextNumber;
+      repo.nextNumber += 1;
+      repo.issues.set(number, {
+        number, title: iss.title, body: iss.body, state: 'open', labels: [], seq: number, isPull: false, comments: [],
+      });
+      issueNumbers.push(number);
+    }
+    const branches = [...repo.refs.keys()]
+      .filter((r) => r.startsWith('refs/heads/'))
+      .map((r) => r.slice('refs/heads/'.length))
+      .sort();
+    summary.push({
+      name: repo.name,
+      id: repo.id,
+      default_branch: repo.defaultBranch,
+      branches,
+      issues: issueNumbers,
+      head_sha: repo.refs.get(branchRef(repo.defaultBranch)) ?? null,
+    });
+  }
+  return { ok: true, repos: summary };
+}
 
 function pathOf(req: IncomingMessage): string {
   try {
@@ -63,10 +191,26 @@ async function handle(store: Store, token: string, req: IncomingMessage, res: Se
     return;
   }
 
-  // Sandbox control endpoint (outside GitHub API surface): reset all in-memory state.
+  // Sandbox control endpoints (outside GitHub API surface).
   if (method === 'POST' && path === '/__sandbox/reset') {
     store.reset();
     sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (method === 'POST' && path === '/__sandbox/seed') {
+    const body = await jsonBody(req, res);
+    if (body === undefined) return;
+    const parsed = parseSeed(body);
+    if (typeof parsed === 'string') {
+      badRequest(res, parsed);
+      return;
+    }
+    try {
+      sendJson(res, 200, applySeed(store, parsed));
+    } catch (err) {
+      badRequest(res, err instanceof Error ? err.message : String(err));
+    }
     return;
   }
 
