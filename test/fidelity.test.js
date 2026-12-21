@@ -841,6 +841,146 @@ describe('fidelity fixes and sweep', () => {
       assert.ok(Array.isArray(bad.errors) && bad.errors.length > 0, `expected error for ${q}`);
     }
   });
+
+  it('models GraphQL ofType wrappers accurately and passes an introspection consistency sweep', async () => {
+    const url = server.baseUrl;
+    const typeChain = `kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } }`;
+    const intro = await gql(url, `{
+      __schema {
+        types {
+          name
+          kind
+          enumValues { name }
+          fields { name type { ${typeChain} } }
+        }
+      }
+    }`);
+    assert.equal(intro.errors, undefined, JSON.stringify(intro.errors));
+    const types = intro.data.__schema.types;
+    const byName = new Map(types.map((t) => [t.name, t]));
+
+    const unwrapChain = (t) => {
+      const parts = [];
+      let cur = t;
+      while (cur !== null) {
+        parts.push(cur.kind === 'NON_NULL' || cur.kind === 'LIST' ? `${cur.kind}` : `${cur.kind}:${cur.name}`);
+        cur = cur.ofType;
+      }
+      return parts;
+    };
+
+    const fieldType = (typeName, fieldName) => {
+      const t = byName.get(typeName);
+      assert.ok(t, `missing type ${typeName}`);
+      const f = t.fields.find((x) => x.name === fieldName);
+      assert.ok(f, `missing field ${typeName}.${fieldName}`);
+      return unwrapChain(f.type);
+    };
+
+    // Known wrapper chains.
+    assert.deepEqual(fieldType('Repository', 'name'), ['NON_NULL', 'SCALAR:String']);
+    assert.deepEqual(fieldType('Repository', 'description'), ['SCALAR:String']);
+    assert.deepEqual(fieldType('IssueConnection', 'nodes'), ['NON_NULL', 'LIST', 'NON_NULL', 'OBJECT:Issue']);
+    assert.deepEqual(fieldType('PullRequestConnection', 'nodes'), ['NON_NULL', 'LIST', 'NON_NULL', 'OBJECT:PullRequest']);
+    assert.deepEqual(fieldType('PullRequest', 'mergedAt'), ['SCALAR:String']);
+    assert.deepEqual(fieldType('PullRequest', 'mergeable'), ['NON_NULL', 'ENUM:MergeableState']);
+    assert.deepEqual(fieldType('PageInfo', 'hasNextPage'), ['NON_NULL', 'SCALAR:Boolean']);
+    assert.deepEqual(fieldType('PageInfo', 'startCursor'), ['SCALAR:String']);
+    assert.deepEqual(fieldType('Query', 'node'), ['INTERFACE:Node']);
+
+    // Enum introspection via __type.
+    const mergeEnum = await gql(url, '{ __type(name: "PullRequestMergeMethod") { name kind enumValues { name } } }');
+    assert.equal(mergeEnum.errors, undefined);
+    assert.equal(mergeEnum.data.__type.kind, 'ENUM');
+    assert.deepEqual(mergeEnum.data.__type.enumValues.map((e) => e.name), ['MERGE', 'SQUASH', 'REBASE']);
+
+    // Consistency sweep: every type referenced by every field exists in __schema.types and __type(name:).
+    for (const t of types) {
+      for (const f of t.fields) {
+        let cur = f.type;
+        while (cur.kind === 'NON_NULL' || cur.kind === 'LIST') {
+          assert.equal(cur.name, null, `${t.name}.${f.name} wrapper must have name: null`);
+          assert.ok(cur.ofType !== null, `${t.name}.${f.name} wrapper must have non-null ofType`);
+          cur = cur.ofType;
+        }
+        assert.ok(cur.name !== null && cur.ofType === null, `${t.name}.${f.name} leaf must have name and null ofType`);
+        assert.ok(byName.has(cur.name), `${t.name}.${f.name} references unknown type ${cur.name}`);
+        const check = await gql(url, `{ __type(name: "${cur.name}") { name kind } }`);
+        assert.equal(check.errors, undefined);
+        assert.equal(check.data.__type.name, cur.name);
+        assert.equal(check.data.__type.kind, cur.kind);
+      }
+    }
+
+    // Resolve every advertised field across all advertised OBJECT types.
+    await fetch(`${url}/__sandbox/reset`, { method: 'POST' });
+    await fetch(`${url}/api/v3/user/repos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'sweep', description: 'desc' }),
+    });
+    const base = `${url}/api/v3/repos/viewer/sweep`;
+    const init = await putFile(base, 'a.txt', 'v1\n', 'init');
+    await createBranch(base, 'feat', init.commit.sha);
+    await putFile(base, 'b.txt', 'v2\n', 'edit', 'feat');
+    await fetch(`${base}/labels`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'bug', color: 'ff0000', description: 'd' }),
+    });
+    const issue = await (await fetch(`${base}/issues`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Iss', body: 'b', labels: ['bug'] }),
+    })).json();
+    await fetch(`${base}/issues/${issue.number}/comments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ body: 'hi' }),
+    });
+    const pr = await (await fetch(`${base}/pulls`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'PR', body: 'pb', head: 'feat', base: 'main' }),
+    })).json();
+
+    const repoObj = await gql(url, `{
+      viewer { login id name }
+      node(id: "${issue.node_id}") { ... on Issue { id } }
+      repository(owner: "viewer", name: "sweep") {
+        id databaseId name nameWithOwner owner { login id name } description isPrivate
+        viewerPermission hasIssuesEnabled defaultBranchRef { name prefix } url createdAt updatedAt
+        issue(number: ${issue.number}) {
+          id number title body state url createdAt updatedAt author { login }
+          labels { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id name color description } }
+          comments { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id body createdAt updatedAt author { login } url } }
+          repository { name } closed
+        }
+        issues { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id } }
+        pullRequest(number: ${pr.number}) {
+          id number title body state merged mergeable mergeStateStatus headRefName baseRefName
+          files { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { path additions deletions changeType } }
+          comments { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id } }
+          url createdAt updatedAt author { login } additions deletions changedFiles repository { name } mergedAt
+        }
+        pullRequests { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id } }
+      }
+    }`);
+    assert.equal(repoObj.errors, undefined, JSON.stringify(repoObj.errors));
+    const repoId = repoObj.data.repository.id;
+
+    const m1 = await gql(url, `mutation { createIssue(input: { repositoryId: "${repoId}", title: "M" }) { issue { id } clientMutationId } }`);
+    assert.equal(m1.errors, undefined, JSON.stringify(m1.errors));
+    const mIssueId = m1.data.createIssue.issue.id;
+    const m2 = await gql(url, `mutation { addComment(input: { subjectId: "${mIssueId}", body: "c" }) { commentEdge { cursor node { id } } clientMutationId } }`);
+    assert.equal(m2.errors, undefined, JSON.stringify(m2.errors));
+    const m3 = await gql(url, `mutation { closeIssue(input: { issueId: "${mIssueId}" }) { issue { id } clientMutationId } }`);
+    assert.equal(m3.errors, undefined, JSON.stringify(m3.errors));
+    const m4 = await gql(url, `mutation { createPullRequest(input: { repositoryId: "${repoId}", title: "MP", headRefName: "feat", baseRefName: "main" }) { pullRequest { id } clientMutationId } }`);
+    assert.equal(m4.errors, undefined, JSON.stringify(m4.errors));
+    const m5 = await gql(url, `mutation { mergePullRequest(input: { pullRequestId: "${pr.node_id}" }) { pullRequest { id } clientMutationId } }`);
+    assert.equal(m5.errors, undefined, JSON.stringify(m5.errors));
+  });
 });
 
 describe('evaluator and agent token separation', () => {

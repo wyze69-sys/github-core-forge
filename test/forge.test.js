@@ -160,7 +160,7 @@ describe('standalone server', () => {
     assert.equal(schema?.mutationType?.name, 'Mutation');
     const repoType = schema?.types?.find((t) => t.name === 'Repository');
     assert.equal(repoType?.kind, 'OBJECT');
-    assert.ok(repoType?.fields?.some((f) => f.name === 'name' && f.type?.kind === 'SCALAR'));
+    assert.ok(repoType?.fields?.some((f) => f.name === 'name' && f.type?.kind === 'NON_NULL' && f.type?.ofType?.name === 'String' && f.type?.ofType?.kind === 'SCALAR'));
 
     const introRes = await fetch(`${server.baseUrl}/api/graphql`, {
       method: 'POST',

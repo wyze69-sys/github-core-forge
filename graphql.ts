@@ -513,67 +513,163 @@ function sortByOrder<T extends { seq: number; updatedSeq: number; number: number
 
 // ---------------------------------------------------------------- schema
 
-const SCHEMA_FIELDS: Record<string, string[]> = {
-  Query: ['viewer', 'repository', 'node'],
-  Mutation: ['createIssue', 'closeIssue', 'createPullRequest', 'mergePullRequest', 'addComment'],
-  User: ['login', 'id', 'name'],
-  Repository: [
-    'id', 'databaseId', 'name', 'nameWithOwner', 'owner', 'description', 'isPrivate',
-    'viewerPermission', 'hasIssuesEnabled', 'defaultBranchRef', 'issue', 'issues',
-    'pullRequest', 'pullRequests', 'url', 'createdAt', 'updatedAt',
-  ],
-  Issue: [
-    'id', 'number', 'title', 'body', 'state', 'url', 'createdAt', 'updatedAt',
-    'author', 'labels', 'comments', 'repository', 'closed',
-  ],
-  PullRequest: [
-    'id', 'number', 'title', 'body', 'state', 'merged', 'mergeable', 'mergeStateStatus', 'headRefName',
-    'baseRefName', 'files', 'comments', 'url', 'createdAt', 'updatedAt',
-    'author', 'additions', 'deletions', 'changedFiles', 'repository', 'mergedAt',
-  ],
-  Ref: ['name', 'prefix'],
-  PageInfo: ['hasNextPage', 'hasPreviousPage', 'startCursor', 'endCursor'],
-  IssueConnection: ['nodes', 'pageInfo', 'totalCount'],
-  PullRequestConnection: ['nodes', 'pageInfo', 'totalCount'],
-  IssueCommentConnection: ['nodes', 'pageInfo', 'totalCount'],
-  PullRequestChangedFileConnection: ['nodes', 'pageInfo', 'totalCount'],
-  PullRequestChangedFile: ['path', 'additions', 'deletions', 'changeType'],
-  IssueComment: ['id', 'body', 'createdAt', 'updatedAt', 'author', 'url'],
-  CreateIssuePayload: ['issue', 'clientMutationId'],
-  CloseIssuePayload: ['issue', 'clientMutationId'],
-  CreatePullRequestPayload: ['pullRequest', 'clientMutationId'],
-  MergePullRequestPayload: ['pullRequest', 'clientMutationId'],
-  AddCommentPayload: ['commentEdge', 'clientMutationId'],
-  CommentEdge: ['node', 'cursor'],
-  LabelConnection: ['nodes', 'pageInfo', 'totalCount'],
-  Label: ['id', 'name', 'color', 'description'],
+const SCHEMA_SCALAR_TYPES = ['ID', 'String', 'Int', 'Boolean'] as const;
+
+const SCHEMA_ENUM_TYPES: Record<string, string[]> = {
+  PullRequestMergeMethod: ['MERGE', 'SQUASH', 'REBASE'],
+  MergeableState: ['MERGEABLE', 'CONFLICTING', 'UNKNOWN'],
+  MergeStateStatus: ['DIRTY', 'BLOCKED', 'BEHIND', 'CLEAN', 'UNKNOWN'],
+  IssueState: ['OPEN', 'CLOSED'],
+  PullRequestState: ['OPEN', 'CLOSED', 'MERGED'],
+  PatchStatus: ['ADDED', 'DELETED', 'MODIFIED'],
+  OrderDirection: ['ASC', 'DESC'],
+  IssueOrderField: ['CREATED_AT', 'UPDATED_AT', 'COMMENTS'],
 };
 
-const FIELD_OBJECT_TYPES: Record<string, string> = {
-  viewer: 'User', user: 'User', owner: 'User', author: 'User',
-  repository: 'Repository',
-  issue: 'Issue', issues: 'IssueConnection',
-  pullRequest: 'PullRequest', pullRequests: 'PullRequestConnection',
-  comments: 'IssueCommentConnection',
-  defaultBranchRef: 'Ref',
-  pageInfo: 'PageInfo',
-  labels: 'LabelConnection',
-  files: 'PullRequestChangedFileConnection',
-  commentEdge: 'CommentEdge',
+const SCHEMA_INTERFACE_TYPES: Record<string, Record<string, string>> = {
+  Node: { id: 'ID!' },
 };
 
-const FIELD_INT_NAMES = new Set(['databaseId', 'number', 'totalCount', 'additions', 'deletions', 'changedFiles']);
-const FIELD_BOOL_NAMES = new Set(['isPrivate', 'hasIssuesEnabled', 'closed', 'merged', 'hasNextPage', 'hasPreviousPage']);
+const SCHEMA_OBJECT_TYPES: Record<string, Record<string, string>> = {
+  Query: { viewer: 'User!', repository: 'Repository', node: 'Node' },
+  Mutation: {
+    createIssue: 'CreateIssuePayload',
+    closeIssue: 'CloseIssuePayload',
+    createPullRequest: 'CreatePullRequestPayload',
+    mergePullRequest: 'MergePullRequestPayload',
+    addComment: 'AddCommentPayload',
+  },
+  User: { login: 'String!', id: 'ID!', name: 'String!' },
+  Repository: {
+    id: 'ID!',
+    databaseId: 'Int!',
+    name: 'String!',
+    nameWithOwner: 'String!',
+    owner: 'User!',
+    description: 'String',
+    isPrivate: 'Boolean!',
+    viewerPermission: 'String!',
+    hasIssuesEnabled: 'Boolean!',
+    defaultBranchRef: 'Ref',
+    issue: 'Issue',
+    issues: 'IssueConnection!',
+    pullRequest: 'PullRequest',
+    pullRequests: 'PullRequestConnection!',
+    url: 'String!',
+    createdAt: 'String!',
+    updatedAt: 'String!',
+  },
+  Issue: {
+    id: 'ID!',
+    number: 'Int!',
+    title: 'String!',
+    body: 'String!',
+    state: 'IssueState!',
+    url: 'String!',
+    createdAt: 'String!',
+    updatedAt: 'String!',
+    author: 'User',
+    labels: 'LabelConnection!',
+    comments: 'IssueCommentConnection!',
+    repository: 'Repository!',
+    closed: 'Boolean!',
+  },
+  PullRequest: {
+    id: 'ID!',
+    number: 'Int!',
+    title: 'String!',
+    body: 'String!',
+    state: 'PullRequestState!',
+    merged: 'Boolean!',
+    mergeable: 'MergeableState!',
+    mergeStateStatus: 'MergeStateStatus!',
+    headRefName: 'String!',
+    baseRefName: 'String!',
+    files: 'PullRequestChangedFileConnection!',
+    comments: 'IssueCommentConnection!',
+    url: 'String!',
+    createdAt: 'String!',
+    updatedAt: 'String!',
+    author: 'User',
+    additions: 'Int!',
+    deletions: 'Int!',
+    changedFiles: 'Int!',
+    repository: 'Repository!',
+    mergedAt: 'String',
+  },
+  Ref: { name: 'String!', prefix: 'String!' },
+  PageInfo: {
+    hasNextPage: 'Boolean!',
+    hasPreviousPage: 'Boolean!',
+    startCursor: 'String',
+    endCursor: 'String',
+  },
+  IssueConnection: { nodes: '[Issue!]!', pageInfo: 'PageInfo!', totalCount: 'Int!' },
+  PullRequestConnection: { nodes: '[PullRequest!]!', pageInfo: 'PageInfo!', totalCount: 'Int!' },
+  IssueCommentConnection: { nodes: '[IssueComment!]!', pageInfo: 'PageInfo!', totalCount: 'Int!' },
+  PullRequestChangedFileConnection: { nodes: '[PullRequestChangedFile!]!', pageInfo: 'PageInfo!', totalCount: 'Int!' },
+  PullRequestChangedFile: {
+    path: 'String!',
+    additions: 'Int!',
+    deletions: 'Int!',
+    changeType: 'PatchStatus!',
+  },
+  IssueComment: {
+    id: 'ID!',
+    body: 'String!',
+    createdAt: 'String!',
+    updatedAt: 'String!',
+    author: 'User',
+    url: 'String!',
+  },
+  CreateIssuePayload: { issue: 'Issue', clientMutationId: 'String' },
+  CloseIssuePayload: { issue: 'Issue', clientMutationId: 'String' },
+  CreatePullRequestPayload: { pullRequest: 'PullRequest', clientMutationId: 'String' },
+  MergePullRequestPayload: { pullRequest: 'PullRequest', clientMutationId: 'String' },
+  AddCommentPayload: { commentEdge: 'CommentEdge', clientMutationId: 'String' },
+  CommentEdge: { node: 'IssueComment', cursor: 'String!' },
+  LabelConnection: { nodes: '[Label!]!', pageInfo: 'PageInfo!', totalCount: 'Int!' },
+  Label: { id: 'ID!', name: 'String!', color: 'String!', description: 'String' },
+};
 
-function inferFieldType(fieldName: string): GObj {
-  if (fieldName === 'id') return new GObj('__Type', { name: 'ID', kind: 'SCALAR' });
-  if (FIELD_INT_NAMES.has(fieldName)) return new GObj('__Type', { name: 'Int', kind: 'SCALAR' });
-  if (FIELD_BOOL_NAMES.has(fieldName)) return new GObj('__Type', { name: 'Boolean', kind: 'SCALAR' });
-  const objectType = FIELD_OBJECT_TYPES[fieldName];
-  if (objectType !== undefined && objectType in SCHEMA_FIELDS) {
-    return new GObj('__Type', { name: objectType, kind: 'OBJECT' });
+const INTROSPECTION_META_TYPES = new Set(['__Schema', '__Type', '__Field', '__EnumValue']);
+
+type TypeRef =
+  | { kind: 'NON_NULL'; ofType: TypeRef }
+  | { kind: 'LIST'; ofType: TypeRef }
+  | { kind: 'NAMED'; name: string };
+
+function parseTypeRef(spec: string): TypeRef {
+  if (spec.endsWith('!')) {
+    return { kind: 'NON_NULL', ofType: parseTypeRef(spec.slice(0, -1)) };
   }
-  return new GObj('__Type', { name: 'String', kind: 'SCALAR' });
+  if (spec.startsWith('[') && spec.endsWith(']')) {
+    return { kind: 'LIST', ofType: parseTypeRef(spec.slice(1, -1)) };
+  }
+  return { kind: 'NAMED', name: spec };
+}
+
+function lookupTypeKind(name: string): string | null {
+  if (name in SCHEMA_OBJECT_TYPES || INTROSPECTION_META_TYPES.has(name)) return 'OBJECT';
+  if (name in SCHEMA_INTERFACE_TYPES) return 'INTERFACE';
+  if (name in SCHEMA_ENUM_TYPES) return 'ENUM';
+  if ((SCHEMA_SCALAR_TYPES as readonly string[]).includes(name)) return 'SCALAR';
+  return null;
+}
+
+function namedTypeGObj(name: string): GObj {
+  const kind = lookupTypeKind(name) ?? 'OBJECT';
+  return new GObj('__Type', { name, kind, ofType: null });
+}
+
+function typeRefToGObj(ref: TypeRef): GObj {
+  if (ref.kind === 'NON_NULL') {
+    return new GObj('__Type', { name: null, kind: 'NON_NULL', ofType: typeRefToGObj(ref.ofType) });
+  }
+  if (ref.kind === 'LIST') {
+    return new GObj('__Type', { name: null, kind: 'LIST', ofType: typeRefToGObj(ref.ofType) });
+  }
+  return namedTypeGObj(ref.name);
 }
 
 // ---------------------------------------------------------------- resolvers
@@ -609,8 +705,8 @@ function resolveField(ctx: Ctx, typeName: string, source: GObj | null, field: st
         return new GObj('__Schema', {});
       case '__type': {
         const name = String(args.name ?? '');
-        if (!(name in SCHEMA_FIELDS) && name !== '__Schema' && name !== '__Type' && name !== '__Field' && name !== '__EnumValue') return null;
-        return new GObj('__Type', { name });
+        if (lookupTypeKind(name) === null) return null;
+        return namedTypeGObj(name);
       }
       default:
         return UNKNOWN_FIELD;
@@ -962,34 +1058,44 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
       if (field === 'cursor') return data.cursor as string;
       break;
     case '__Schema':
-      if (field === 'queryType') return new GObj('__Type', { name: 'Query' });
-      if (field === 'mutationType') return new GObj('__Type', { name: 'Mutation' });
+      if (field === 'queryType') return namedTypeGObj('Query');
+      if (field === 'mutationType') return namedTypeGObj('Mutation');
       if (field === 'subscriptionType') return null;
       if (field === 'types') {
-        return Object.keys(SCHEMA_FIELDS).map((name) => new GObj('__Type', { name }));
+        const names = [
+          ...Object.keys(SCHEMA_OBJECT_TYPES),
+          ...Object.keys(SCHEMA_INTERFACE_TYPES),
+          ...Object.keys(SCHEMA_ENUM_TYPES),
+          ...SCHEMA_SCALAR_TYPES,
+        ];
+        return names.map((name) => namedTypeGObj(name));
       }
       if (field === 'directives') return [];
       break;
     case '__Type': {
-      const name = data.name as string;
-      const kind = (data.kind as string | undefined) ?? 'OBJECT';
+      const name = (data.name as string | null | undefined) ?? null;
+      const kind = (data.kind as string | undefined) ?? (name !== null ? lookupTypeKind(name) ?? 'OBJECT' : 'OBJECT');
       if (field === 'name') return name;
       if (field === 'kind') return kind;
       if (field === 'description') return null;
       if (field === 'ofType') return (data.ofType as GObj | null | undefined) ?? null;
       if (field === 'fields') {
-        if (kind !== 'OBJECT') return [];
-        return (SCHEMA_FIELDS[name] ?? []).map((fieldName) => new GObj('__Field', { name: fieldName }));
+        const fieldMap = name !== null
+          ? (kind === 'OBJECT' ? SCHEMA_OBJECT_TYPES[name] : kind === 'INTERFACE' ? SCHEMA_INTERFACE_TYPES[name] : undefined)
+          : undefined;
+        if (fieldMap === undefined) return [];
+        return Object.entries(fieldMap).map(([fieldName, typeSpec]) => new GObj('__Field', { name: fieldName, typeSpec }));
       }
       if (field === 'enumValues') {
-        return [];
+        if (kind !== 'ENUM' || name === null) return [];
+        return (SCHEMA_ENUM_TYPES[name] ?? []).map((enumName) => new GObj('__EnumValue', { name: enumName }));
       }
       break;
     }
     case '__Field':
       if (field === 'name') return data.name as string;
       if (field === 'description') return null;
-      if (field === 'type') return inferFieldType(data.name as string);
+      if (field === 'type') return typeRefToGObj(parseTypeRef(data.typeSpec as string));
       break;
     case '__EnumValue':
       if (field === 'name') return data.name as string;
