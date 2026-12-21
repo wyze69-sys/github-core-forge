@@ -526,6 +526,32 @@ const SCHEMA_FIELDS: Record<string, string[]> = {
 
 const SEARCH_TYPE_VALUES = ['ISSUE', 'REPOSITORY', 'USER', 'DISCUSSION'];
 
+const FIELD_OBJECT_TYPES: Record<string, string> = {
+  viewer: 'User', user: 'User', owner: 'User', author: 'User',
+  repository: 'Repository',
+  issue: 'Issue', issues: 'IssueConnection',
+  pullRequest: 'PullRequest', pullRequests: 'PullRequestConnection',
+  defaultBranchRef: 'Ref', headRef: 'Ref', baseRef: 'Ref', ref: 'Ref',
+  pageInfo: 'PageInfo',
+  labels: 'LabelConnection',
+  files: 'PullRequestChangedFileConnection',
+  commentEdge: 'CommentEdge',
+};
+
+const FIELD_INT_NAMES = new Set(['databaseId', 'number', 'totalCount', 'additions', 'deletions', 'changedFiles']);
+const FIELD_BOOL_NAMES = new Set(['isPrivate', 'hasIssuesEnabled', 'closed', 'merged', 'hasNextPage', 'hasPreviousPage']);
+
+function inferFieldType(fieldName: string): GObj {
+  if (fieldName === 'id') return new GObj('__Type', { name: 'ID', kind: 'SCALAR' });
+  if (FIELD_INT_NAMES.has(fieldName)) return new GObj('__Type', { name: 'Int', kind: 'SCALAR' });
+  if (FIELD_BOOL_NAMES.has(fieldName)) return new GObj('__Type', { name: 'Boolean', kind: 'SCALAR' });
+  const objectType = FIELD_OBJECT_TYPES[fieldName];
+  if (objectType !== undefined && objectType in SCHEMA_FIELDS) {
+    return new GObj('__Type', { name: objectType, kind: 'OBJECT' });
+  }
+  return new GObj('__Type', { name: 'String', kind: 'SCALAR' });
+}
+
 // ---------------------------------------------------------------- resolvers
 
 function resolveField(ctx: Ctx, typeName: string, source: GObj | null, field: string, args: Record<string, unknown>): unknown {
@@ -555,9 +581,11 @@ function resolveField(ctx: Ctx, typeName: string, source: GObj | null, field: st
         }
         return null;
       }
+      case '__schema':
+        return new GObj('__Schema', {});
       case '__type': {
         const name = String(args.name ?? '');
-        if (!(name in SCHEMA_FIELDS) && name !== 'SearchType' && name !== '__Type' && name !== '__Field' && name !== '__EnumValue') return null;
+        if (!(name in SCHEMA_FIELDS) && name !== 'SearchType' && name !== '__Schema' && name !== '__Type' && name !== '__Field' && name !== '__EnumValue') return null;
         return new GObj('__Type', { name });
       }
       default:
@@ -822,11 +850,25 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
       if (field === 'node') return data.node as GObj;
       if (field === 'cursor') return data.cursor as string;
       break;
+    case '__Schema':
+      if (field === 'queryType') return new GObj('__Type', { name: 'Query' });
+      if (field === 'mutationType') return new GObj('__Type', { name: 'Mutation' });
+      if (field === 'subscriptionType') return null;
+      if (field === 'types') {
+        const names = [...Object.keys(SCHEMA_FIELDS), 'SearchType'];
+        return names.map((name) => new GObj('__Type', { name }));
+      }
+      if (field === 'directives') return [];
+      break;
     case '__Type': {
       const name = data.name as string;
+      const kind = (data.kind as string | undefined) ?? (name === 'SearchType' ? 'ENUM' : 'OBJECT');
       if (field === 'name') return name;
-      if (field === 'kind') return name === 'SearchType' ? 'ENUM' : 'OBJECT';
+      if (field === 'kind') return kind;
+      if (field === 'description') return null;
+      if (field === 'ofType') return (data.ofType as GObj | null | undefined) ?? null;
       if (field === 'fields') {
+        if (kind !== 'OBJECT') return [];
         return (SCHEMA_FIELDS[name] ?? []).map((fieldName) => new GObj('__Field', { name: fieldName }));
       }
       if (field === 'enumValues') {
@@ -837,6 +879,7 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
     case '__Field':
       if (field === 'name') return data.name as string;
       if (field === 'description') return null;
+      if (field === 'type') return inferFieldType(data.name as string);
       break;
     case '__EnumValue':
       if (field === 'name') return data.name as string;
