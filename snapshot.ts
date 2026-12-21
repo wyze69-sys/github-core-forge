@@ -61,6 +61,7 @@ export function exportSnapshot(store: Store): Record<string, unknown> {
         state: i.state,
         labels: [...i.labels],
         seq: i.seq,
+        updatedSeq: i.updatedSeq,
         isPull: i.isPull,
         comments: i.comments.map((c) => ({ id: c.id, body: c.body, seq: c.seq })),
       })),
@@ -78,6 +79,7 @@ export function exportSnapshot(store: Store): Record<string, unknown> {
         headSha: p.headSha,
         baseSha: p.baseSha,
         seq: p.seq,
+        updatedSeq: p.updatedSeq,
       })),
     checkRuns: [...repo.checkRuns.entries()]
       .sort(([a], [b]) => cmpStr(a, b))
@@ -207,7 +209,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
       const iss = r.issues[j];
       const iLabel = `${label}.issues[${j}]`;
       if (!isRecord(iss)) return `${iLabel} must be an object`;
-      const iErr = checkKeys(iss, ['number', 'title', 'body', 'state', 'labels', 'seq', 'isPull', 'comments'], iLabel);
+      const iErr = checkKeys(iss, ['number', 'title', 'body', 'state', 'labels', 'seq', 'updatedSeq', 'isPull', 'comments'], iLabel);
       if (iErr !== null) return iErr;
       if (!isNonNegInt(iss.number) || iss.number < 1) return `${iLabel}.number must be a positive integer`;
       if (typeof iss.title !== 'string') return `${iLabel}.title must be a string`;
@@ -215,6 +217,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
       if (typeof iss.state !== 'string' || !ISSUE_STATES.has(iss.state)) return `${iLabel}.state must be open or closed`;
       if (!Array.isArray(iss.labels) || !iss.labels.every((x) => typeof x === 'string')) return `${iLabel}.labels must be a string array`;
       if (!isNonNegInt(iss.seq)) return `${iLabel}.seq must be a non-negative integer`;
+      if (iss.updatedSeq !== undefined && !isNonNegInt(iss.updatedSeq)) return `${iLabel}.updatedSeq must be a non-negative integer`;
       if (typeof iss.isPull !== 'boolean') return `${iLabel}.isPull must be a boolean`;
       if (!Array.isArray(iss.comments)) return `${iLabel}.comments must be an array`;
       const comments: IssueCommentRec[] = [];
@@ -236,6 +239,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
         state: iss.state as 'open' | 'closed',
         labels: [...iss.labels],
         seq: iss.seq,
+        updatedSeq: iss.updatedSeq ?? iss.seq,
         isPull: iss.isPull,
         comments,
       });
@@ -247,7 +251,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
       const p = r.pulls[j];
       const pLabel = `${label}.pulls[${j}]`;
       if (!isRecord(p)) return `${pLabel} must be an object`;
-      const pErr = checkKeys(p, ['number', 'title', 'body', 'state', 'merged', 'mergeSha', 'headRef', 'baseRef', 'headSha', 'baseSha', 'seq'], pLabel);
+      const pErr = checkKeys(p, ['number', 'title', 'body', 'state', 'merged', 'mergeSha', 'headRef', 'baseRef', 'headSha', 'baseSha', 'seq', 'updatedSeq'], pLabel);
       if (pErr !== null) return pErr;
       if (!isNonNegInt(p.number) || p.number < 1) return `${pLabel}.number must be a positive integer`;
       if (typeof p.title !== 'string') return `${pLabel}.title must be a string`;
@@ -258,6 +262,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
       if (typeof p.headRef !== 'string' || typeof p.baseRef !== 'string') return `${pLabel}.headRef and baseRef must be strings`;
       if (typeof p.headSha !== 'string' || typeof p.baseSha !== 'string') return `${pLabel}.headSha and baseSha must be strings`;
       if (!isNonNegInt(p.seq)) return `${pLabel}.seq must be a non-negative integer`;
+      if (p.updatedSeq !== undefined && !isNonNegInt(p.updatedSeq)) return `${pLabel}.updatedSeq must be a non-negative integer`;
       pulls.set(p.number, {
         number: p.number,
         title: p.title,
@@ -270,6 +275,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
         headSha: p.headSha,
         baseSha: p.baseSha,
         seq: p.seq,
+        updatedSeq: p.updatedSeq ?? p.seq,
       });
     }
 

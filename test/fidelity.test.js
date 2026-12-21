@@ -745,6 +745,102 @@ describe('fidelity fixes and sweep', () => {
     });
     assert.deepEqual(await getStates(), { mergeable: null, state: 'unknown', gqlMergeable: 'UNKNOWN', gqlState: 'UNKNOWN' });
   });
+
+  it('orders GraphQL issues and pullRequests by CREATED_AT, UPDATED_AT, and COMMENTS and errors on unsupported values', async () => {
+    const url = server.baseUrl;
+    await fetch(`${url}/__sandbox/reset`, { method: 'POST' });
+    await fetch(`${url}/api/v3/user/repos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'gql-order' }),
+    });
+    const base = `${url}/api/v3/repos/viewer/gql-order`;
+
+    const init = await putFile(base, 'README.md', 'v0\n', 'init');
+    await createBranch(base, 'b1', init.commit.sha);
+    await createBranch(base, 'b2', init.commit.sha);
+    await createBranch(base, 'b3', init.commit.sha);
+
+    const commentOn = async (num, body) => {
+      const res = await fetch(`${base}/issues/${num}/comments`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ body }),
+      });
+      assert.equal(res.status, 201);
+    };
+
+    // Issues: created [i1, i2, i3].
+    const i1 = (await (await fetch(`${base}/issues`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'I1' }) })).json()).number;
+    const i2 = (await (await fetch(`${base}/issues`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'I2' }) })).json()).number;
+    const i3 = (await (await fetch(`${base}/issues`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'I3' }) })).json()).number;
+
+    // Comments: i2 -> 2, i1 -> 1, i3 -> 0  => COMMENTS ASC: [i3, i1, i2]
+    await commentOn(i2, 'c1');
+    await commentOn(i2, 'c2');
+    await commentOn(i1, 'c3');
+    // Updates: patch i3, then patch i1 => UPDATED_AT ASC: [i2, i3, i1]
+    await fetch(`${base}/issues/${i3}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'I3-upd' }) });
+    await fetch(`${base}/issues/${i1}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'I1-upd' }) });
+
+    const issueOrder = async (field, direction) => {
+      const res = await gql(url, `{
+        repository(owner: "viewer", name: "gql-order") {
+          issues(orderBy: { field: ${field}, direction: ${direction} }) { nodes { number } }
+        }
+      }`);
+      assert.equal(res.errors, undefined, JSON.stringify(res.errors));
+      return res.data.repository.issues.nodes.map((n) => n.number);
+    };
+
+    assert.deepEqual(await issueOrder('CREATED_AT', 'ASC'), [i1, i2, i3]);
+    assert.deepEqual(await issueOrder('CREATED_AT', 'DESC'), [i3, i2, i1]);
+    assert.deepEqual(await issueOrder('COMMENTS', 'ASC'), [i3, i1, i2]);
+    assert.deepEqual(await issueOrder('COMMENTS', 'DESC'), [i2, i1, i3]);
+    assert.deepEqual(await issueOrder('UPDATED_AT', 'ASC'), [i2, i3, i1]);
+    assert.deepEqual(await issueOrder('UPDATED_AT', 'DESC'), [i1, i3, i2]);
+
+    // Pull Requests: created [p1, p2, p3].
+    const p1 = (await (await fetch(`${base}/pulls`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'P1', head: 'b1', base: 'main' }) })).json()).number;
+    const p2 = (await (await fetch(`${base}/pulls`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'P2', head: 'b2', base: 'main' }) })).json()).number;
+    const p3 = (await (await fetch(`${base}/pulls`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'P3', head: 'b3', base: 'main' }) })).json()).number;
+
+    // Comments: p2 -> 2, p1 -> 1, p3 -> 0 => COMMENTS ASC: [p3, p1, p2]
+    await commentOn(p2, 'pc1');
+    await commentOn(p2, 'pc2');
+    await commentOn(p1, 'pc3');
+    // Updates: patch p3, then patch p1 => UPDATED_AT ASC: [p2, p3, p1]
+    await fetch(`${base}/pulls/${p3}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'P3-upd' }) });
+    await fetch(`${base}/pulls/${p1}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'P1-upd' }) });
+
+    const prOrder = async (field, direction) => {
+      const res = await gql(url, `{
+        repository(owner: "viewer", name: "gql-order") {
+          pullRequests(orderBy: { field: ${field}, direction: ${direction} }) { nodes { number comments { totalCount } } }
+        }
+      }`);
+      assert.equal(res.errors, undefined, JSON.stringify(res.errors));
+      return res.data.repository.pullRequests.nodes.map((n) => n.number);
+    };
+
+    assert.deepEqual(await prOrder('CREATED_AT', 'ASC'), [p1, p2, p3]);
+    assert.deepEqual(await prOrder('CREATED_AT', 'DESC'), [p3, p2, p1]);
+    assert.deepEqual(await prOrder('COMMENTS', 'ASC'), [p3, p1, p2]);
+    assert.deepEqual(await prOrder('COMMENTS', 'DESC'), [p2, p1, p3]);
+    assert.deepEqual(await prOrder('UPDATED_AT', 'ASC'), [p2, p3, p1]);
+    assert.deepEqual(await prOrder('UPDATED_AT', 'DESC'), [p1, p3, p2]);
+
+    // Unsupported orderBy field or direction -> GraphQL error (not silent default).
+    for (const q of [
+      '{ repository(owner: "viewer", name: "gql-order") { issues(orderBy: { field: STARGAZERS, direction: DESC }) { nodes { number } } } }',
+      '{ repository(owner: "viewer", name: "gql-order") { issues(orderBy: { field: CREATED_AT, direction: SIDEWAYS }) { nodes { number } } } }',
+      '{ repository(owner: "viewer", name: "gql-order") { pullRequests(orderBy: { field: BOGUS, direction: ASC }) { nodes { number } } } }',
+      '{ repository(owner: "viewer", name: "gql-order") { pullRequests(orderBy: { field: COMMENTS, direction: INVALID }) { nodes { number } } } }',
+    ]) {
+      const bad = await gql(url, q);
+      assert.ok(Array.isArray(bad.errors) && bad.errors.length > 0, `expected error for ${q}`);
+    }
+  });
 });
 
 describe('evaluator and agent token separation', () => {

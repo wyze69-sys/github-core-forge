@@ -579,6 +579,7 @@ async function routeIssues(
         state: 'open' as const,
         labels: labelNames,
         seq: number,
+        updatedSeq: store.nextTick(),
         isPull: false,
         comments: [] as { id: number; body: string; seq: number }[],
       };
@@ -612,6 +613,12 @@ async function routeIssues(
         seq: issue.comments.length + 1,
       };
       issue.comments.push(comment);
+      const tick = store.nextTick();
+      issue.updatedSeq = tick;
+      if (issue.isPull) {
+        const linkedPull = repo.pulls.get(issue.number);
+        if (linkedPull !== undefined) linkedPull.updatedSeq = tick;
+      }
       store.recordEvent('issue_comment', 'created', repo.name, { id: comment.id, issue_number: issue.number });
       sendJson(res, 201, commentJson(store, repo, issue.number, comment, origin));
       return true;
@@ -650,6 +657,7 @@ async function routeIssues(
         }
         issue.labels = labelNames;
       }
+      issue.updatedSeq = store.nextTick();
       if (prevState !== issue.state) {
         store.recordEvent('issues', issue.state === 'closed' ? 'closed' : 'opened', repo.name, {
           number: issue.number,
@@ -1082,6 +1090,7 @@ async function routePulls(
       }
       const number = repo.nextNumber;
       repo.nextNumber += 1;
+      const tick = store.nextTick();
       const pull = {
         number,
         title: typeof body.title === 'string' ? body.title : '',
@@ -1094,6 +1103,7 @@ async function routePulls(
         headSha,
         baseSha,
         seq: number,
+        updatedSeq: tick,
       };
       repo.pulls.set(number, pull);
       repo.issues.set(number, {
@@ -1103,6 +1113,7 @@ async function routePulls(
         state: 'open',
         labels: [],
         seq: number,
+        updatedSeq: tick,
         isPull: true,
         comments: [],
       });
@@ -1142,11 +1153,14 @@ async function routePulls(
     if (typeof body.body === 'string') pull.body = body.body;
     const prevState = pull.state;
     if (body.state === 'open' || body.state === 'closed') pull.state = body.state;
+    const tick = store.nextTick();
+    pull.updatedSeq = tick;
     const shadow = repo.issues.get(pull.number);
     if (shadow !== undefined) {
       shadow.title = pull.title;
       shadow.body = pull.body;
       shadow.state = pull.state;
+      shadow.updatedSeq = tick;
     }
     if (prevState !== pull.state) {
       store.recordEvent('pull_request', pull.state === 'closed' ? 'closed' : 'reopened', repo.name, {
@@ -1354,7 +1368,7 @@ function combinedStatusJson(
 export function performPullMerge(
   store: Store,
   repo: RepoRec,
-  pull: PullShape & { state: 'open' | 'closed'; merged: boolean; mergeSha: string | null },
+  pull: PullShape & { state: 'open' | 'closed'; merged: boolean; mergeSha: string | null; updatedSeq: number },
   opts: MergePullOptions = {},
 ): MergeOutcome {
   const method: MergeMethod = opts.method ?? 'merge';
@@ -1436,8 +1450,13 @@ export function performPullMerge(
   pull.state = 'closed';
   pull.merged = true;
   pull.mergeSha = mergeSha;
+  const tick = store.nextTick();
+  pull.updatedSeq = tick;
   const shadow = repo.issues.get(pull.number);
-  if (shadow !== undefined) shadow.state = 'closed';
+  if (shadow !== undefined) {
+    shadow.state = 'closed';
+    shadow.updatedSeq = tick;
+  }
   store.recordEvent('push', 'pushed', repo.name, {
     ref: branchRef(pull.baseRef),
     before: baseTip,

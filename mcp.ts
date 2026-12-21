@@ -218,6 +218,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
         state: 'open' as const,
         labels: [] as string[],
         seq: number,
+        updatedSeq: store.nextTick(),
         isPull: false,
         comments: [] as { id: number; body: string; seq: number }[],
       };
@@ -252,6 +253,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       }
       const number = repo.nextNumber;
       repo.nextNumber += 1;
+      const tick = store.nextTick();
       const pull = {
         number,
         title,
@@ -264,10 +266,11 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
         headSha,
         baseSha,
         seq: number,
+        updatedSeq: tick,
       };
       repo.pulls.set(number, pull);
       repo.issues.set(number, {
-        number, title, body: pull.body, state: 'open', labels: [], seq: number, isPull: true, comments: [],
+        number, title, body: pull.body, state: 'open', labels: [], seq: number, updatedSeq: tick, isPull: true, comments: [],
       });
       store.recordEvent('pull_request', 'opened', repo.name, { number, head: headRef, base: baseRef });
       return toolOk(pullJson(store, repo, pull, origin));
@@ -392,6 +395,12 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
         seq: issue.comments.length + 1,
       };
       issue.comments.push(comment);
+      const tick = store.nextTick();
+      issue.updatedSeq = tick;
+      if (issue.isPull) {
+        const linkedPull = repo.pulls.get(issue.number);
+        if (linkedPull !== undefined) linkedPull.updatedSeq = tick;
+      }
       store.recordEvent('issue_comment', 'created', repo.name, { id: comment.id, issue_number: issue.number });
       return toolOk(commentJson(store, repo, issue.number, comment, origin));
     }

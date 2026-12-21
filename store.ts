@@ -71,6 +71,7 @@ export interface IssueRec {
   state: 'open' | 'closed';
   labels: string[];
   seq: number;
+  updatedSeq: number;
   isPull: boolean;
   comments: IssueCommentRec[];
 }
@@ -87,6 +88,7 @@ export interface PullRec {
   headSha: string;
   baseSha: string;
   seq: number;
+  updatedSeq: number;
 }
 
 export type CheckStatus = 'queued' | 'in_progress' | 'completed';
@@ -196,6 +198,12 @@ export class Store {
   tickSeconds(): number {
     this.tickSeq += 1;
     return Math.floor(CLOCK_BASE_MS / 1000) + this.tickSeq;
+  }
+
+  /** Advance the logical clock by one tick and return the new tick number. */
+  nextTick(): number {
+    this.tickSeq += 1;
+    return this.tickSeq;
   }
 
   /**

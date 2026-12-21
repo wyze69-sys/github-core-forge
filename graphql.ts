@@ -475,6 +475,41 @@ function connectionGObj(type: string, connection: Connection): GObj {
   });
 }
 
+type OrderField = 'CREATED_AT' | 'UPDATED_AT' | 'COMMENTS';
+type OrderDirection = 'ASC' | 'DESC';
+
+function parseOrderBy(raw: unknown): { field: OrderField; direction: OrderDirection } {
+  if (raw === undefined || raw === null) return { field: 'CREATED_AT', direction: 'ASC' };
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new FieldError('orderBy must be an object');
+  const obj = raw as Record<string, unknown>;
+  const field = obj.field === undefined || obj.field === null ? 'CREATED_AT' : obj.field;
+  const direction = obj.direction === undefined || obj.direction === null ? 'ASC' : obj.direction;
+  if (field !== 'CREATED_AT' && field !== 'UPDATED_AT' && field !== 'COMMENTS') {
+    throw new FieldError(`Unsupported orderBy field: ${String(field)}`);
+  }
+  if (direction !== 'ASC' && direction !== 'DESC') {
+    throw new FieldError(`Unsupported orderBy direction: ${String(direction)}`);
+  }
+  return { field, direction };
+}
+
+function sortByOrder<T extends { seq: number; updatedSeq: number; number: number }>(
+  items: T[],
+  order: { field: OrderField; direction: OrderDirection },
+  commentCount: (item: T) => number,
+): void {
+  const dir = order.direction === 'DESC' ? -1 : 1;
+  items.sort((a, b) => {
+    if (order.field === 'COMMENTS') {
+      return dir * ((commentCount(a) - commentCount(b)) || (a.seq - b.seq) || (a.number - b.number));
+    }
+    if (order.field === 'UPDATED_AT') {
+      return dir * ((a.updatedSeq - b.updatedSeq) || (a.seq - b.seq) || (a.number - b.number));
+    }
+    return dir * ((a.seq - b.seq) || (a.number - b.number));
+  });
+}
+
 
 // ---------------------------------------------------------------- schema
 
@@ -493,7 +528,7 @@ const SCHEMA_FIELDS: Record<string, string[]> = {
   ],
   PullRequest: [
     'id', 'number', 'title', 'body', 'state', 'merged', 'mergeable', 'mergeStateStatus', 'headRefName',
-    'baseRefName', 'files', 'url', 'createdAt', 'updatedAt',
+    'baseRefName', 'files', 'comments', 'url', 'createdAt', 'updatedAt',
     'author', 'additions', 'deletions', 'changedFiles', 'repository', 'mergedAt',
   ],
   Ref: ['name', 'prefix'],
@@ -601,6 +636,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         state: 'open',
         labels: [],
         seq: nextSeq(repo),
+        updatedSeq: store.nextTick(),
         isPull: false,
         comments: [],
       };
@@ -613,6 +649,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
       if (found === null) throw new FieldError('issue not found for closeIssue');
       if (found.issue.state !== 'closed') {
         found.issue.state = 'closed';
+        found.issue.updatedSeq = store.nextTick();
         store.recordEvent('issues', 'closed', found.repo.name, { number: found.issue.number, title: found.issue.title });
       }
       return new GObj('CloseIssuePayload', { issue: issueGObj(found.repo, found.issue) });
@@ -628,6 +665,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
       if (headSha === undefined || baseSha === undefined || headRef === baseRef) {
         throw new FieldError('head and base branches must exist and differ');
       }
+      const tick = store.nextTick();
       const pull: PullRec = {
         number: repo.nextNumber++,
         title: String(input.title ?? ''),
@@ -640,11 +678,12 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         headSha,
         baseSha,
         seq: nextSeq(repo),
+        updatedSeq: tick,
       };
       repo.pulls.set(pull.number, pull);
       repo.issues.set(pull.number, {
         number: pull.number, title: pull.title, body: pull.body, state: 'open',
-        labels: [], seq: pull.seq, isPull: true, comments: [],
+        labels: [], seq: pull.seq, updatedSeq: tick, isPull: true, comments: [],
       });
       store.recordEvent('pull_request', 'opened', repo.name, { number: pull.number, head: headRef, base: baseRef });
       return new GObj('CreatePullRequestPayload', { pullRequest: pullGObj(repo, pull) });
@@ -687,6 +726,12 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         seq: nextSeq(found.repo),
       };
       found.issue.comments.push(comment);
+      const tick = store.nextTick();
+      found.issue.updatedSeq = tick;
+      if (found.issue.isPull) {
+        const linkedPull = found.repo.pulls.get(found.issue.number);
+        if (linkedPull !== undefined) linkedPull.updatedSeq = tick;
+      }
       store.recordEvent('issue_comment', 'created', found.repo.name, { id: comment.id, issue_number: found.issue.number });
       const node = new GObj('IssueComment', { repo: found.repo, issue: found.issue, comment });
       return new GObj('AddCommentPayload', {
@@ -735,9 +780,8 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
             const wanted = states.map((s) => String(s).toLowerCase());
             items = items.filter((issue) => wanted.includes(issue.state));
           }
-          const orderBy = args.orderBy as { field?: string; direction?: string } | null;
-          const descending = orderBy?.direction === 'DESC';
-          items.sort((a, b) => (descending ? b.seq - a.seq || b.number - a.number : a.seq - b.seq || a.number - b.number));
+          const order = parseOrderBy(args.orderBy);
+          sortByOrder(items, order, (i) => i.comments.length);
           const connection = paginate(items.map((issue) => issueGObj(repo, issue)), (item) => (item.data.issue as IssueRec).seq, args);
           return connectionGObj('IssueConnection', connection);
         }
@@ -752,7 +796,8 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
             const wanted = states.map((s) => String(s).toLowerCase());
             items = items.filter((pull) => wanted.includes(pull.merged ? 'merged' : pull.state));
           }
-          items.sort((a, b) => a.seq - b.seq || a.number - b.number);
+          const order = parseOrderBy(args.orderBy);
+          sortByOrder(items, order, (p) => repo.issues.get(p.number)?.comments.length ?? 0);
           const connection = paginate(items.map((pull) => pullGObj(repo, pull)), (item) => (item.data.pull as PullRec).seq, args);
           return connectionGObj('PullRequestConnection', connection);
         }
@@ -834,6 +879,18 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
           );
           const connection = paginate(diffs, (item) => item.data.seq as number, args);
           return connectionGObj('PullRequestChangedFileConnection', connection);
+        }
+        case 'comments': {
+          const shadow = repo.issues.get(pull.number);
+          const commentItems = shadow === undefined
+            ? []
+            : shadow.comments.map((comment) => new GObj('IssueComment', { repo, issue: shadow, comment }));
+          const connection = paginate(
+            commentItems,
+            (item) => (item.data.comment as { seq: number }).seq,
+            args,
+          );
+          return connectionGObj('IssueCommentConnection', connection);
         }
       }
       break;

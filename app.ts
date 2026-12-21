@@ -110,7 +110,7 @@ function applySeed(store: Store, repos: SeedRepo[]): Record<string, unknown> {
       const number = repo.nextNumber;
       repo.nextNumber += 1;
       repo.issues.set(number, {
-        number, title: iss.title, body: iss.body, state: 'open', labels: [], seq: number, isPull: false, comments: [],
+        number, title: iss.title, body: iss.body, state: 'open', labels: [], seq: number, updatedSeq: store.nextTick(), isPull: false, comments: [],
       });
       store.recordEvent('issues', 'opened', repo.name, { number, title: iss.title });
       issueNumbers.push(number);
