@@ -586,6 +586,403 @@ describe('standalone server', () => {
     const issues = await mcpCall('list_issues', { repo: 'snap-repo', state: 'open' });
     assert.ok(issues.some((i) => i.number === pr.number + 1));
   });
+
+  it('resets x-github-request-id sequence on POST /__sandbox/reset', async () => {
+    await fetch(`${server.baseUrl}/__sandbox/reset`, { method: 'POST' });
+    const ids1 = [];
+    for (const reqPath of ['/healthz', '/api/v3/user', '/api/v3/user/repos']) {
+      const res = await fetch(`${server.baseUrl}${reqPath}`);
+      ids1.push(res.headers.get('x-github-request-id'));
+    }
+
+    await fetch(`${server.baseUrl}/__sandbox/reset`, { method: 'POST' });
+    const ids2 = [];
+    for (const reqPath of ['/healthz', '/api/v3/user', '/api/v3/user/repos']) {
+      const res = await fetch(`${server.baseUrl}${reqPath}`);
+      ids2.push(res.headers.get('x-github-request-id'));
+    }
+
+    assert.deepEqual(ids2, ids1);
+    assert.equal(ids1[0], '000000000000000000000002');
+  });
+
+  it('combined status treats cancelled checks consistently as failure', async () => {
+    const seedRes = await fetch(`${server.baseUrl}/__sandbox/seed`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        repos: [{ name: 'status-demo', files: [{ path: 'README.md', content: 'hi\n' }] }],
+      }),
+    });
+    const sha = (await seedRes.json()).repos[0].head_sha;
+    const postCheck = (name, status, conclusion) => fetch(`${server.baseUrl}/api/v3/repos/viewer/status-demo/check-runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, head_sha: sha, status, ...(conclusion ? { conclusion } : {}) }),
+    });
+    const getStatus = async () => (await fetch(`${server.baseUrl}/api/v3/repos/viewer/status-demo/commits/main/status`)).json();
+
+    assert.equal((await getStatus()).state, 'pending');
+
+    await postCheck('ci', 'completed', 'success');
+    assert.equal((await getStatus()).state, 'success');
+
+    await postCheck('ci', 'completed', 'cancelled');
+    const cancelled = await getStatus();
+    assert.equal(cancelled.state, 'failure');
+    assert.equal(cancelled.statuses[0].state, 'failure');
+
+    await postCheck('lint', 'completed', 'failure');
+    const both = await getStatus();
+    assert.equal(both.state, 'failure');
+    assert.ok(both.statuses.every((s) => s.state === 'failure'));
+  });
+
+  it('exercises remaining REST routes, contents parents, and PR mergeable honesty', async () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'));
+    await fetch(`${server.baseUrl}/__sandbox/reset`, { method: 'POST' });
+
+    // GET /api/v3 root
+    const rootRes = await fetch(`${server.baseUrl}/api/v3`);
+    assert.equal(rootRes.status, 200);
+    assert.equal(rootRes.headers.get('x-oauth-scopes'), 'repo, read:org');
+    assert.equal((await rootRes.json()).current_user_url, '/api/v3/user');
+
+    // GET /api/v3/meta (version matches package.json)
+    const metaRes = await fetch(`${server.baseUrl}/api/v3/meta`);
+    assert.equal(metaRes.status, 200);
+    assert.equal((await metaRes.json()).installed_version, pkg.version);
+
+    // GET /api/v3/user
+    const userRes = await fetch(`${server.baseUrl}/api/v3/user`);
+    assert.equal(userRes.status, 200);
+    assert.equal((await userRes.json()).login, 'viewer');
+
+    // Create + PATCH repo
+    await createRepo(server.baseUrl, 'rest-full');
+    const patchRepo = await fetch(`${server.baseUrl}/api/v3/repos/viewer/rest-full`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ description: 'updated desc', private: true }),
+    });
+    assert.equal(patchRepo.status, 200);
+    const patched = await patchRepo.json();
+    assert.equal(patched.description, 'updated desc');
+    assert.equal(patched.private, true);
+
+    // Contents PUT create -> update -> dir listing -> DELETE with real parents
+    const base = `${server.baseUrl}/api/v3/repos/viewer/rest-full`;
+    const c1Res = await fetch(`${base}/contents/a.txt`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'create a', content: Buffer.from('one\n').toString('base64') }),
+    });
+    assert.equal(c1Res.status, 201);
+    const c1 = await c1Res.json();
+    assert.deepEqual(c1.commit.parents, []);
+
+    const c2Res = await fetch(`${base}/contents/a.txt`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        message: 'update a',
+        content: Buffer.from('one\ntwo\n').toString('base64'),
+        sha: c1.content.sha,
+      }),
+    });
+    assert.equal(c2Res.status, 200);
+    const c2 = await c2Res.json();
+    assert.deepEqual(c2.commit.parents, [{ sha: c1.commit.sha }]);
+
+    const dirRes = await fetch(`${base}/contents/`);
+    assert.equal(dirRes.status, 200);
+    const dir = await dirRes.json();
+    assert.ok(Array.isArray(dir) && dir.some((e) => e.name === 'a.txt' && e.type === 'file'));
+
+    const delRes = await fetch(`${base}/contents/a.txt`, {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'delete a', sha: c2.content.sha }),
+    });
+    assert.equal(delRes.status, 200);
+    const delBody = await delRes.json();
+    assert.deepEqual(delBody.commit.parents, [{ sha: c2.commit.sha }]);
+
+    // Seed a file back for branch/ref/PR/merge tests
+    const baseFile = await (await fetch(`${base}/contents/shared.txt`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'add shared', content: Buffer.from('base\n').toString('base64') }),
+    })).json();
+
+    // POST /git/refs + GET /branches + GET /commits
+    const refRes = await fetch(`${base}/git/refs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ref: 'refs/heads/feat', sha: baseFile.commit.sha }),
+    });
+    assert.equal(refRes.status, 201);
+    const branches = await (await fetch(`${base}/branches`)).json();
+    assert.deepEqual(branches.map((b) => b.name), ['feat', 'main']);
+    const commits = await (await fetch(`${base}/commits`)).json();
+    assert.ok(commits.length >= 4);
+
+    // Labels GET/POST + issues/:n GET/PATCH + comments GET/POST
+    const labelRes = await fetch(`${base}/labels`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'bug', color: '#ff0000', description: 'Something broke' }),
+    });
+    assert.equal(labelRes.status, 201);
+    const labels = await (await fetch(`${base}/labels`)).json();
+    assert.equal(labels.length, 1);
+    assert.equal(labels[0].color, 'ff0000');
+
+    const issue = await (await fetch(`${base}/issues`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Initial bug', body: 'details', labels: ['bug'] }),
+    })).json();
+    const issueGet = await (await fetch(`${base}/issues/${issue.number}`)).json();
+    assert.equal(issueGet.title, 'Initial bug');
+    assert.equal(issueGet.labels[0].name, 'bug');
+
+    const issuePatch = await (await fetch(`${base}/issues/${issue.number}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Renamed bug', state: 'closed' }),
+    })).json();
+    assert.equal(issuePatch.title, 'Renamed bug');
+    assert.equal(issuePatch.state, 'closed');
+
+    const commentPost = await fetch(`${base}/issues/${issue.number}/comments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ body: 'First comment' }),
+    });
+    assert.equal(commentPost.status, 201);
+    const comments = await (await fetch(`${base}/issues/${issue.number}/comments`)).json();
+    assert.equal(comments.length, 1);
+    assert.equal(comments[0].body, 'First comment');
+
+    // PR clean -> files -> merge
+    await fetch(`${base}/contents/feat-only.txt`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ branch: 'feat', message: 'feat change', content: Buffer.from('hello\nworld\n').toString('base64') }),
+    });
+    const pr = await (await fetch(`${base}/pulls`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Feat PR', head: 'feat', base: 'main' }),
+    })).json();
+    const prGet = await (await fetch(`${base}/pulls/${pr.number}`)).json();
+    assert.equal(prGet.mergeable, true);
+    assert.equal(prGet.mergeable_state, 'clean');
+
+    const prFiles = await (await fetch(`${base}/pulls/${pr.number}/files`)).json();
+    assert.equal(prFiles.length, 1);
+    assert.equal(prFiles[0].filename, 'feat-only.txt');
+    assert.equal(prFiles[0].status, 'added');
+    assert.equal(prFiles[0].additions, 2);
+
+    // Comment on PR via /issues/{n}/comments (matches GitHub / Octokit behavior)
+    const prCommentRes = await fetch(`${base}/issues/${pr.number}/comments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ body: 'PR conversation comment' }),
+    });
+    assert.equal(prCommentRes.status, 201);
+    const prComments = await (await fetch(`${base}/issues/${pr.number}/comments`)).json();
+    assert.equal(prComments.length, 1);
+    assert.equal(prComments[0].body, 'PR conversation comment');
+
+    const mergeRes = await fetch(`${base}/pulls/${pr.number}/merge`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(mergeRes.status, 200);
+    assert.equal((await mergeRes.json()).merged, true);
+    const mergedGet = await (await fetch(`${base}/pulls/${pr.number}`)).json();
+    assert.equal(mergedGet.mergeable, null);
+    assert.equal(mergedGet.mergeable_state, 'unknown');
+
+    // Conflicting PR reports mergeable: false / dirty
+    const mainTip = (await (await fetch(`${base}/branches`)).json()).find((b) => b.name === 'main').commit.sha;
+    await fetch(`${base}/git/refs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ref: 'refs/heads/conflict', sha: mainTip }),
+    });
+    const sharedMain = await (await fetch(`${base}/contents/shared.txt`)).json();
+    await fetch(`${base}/contents/shared.txt`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ branch: 'main', message: 'main edit', content: Buffer.from('main-v2\n').toString('base64'), sha: sharedMain.sha }),
+    });
+    await fetch(`${base}/contents/shared.txt`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ branch: 'conflict', message: 'branch edit', content: Buffer.from('conflict-v2\n').toString('base64'), sha: sharedMain.sha }),
+    });
+    const conflictPr = await (await fetch(`${base}/pulls`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Conflict PR', head: 'conflict', base: 'main' }),
+    })).json();
+    assert.equal(conflictPr.mergeable, false);
+    assert.equal(conflictPr.mergeable_state, 'dirty');
+
+    // DELETE repo
+    const delRepo = await fetch(`${server.baseUrl}/api/v3/repos/viewer/rest-full`, { method: 'DELETE' });
+    assert.equal(delRepo.status, 204);
+    const gone = await fetch(`${server.baseUrl}/api/v3/repos/viewer/rest-full`);
+    assert.equal(gone.status, 404);
+  });
+
+  it('GraphQL resolves real issue comments, labels, PR diffs, mutations, and schema sweep', async () => {
+    const gql = async (query, variables = {}) => {
+      const res = await fetch(`${server.baseUrl}/api/graphql`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ query, variables }),
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+
+    const seedRes = await fetch(`${server.baseUrl}/__sandbox/seed`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        repos: [{
+          name: 'gql-honest',
+          description: 'GraphQL honesty test',
+          files: [{ path: 'README.md', content: 'line1\nline2\n' }],
+          branches: [{ name: 'feat', files: [{ path: 'README.md', content: 'line1\nline2-edited\nline3\n' }] }],
+        }],
+      }),
+    });
+    const repoId = (await seedRes.json()).repos[0].id;
+    const base = `${server.baseUrl}/api/v3/repos/viewer/gql-honest`;
+
+    // Add label and labeled issue via REST, verify through GraphQL
+    await fetch(`${base}/labels`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'enhancement', color: '00ff00', description: 'Nice' }),
+    });
+    const restIssue = await (await fetch(`${base}/issues`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Labeled', body: 'body', labels: ['enhancement'] }),
+    })).json();
+    await fetch(`${base}/issues/${restIssue.number}/comments`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ body: 'hello comment' }),
+    });
+
+    const q = await gql(`{
+      viewer { login id name }
+      repository(owner: "viewer", name: "gql-honest") {
+        id
+        databaseId
+        name
+        nameWithOwner
+        owner { login id name }
+        description
+        isPrivate
+        viewerPermission
+        hasIssuesEnabled
+        defaultBranchRef { name prefix }
+        url
+        createdAt
+        updatedAt
+        issue(number: 1) {
+          id number title body state url createdAt updatedAt closed
+          author { login }
+          labels { totalCount pageInfo { hasNextPage startCursor endCursor } nodes { id name color description } }
+          comments { totalCount pageInfo { hasNextPage startCursor endCursor } nodes { id body createdAt updatedAt author { login } url } }
+          repository { name }
+        }
+      }
+    }`);
+    assert.equal(q.errors, undefined, JSON.stringify(q.errors));
+    const issueData = q.data.repository.issue;
+    assert.equal(issueData.labels.totalCount, 1);
+    assert.equal(issueData.labels.nodes[0].name, 'enhancement');
+    assert.equal(issueData.comments.totalCount, 1);
+    assert.equal(issueData.comments.nodes[0].body, 'hello comment');
+    assert.ok(issueData.comments.pageInfo.startCursor);
+
+    // Mutations: createIssue, addComment, closeIssue, createPullRequest, mergePullRequest
+    const repoGlobalId = Buffer.from(`Repository:${repoId}`).toString('base64');
+    const created = await gql(`mutation($input: CreateIssueInput!) { createIssue(input: $input) { issue { id number title } clientMutationId } }`, {
+      input: { repositoryId: repoGlobalId, title: 'Via GQL', body: 'created' },
+    });
+    assert.equal(created.errors, undefined);
+    const gqlIssueId = created.data.createIssue.issue.id;
+
+    const commented = await gql(`mutation($input: AddCommentInput!) { addComment(input: $input) { commentEdge { cursor node { id body } } } }`, {
+      input: { subjectId: gqlIssueId, body: 'GQL comment' },
+    });
+    assert.equal(commented.errors, undefined);
+    assert.equal(commented.data.addComment.commentEdge.node.body, 'GQL comment');
+
+    const closed = await gql(`mutation($input: CloseIssueInput!) { closeIssue(input: $input) { issue { state closed } } }`, {
+      input: { issueId: gqlIssueId },
+    });
+    assert.equal(closed.errors, undefined);
+    assert.equal(closed.data.closeIssue.issue.closed, true);
+
+    const prCreated = await gql(`mutation($input: CreatePullRequestInput!) { createPullRequest(input: $input) { pullRequest { id number state mergeable additions deletions changedFiles files { totalCount nodes { path additions deletions changeType } } } } }`, {
+      input: { repositoryId: repoGlobalId, title: 'GQL PR', body: 'diff', headRefName: 'feat', baseRefName: 'main' },
+    });
+    assert.equal(prCreated.errors, undefined);
+    const prObj = prCreated.data.createPullRequest.pullRequest;
+    assert.equal(prObj.mergeable, 'MERGEABLE');
+    assert.equal(prObj.changedFiles, 1);
+    assert.equal(prObj.additions, 2);
+    assert.equal(prObj.deletions, 1);
+    assert.equal(prObj.files.nodes[0].changeType, 'MODIFIED');
+
+    const merged = await gql(`mutation($input: MergePullRequestInput!) { mergePullRequest(input: $input) { pullRequest { merged state } } }`, {
+      input: { pullRequestId: prObj.id },
+    });
+    assert.equal(merged.errors, undefined);
+    assert.equal(merged.data.mergePullRequest.pullRequest.merged, true);
+
+    // Schema honesty sweep: every advertised field on Query must not be unimplemented
+    const schema = await gql(`{ __schema { types { name fields { name } } } }`);
+    const types = Object.fromEntries(schema.data.__schema.types.map((t) => [t.name, t.fields.map((f) => f.name)]));
+    assert.deepEqual(types.Query, ['viewer', 'repository', 'node']);
+    assert.deepEqual(types.Mutation, ['createIssue', 'closeIssue', 'createPullRequest', 'mergePullRequest', 'addComment']);
+    assert.ok(!types.Repository.includes('labels'));
+    assert.ok(!types.User.includes('avatarUrl'));
+    assert.ok(!types.IssueConnection.includes('edges'));
+  });
+
+  it('reports package.json version consistently from MCP initialize and REST meta', async () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'));
+    const initRes = await fetch(`${server.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '0.0.0' } },
+      }),
+    });
+    const initBody = await initRes.json();
+    assert.equal(initBody.result.serverInfo.version, pkg.version);
+    assert.equal(initBody.result.serverInfo.name, pkg.name);
+
+    const meta = await (await fetch(`${server.baseUrl}/api/v3/meta`)).json();
+    assert.equal(meta.installed_version, pkg.version);
+  });
 });
 
 describe('bin shim', () => {
