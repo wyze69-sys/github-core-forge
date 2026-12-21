@@ -6,8 +6,8 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { nodeId, type IssueRec, type PullRec, type RepoRec, type Store } from './store.ts';
-import { listFiles, mergeBase, tipTree } from './git.ts';
-import { performSquashMerge, readBody, sendJson } from './rest.ts';
+import { listFiles, mergeBase, readObject, tipTree } from './git.ts';
+import { lineDiffCounts, performSquashMerge, pullMergeable, readBody, sendJson } from './rest.ts';
 
 // ---------------------------------------------------------------- lexer
 
@@ -416,41 +416,44 @@ function filesAt(repo: RepoRec, commitSha: string): Map<string, string> {
   return out;
 }
 
-/** MERGEABLE / CONFLICTING for an open pull request, from a file-level three-way compare. */
+/** MERGEABLE / CONFLICTING / UNKNOWN for a pull request, reusing REST's three-way merge. */
 function mergeableOf(repo: RepoRec, pull: PullRec): string {
-  if (pull.state !== 'open') return 'UNKNOWN';
-  const headSha = repo.refs.get(`refs/heads/${pull.headRef}`);
-  const baseSha = repo.refs.get(`refs/heads/${pull.baseRef}`);
-  if (headSha === undefined || baseSha === undefined) return 'UNKNOWN';
-  const base = mergeBase(repo, baseSha, headSha);
-  if (base === null) return 'CONFLICTING';
-  const atBase = filesAt(repo, base);
-  const atHead = filesAt(repo, headSha);
-  const atBaseTip = filesAt(repo, baseSha);
-  const paths = new Set([...atBase.keys(), ...atHead.keys(), ...atBaseTip.keys()]);
-  for (const path of paths) {
-    const was = atBase.get(path);
-    const head = atHead.get(path);
-    const tip = atBaseTip.get(path);
-    if (head !== was && tip !== was && head !== tip) return 'CONFLICTING';
-  }
-  return 'MERGEABLE';
+  const result = pullMergeable(repo, pull);
+  return result === true ? 'MERGEABLE' : result === false ? 'CONFLICTING' : 'UNKNOWN';
 }
 
-/** The paths a pull request changes, merge-base tree against head tree. */
-function pullPaths(repo: RepoRec, pull: PullRec): string[] {
+interface PullFileDiff {
+  path: string;
+  additions: number;
+  deletions: number;
+  changeType: 'ADDED' | 'DELETED' | 'MODIFIED';
+}
+
+/** File-level diff details a pull request introduces (merge-base tree against head tree). */
+function pullFileDiffs(repo: RepoRec, pull: PullRec): PullFileDiff[] {
   const headSha = repo.refs.get(`refs/heads/${pull.headRef}`) ?? pull.headSha;
   const baseSha = repo.refs.get(`refs/heads/${pull.baseRef}`) ?? pull.baseSha;
   const base = mergeBase(repo, baseSha, headSha) ?? baseSha;
   const atBase = filesAt(repo, base);
   const atHead = filesAt(repo, headSha);
   const paths = new Set([...atBase.keys(), ...atHead.keys()]);
-  return [...paths].filter((path) => atBase.get(path) !== atHead.get(path)).sort();
+  const out: PullFileDiff[] = [];
+  for (const path of [...paths].sort()) {
+    const oldSha = atBase.get(path);
+    const newSha = atHead.get(path);
+    if (oldSha === newSha) continue;
+    const oldText = oldSha === undefined ? '' : (readObject(repo, oldSha)?.data.toString('utf8') ?? '');
+    const newText = newSha === undefined ? '' : (readObject(repo, newSha)?.data.toString('utf8') ?? '');
+    const counts = lineDiffCounts(oldText, newText);
+    const changeType = oldSha === undefined ? 'ADDED' : newSha === undefined ? 'DELETED' : 'MODIFIED';
+    out.push({ path, additions: counts.additions, deletions: counts.deletions, changeType });
+  }
+  return out;
 }
 
 interface Connection {
   items: GObj[];
-  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+  pageInfo: { hasNextPage: boolean; startCursor: string | null; endCursor: string | null };
 }
 
 function cursorOf(seq: number): string {
@@ -474,8 +477,16 @@ function paginate(items: GObj[], seqOf: (item: GObj) => number, args: Record<str
   const first = typeof args.first === 'number' ? Math.max(0, Math.floor(args.first)) : items.length;
   const slice = items.slice(start, start + first);
   const hasNextPage = start + slice.length < items.length;
+  const firstItem = slice[0];
   const last = slice[slice.length - 1];
-  return { items: slice, pageInfo: { hasNextPage, endCursor: last === undefined ? null : cursorOf(seqOf(last)) } };
+  return {
+    items: slice,
+    pageInfo: {
+      hasNextPage,
+      startCursor: firstItem === undefined ? null : cursorOf(seqOf(firstItem)),
+      endCursor: last === undefined ? null : cursorOf(seqOf(last)),
+    },
+  };
 }
 
 function connectionGObj(type: string, connection: Connection): GObj {
@@ -490,13 +501,13 @@ function connectionGObj(type: string, connection: Connection): GObj {
 // ---------------------------------------------------------------- schema
 
 const SCHEMA_FIELDS: Record<string, string[]> = {
-  Query: ['viewer', 'repository', 'node', 'nodes', 'search', 'rateLimit', 'organization', 'user'],
-  Mutation: ['createIssue', 'closeIssue', 'createPullRequest', 'mergePullRequest', 'addComment', 'updateIssue', 'updatePullRequest'],
-  User: ['login', 'id', 'name', 'url', 'avatarUrl', 'createdAt', 'updatedAt'],
+  Query: ['viewer', 'repository', 'node'],
+  Mutation: ['createIssue', 'closeIssue', 'createPullRequest', 'mergePullRequest', 'addComment'],
+  User: ['login', 'id', 'name'],
   Repository: [
     'id', 'databaseId', 'name', 'nameWithOwner', 'owner', 'description', 'isPrivate',
     'viewerPermission', 'hasIssuesEnabled', 'defaultBranchRef', 'issue', 'issues',
-    'pullRequest', 'pullRequests', 'url', 'createdAt', 'updatedAt', 'labels', 'refs', 'ref',
+    'pullRequest', 'pullRequests', 'url', 'createdAt', 'updatedAt',
   ],
   Issue: [
     'id', 'number', 'title', 'body', 'state', 'url', 'createdAt', 'updatedAt',
@@ -504,13 +515,14 @@ const SCHEMA_FIELDS: Record<string, string[]> = {
   ],
   PullRequest: [
     'id', 'number', 'title', 'body', 'state', 'merged', 'mergeable', 'headRefName',
-    'baseRefName', 'headRef', 'baseRef', 'files', 'url', 'createdAt', 'updatedAt',
+    'baseRefName', 'files', 'url', 'createdAt', 'updatedAt',
     'author', 'additions', 'deletions', 'changedFiles', 'repository', 'mergedAt',
   ],
-  Ref: ['name', 'prefix', 'target', 'repository'],
+  Ref: ['name', 'prefix'],
   PageInfo: ['hasNextPage', 'hasPreviousPage', 'startCursor', 'endCursor'],
-  IssueConnection: ['nodes', 'edges', 'pageInfo', 'totalCount'],
-  PullRequestConnection: ['nodes', 'edges', 'pageInfo', 'totalCount'],
+  IssueConnection: ['nodes', 'pageInfo', 'totalCount'],
+  PullRequestConnection: ['nodes', 'pageInfo', 'totalCount'],
+  IssueCommentConnection: ['nodes', 'pageInfo', 'totalCount'],
   PullRequestChangedFileConnection: ['nodes', 'pageInfo', 'totalCount'],
   PullRequestChangedFile: ['path', 'additions', 'deletions', 'changeType'],
   IssueComment: ['id', 'body', 'createdAt', 'updatedAt', 'author', 'url'],
@@ -518,20 +530,19 @@ const SCHEMA_FIELDS: Record<string, string[]> = {
   CloseIssuePayload: ['issue', 'clientMutationId'],
   CreatePullRequestPayload: ['pullRequest', 'clientMutationId'],
   MergePullRequestPayload: ['pullRequest', 'clientMutationId'],
-  AddCommentPayload: ['commentEdge', 'subject', 'clientMutationId'],
+  AddCommentPayload: ['commentEdge', 'clientMutationId'],
   CommentEdge: ['node', 'cursor'],
   LabelConnection: ['nodes', 'pageInfo', 'totalCount'],
   Label: ['id', 'name', 'color', 'description'],
 };
-
-const SEARCH_TYPE_VALUES = ['ISSUE', 'REPOSITORY', 'USER', 'DISCUSSION'];
 
 const FIELD_OBJECT_TYPES: Record<string, string> = {
   viewer: 'User', user: 'User', owner: 'User', author: 'User',
   repository: 'Repository',
   issue: 'Issue', issues: 'IssueConnection',
   pullRequest: 'PullRequest', pullRequests: 'PullRequestConnection',
-  defaultBranchRef: 'Ref', headRef: 'Ref', baseRef: 'Ref', ref: 'Ref',
+  comments: 'IssueCommentConnection',
+  defaultBranchRef: 'Ref',
   pageInfo: 'PageInfo',
   labels: 'LabelConnection',
   files: 'PullRequestChangedFileConnection',
@@ -585,7 +596,7 @@ function resolveField(ctx: Ctx, typeName: string, source: GObj | null, field: st
         return new GObj('__Schema', {});
       case '__type': {
         const name = String(args.name ?? '');
-        if (!(name in SCHEMA_FIELDS) && name !== 'SearchType' && name !== '__Schema' && name !== '__Type' && name !== '__Field' && name !== '__EnumValue') return null;
+        if (!(name in SCHEMA_FIELDS) && name !== '__Schema' && name !== '__Type' && name !== '__Field' && name !== '__EnumValue') return null;
         return new GObj('__Type', { name });
       }
       default:
@@ -757,8 +768,34 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
         case 'updatedAt': return store.peekIso();
         case 'author': return new GObj('User', { login: store.login() });
         case 'repository': return new GObj('Repository', { repo });
-        case 'labels': return connectionGObj('LabelConnection', { items: [], pageInfo: { hasNextPage: false, endCursor: null } });
-        case 'comments': return connectionGObj('IssueConnection', { items: [], pageInfo: { hasNextPage: false, endCursor: null } });
+        case 'labels': {
+          const allLabelNames = [...repo.labels.keys()];
+          const labelItems = issue.labels.map((labelName) => {
+            const label = repo.labels.get(labelName);
+            const idx = allLabelNames.indexOf(labelName);
+            const idNum = repo.id * 1000 + (idx >= 0 ? idx + 1 : 0);
+            return new GObj('Label', {
+              id: nodeId('Label', idNum),
+              name: labelName,
+              color: label?.color ?? 'ededed',
+              description: label?.description ?? '',
+              seq: idx >= 0 ? idx + 1 : 0,
+            });
+          });
+          const connection = paginate(labelItems, (item) => item.data.seq as number, args);
+          return connectionGObj('LabelConnection', connection);
+        }
+        case 'comments': {
+          const commentItems = issue.comments.map(
+            (comment) => new GObj('IssueComment', { repo, issue, comment }),
+          );
+          const connection = paginate(
+            commentItems,
+            (item) => (item.data.comment as { seq: number }).seq,
+            args,
+          );
+          return connectionGObj('IssueCommentConnection', connection);
+        }
       }
       break;
     }
@@ -781,14 +818,14 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
         case 'mergedAt': return pull.merged ? store.peekIso() : null;
         case 'author': return new GObj('User', { login: store.login() });
         case 'repository': return new GObj('Repository', { repo });
-        case 'additions':
-        case 'deletions':
-        case 'changedFiles': return pullPaths(repo, pull).length;
+        case 'additions': return pullFileDiffs(repo, pull).reduce((sum, f) => sum + f.additions, 0);
+        case 'deletions': return pullFileDiffs(repo, pull).reduce((sum, f) => sum + f.deletions, 0);
+        case 'changedFiles': return pullFileDiffs(repo, pull).length;
         case 'files': {
-          const paths = pullPaths(repo, pull).map(
-            (path, index) => new GObj('PullRequestChangedFile', { path, additions: 0, deletions: 0, changeType: 'MODIFIED', seq: index }),
+          const diffs = pullFileDiffs(repo, pull).map(
+            (d, index) => new GObj('PullRequestChangedFile', { path: d.path, additions: d.additions, deletions: d.deletions, changeType: d.changeType, seq: index }),
           );
-          const connection = paginate(paths, (item) => item.data.seq as number, args);
+          const connection = paginate(diffs, (item) => item.data.seq as number, args);
           return connectionGObj('PullRequestChangedFileConnection', connection);
         }
       }
@@ -802,15 +839,22 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
       if (field === 'hasNextPage') return data.hasNextPage as boolean;
       if (field === 'hasPreviousPage') return false;
       if (field === 'endCursor') return data.endCursor as string | null;
-      if (field === 'startCursor') return data.endCursor as string | null;
+      if (field === 'startCursor') return data.startCursor as string | null;
       break;
     case 'IssueConnection':
     case 'PullRequestConnection':
+    case 'IssueCommentConnection':
     case 'PullRequestChangedFileConnection':
     case 'LabelConnection':
       if (field === 'nodes') return data.nodes as GObj[];
       if (field === 'pageInfo') return data.pageInfo as GObj;
       if (field === 'totalCount') return data.totalCount as number;
+      break;
+    case 'Label':
+      if (field === 'id') return data.id as string;
+      if (field === 'name') return data.name as string;
+      if (field === 'color') return data.color as string;
+      if (field === 'description') return data.description as string;
       break;
     case 'PullRequestChangedFile':
       if (field === 'path') return data.path as string;
@@ -819,11 +863,14 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
       if (field === 'changeType') return data.changeType as string;
       break;
     case 'IssueComment': {
+      const repo = data.repo as RepoRec;
+      const issue = data.issue as IssueRec;
       const comment = data.comment as { id: number; body: string };
       if (field === 'id') return nodeId('IssueComment', comment.id);
       if (field === 'body') return comment.body;
       if (field === 'createdAt' || field === 'updatedAt') return store.peekIso();
       if (field === 'author') return new GObj('User', { login: store.login() });
+      if (field === 'url') return `https://forge.local/${store.login()}/${repo.name}/issues/${issue.number}#issuecomment-${comment.id}`;
       break;
     }
     case 'CreateIssuePayload':
@@ -855,14 +902,13 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
       if (field === 'mutationType') return new GObj('__Type', { name: 'Mutation' });
       if (field === 'subscriptionType') return null;
       if (field === 'types') {
-        const names = [...Object.keys(SCHEMA_FIELDS), 'SearchType'];
-        return names.map((name) => new GObj('__Type', { name }));
+        return Object.keys(SCHEMA_FIELDS).map((name) => new GObj('__Type', { name }));
       }
       if (field === 'directives') return [];
       break;
     case '__Type': {
       const name = data.name as string;
-      const kind = (data.kind as string | undefined) ?? (name === 'SearchType' ? 'ENUM' : 'OBJECT');
+      const kind = (data.kind as string | undefined) ?? 'OBJECT';
       if (field === 'name') return name;
       if (field === 'kind') return kind;
       if (field === 'description') return null;
@@ -872,7 +918,7 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
         return (SCHEMA_FIELDS[name] ?? []).map((fieldName) => new GObj('__Field', { name: fieldName }));
       }
       if (field === 'enumValues') {
-        return name === 'SearchType' ? SEARCH_TYPE_VALUES.map((value) => new GObj('__EnumValue', { name: value })) : [];
+        return [];
       }
       break;
     }
