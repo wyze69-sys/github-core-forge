@@ -631,6 +631,10 @@ async function routeIssues(
     if (method === 'PATCH') {
       const body = await jsonBody(req, res);
       if (body === undefined) return true;
+      if (body.state !== undefined && body.state !== 'open' && body.state !== 'closed') {
+        validationFailed(res, 'Issue', 'state', 'invalid');
+        return true;
+      }
       if (typeof body.title === 'string') issue.title = body.title;
       if (typeof body.body === 'string') issue.body = body.body;
       const prevState = issue.state;
@@ -788,8 +792,13 @@ async function routeContents(
     const message = typeof body.message === 'string' ? body.message : `Delete ${filePath}`;
     const parentSha = resolveCommit(repo, branchRef(branch));
     const treeSha = tipTree(repo, branchRef(branch));
-    if (treeSha === null || blobAtPath(repo, treeSha, filePath) === null) {
+    const existing = treeSha === null ? null : blobAtPath(repo, treeSha, filePath);
+    if (treeSha === null || existing === null) {
       notFound(res);
+      return true;
+    }
+    if (typeof body.sha === 'string' && body.sha !== '' && body.sha !== existing) {
+      sendJson(res, 409, { message: `Conflict: the file's sha does not match`, documentation_url: 'https://docs.github.com/rest' });
       return true;
     }
     const newTree = removeAtPath(repo, treeSha, filePath);
@@ -1104,6 +1113,10 @@ async function routePulls(
   if (parts.length === 5 && method === 'PATCH') {
     const body = await jsonBody(req, res);
     if (body === undefined) return true;
+    if (body.state !== undefined && body.state !== 'open' && body.state !== 'closed') {
+      validationFailed(res, 'PullRequest', 'state', 'invalid');
+      return true;
+    }
     if (typeof body.title === 'string') pull.title = body.title;
     if (typeof body.body === 'string') pull.body = body.body;
     const prevState = pull.state;
@@ -1148,7 +1161,9 @@ async function routePulls(
     const body = await jsonBody(req, res);
     if (body === undefined) return true;
     const expectedHeadSha = typeof body.sha === 'string' && body.sha !== '' ? body.sha : undefined;
-    const outcome = performSquashMerge(store, repo, pull, { expectedHeadSha });
+    const commitTitle = typeof body.commit_title === 'string' ? body.commit_title : undefined;
+    const commitMessage = typeof body.commit_message === 'string' ? body.commit_message : undefined;
+    const outcome = performSquashMerge(store, repo, pull, { expectedHeadSha, commitTitle, commitMessage });
     if (outcome.status === 'merged') {
       sendJson(res, 200, { sha: outcome.sha, merged: true, message: 'Pull Request successfully merged' });
       return true;
@@ -1320,7 +1335,9 @@ export function performSquashMerge(
   const merged = threeWayMerge(baseFiles, headFiles, targetFiles);
   if (merged.conflicts.length > 0) return { status: 'conflict' };
   const mergedTree = buildTreeFromFiles(repo, merged.files);
-  const message = `${pull.title} (#${pull.number})${pull.body !== '' ? `\n\n${pull.body}` : ''}`;
+  const title = opts.commitTitle !== undefined && opts.commitTitle !== '' ? opts.commitTitle : `${pull.title} (#${pull.number})`;
+  const detail = opts.commitMessage !== undefined ? opts.commitMessage : pull.body;
+  const message = detail !== '' ? `${title}\n\n${detail}` : title;
   const mergeSha = commitTree(repo, pull.baseRef, mergedTree, message, forgeAuthor(store));
   pull.state = 'closed';
   pull.merged = true;
