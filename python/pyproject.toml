@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "github-core-forge"
+version = "0.3.0"
+description = "Stdlib-only Python client and pytest fixture for github-core-forge."
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.entry-points.pytest11]
+github_core_forge = "github_core_forge.pytest_plugin"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["github_core_forge*"]
