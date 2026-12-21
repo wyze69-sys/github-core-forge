@@ -233,14 +233,21 @@ function uploadPackV2(res: ServerResponse, repo: RepoRec, body: Buffer): void {
     }
     const plan = planFetch(repo, args.wants, args.haves, args.shallow, args.depth);
     const parts: Buffer[] = [];
-    parts.push(pktLine('acknowledgments\n'));
-    if (plan.commonAcks.length > 0) {
-      for (const ack of plan.commonAcks) parts.push(pktLine(`ACK ${ack}\n`));
-      parts.push(pktLine('ready\n'));
-    } else {
-      parts.push(pktLine('NAK\n'));
+    if (!args.done) {
+      parts.push(pktLine('acknowledgments\n'));
+      if (plan.commonAcks.length > 0) {
+        for (const ack of plan.commonAcks) parts.push(pktLine(`ACK ${ack}\n`));
+        parts.push(pktLine('ready\n'));
+        parts.push(PKT_DELIM);
+      } else {
+        parts.push(pktLine('NAK\n'));
+        parts.push(PKT_FLUSH);
+        const body = Buffer.concat(parts);
+        if (allPresent) fetchCachePut(cacheKey, body);
+        sendBuffer(res, 200, 'application/x-git-upload-pack-result', body);
+        return;
+      }
     }
-    parts.push(PKT_DELIM);
     if (plan.shallow.length > 0 || plan.unshallow.length > 0) {
       parts.push(pktLine('shallow-info\n'));
       for (const sha of plan.shallow) parts.push(pktLine(`shallow ${sha}\n`));
