@@ -1,6 +1,6 @@
 // The forge's HTTP server: one process serving git smart HTTP, REST v3, GraphQL
-// and MCP from a single store. main.ts owns the entry <-> env lifecycle (register,
-// poll /done, exit); this file is the surface the suite drives.
+// and MCP from a single store. main.ts owns the process lifecycle; this file is
+// the request surface.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { Store } from './store.ts';
@@ -17,7 +17,7 @@ function pathOf(req: IncomingMessage): string {
   }
 }
 
-/** True when the request carries the trial's bearer token (or none was configured). */
+/** True when the request carries the configured bearer token (or none was configured). */
 function authorized(req: IncomingMessage, token: string): boolean {
   if (token === '') return true;
   const header = req.headers.authorization ?? '';
@@ -51,7 +51,7 @@ async function handle(store: Store, token: string, req: IncomingMessage, res: Se
   const method = req.method ?? 'GET';
   const url = new URL(req.url ?? '/', 'http://entry');
 
-  // The env's boot check calls this twice, with no token: 200 {"ok":true}.
+  // Health check, no token needed: 200 {"ok":true}.
   if (method === 'GET' && path === '/healthz') {
     sendJson(res, 200, { ok: true });
     return;
