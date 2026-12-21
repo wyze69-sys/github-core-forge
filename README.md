@@ -70,6 +70,7 @@ The same `github-core-forge` bin boots the server when called with no arguments,
 | `github-core-forge events [--since N] [--type T]` | `GET /__sandbox/events` (filtered event log) |
 | `github-core-forge snapshot export [file]` | `GET /__sandbox/snapshot` to file or stdout |
 | `github-core-forge snapshot import <file \| ->` | `POST /__sandbox/snapshot` from file or stdin |
+| `github-core-forge import <owner/repo \| git-url> [--name N] [--issues] [--depth N] [--max-size S]` | Import a real repository into the forge (uses local `git`) |
 | `github-core-forge repos` | List repositories |
 | `github-core-forge issues <owner/repo> [--state S]` | List issues (`open`, `closed`, or `all`) |
 | `github-core-forge issue create <owner/repo> --title "..." [--body "..."]` | Create an issue |
@@ -83,6 +84,44 @@ github-core-forge seed seed.json --url http://localhost:3000
 github-core-forge repos --url http://localhost:3000
 github-core-forge checks viewer/demo --url http://localhost:3000
 github-core-forge snapshot export state.json --url http://localhost:3000
+```
+
+## Import a real repository
+
+Import an existing repository (from GitHub `owner/repo`, a `git` URL, or a local path) into a running sandbox forge so an agent can work against a real codebase:
+
+```sh
+github-core-forge import <owner/repo | git-url> [--name <repo>] [--issues] [--depth N] [--max-size S]
+```
+
+- **Code import** shells out to your local `git` binary in a temporary mirror clone, creates the target repository in the forge, runs `git push --mirror`, verifies every branch and tag ref via `git ls-remote`, and deletes the temp directory even on failure. The server itself remains zero-dependency.
+- **Safety & limits**: refuses to overwrite an existing repository name (use `--name` to pick another), enforces a mirror size cap (`--max-size`, default `200MB`, accepts `B`, `KB`, `MB`, `GB`), and isolates tokens (`GITHUB_TOKEN` is sent only to `api.github.com`; `FORGE_SHOP_TOKEN` is sent only to the forge).
+- **Issues & PRs (`--issues`)**: supported only for GitHub `owner/repo` sources. Unauthenticated requests work for public repositories at GitHub's low rate limit (60 requests/hour). Set `GITHUB_TOKEN` in your environment for higher limits (5,000 requests/hour). If the rate limit is hit while fetching comments, import stops fetching remaining comments and prints a warning.
+
+### What is preserved vs. not preserved
+
+| Item | Preserved | Notes |
+|---|---|---|
+| Commits, trees, blobs, branches, tags, default branch | Yes | Full mirror (or shallow history with `--depth N`); verified via `ls-remote`. |
+| Issue & PR titles, bodies, open/closed state | Yes | Recreated in ascending number order. |
+| Issue & PR conversation comments | Yes | Fetched repo-wide; stops with a warning if rate-limited. |
+| Issue labels | Partial | Name, color, and description carry over. PR labels are not recreated. |
+| PR head/base branches | Partial | PRs whose head or base branch no longer exists in the mirror are skipped with a warning. |
+| Exact original issue/PR numbers | No | Re-assigned sequentially from `1` (gaps or skipped PRs shift later numbers). |
+| Authors, assignees, timestamps | No | Mapped to the forge's viewer login and deterministic logical clock. |
+| PR merged status, merge SHA, review state, inline review comments | No | Closed PRs are imported as `closed` (not `merged`); review history is dropped. |
+| Reactions, milestones, projects, Actions, wikis | No | Not modeled by the forge. |
+
+### Import → snapshot → replay offline
+
+Import once while online, snapshot the resulting world, and replay it offline forever:
+
+```sh
+github-core-forge import owner/repo --issues --url http://localhost:3000
+github-core-forge snapshot export world.json --url http://localhost:3000
+
+# Later, offline (no network, no GitHub token, byte-identical state):
+github-core-forge snapshot import world.json --url http://localhost:3000
 ```
 
 ## MCP tools
@@ -151,7 +190,7 @@ curl -s -X POST localhost:<port>/__sandbox/seed -H 'content-type: application/js
 
 ## How it's built
 
-One process, eleven TypeScript modules, each owning one layer:
+One process, twelve TypeScript modules, each owning one layer:
 
 - `main.ts` — entry point; creates the server and listens.
 - `app.ts` — HTTP routing across all four surfaces and sandbox controls.
@@ -162,11 +201,12 @@ One process, eleven TypeScript modules, each owning one layer:
 - `graphql.ts` — GraphQL schema, introspection, Relay node ids.
 - `mcp.ts` — the MCP endpoint.
 - `snapshot.ts` — canonical JSON snapshot export/import with strict validation.
+- `importer.ts` — CLI-only repository importer (local `git` mirror push + optional GitHub issues/PRs).
 - `cli.ts` — terminal client sharing the `github-core-forge` bin.
 
 Design notes:
 
-- **No git binary, no database.** Objects, refs, and metadata live in the process's own store; packfiles are built and parsed in code.
+- **No git binary in the server, no database.** Objects, refs, and metadata live in the process's own store; packfiles are built and parsed in code. Only the CLI `import` command shells out to local `git`.
 - **Deterministic by construction.** A logical clock replaces wall time, so identical request sequences produce identical state — runs are reproducible and testable.
 - **One store, four views.** A push over git HTTP is immediately visible through REST, GraphQL, and MCP, because there is only one source of truth.
 - **Concurrency semantics.** Request bodies are read asynchronously, and every store mutation runs synchronously afterward inside the single-threaded Node.js event loop with no intermediate `await` points. Concurrent writes (e.g. 20 simultaneous `commit_file` or `create_issue` calls) are therefore atomic and strictly serialized: every write lands with a linear commit chain, unique issue numbers, and monotonic event `seq` values. Multi-agent stress tests cover concurrent commits, issues, and mixed bursts.

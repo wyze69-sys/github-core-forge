@@ -10,6 +10,13 @@ All notable changes to this project are documented here. The format follows [Kee
 - `GET /__sandbox/events` endpoint (with `?since=<seq>` and `?type=<type>` filters, behind `FORGE_SHOP_TOKEN`) and `github-core-forge events [--since N] [--type T]` CLI command.
 - Snapshot format bumped to `version: 2` to include `events` and `counters.eventSeq`; importing `version: 1` snapshots remains supported (initializes an empty event log).
 - Concurrency stress tests covering 20 concurrent `commit_file` calls, 20 concurrent `create_issue` calls, and a mixed burst (commits + PR + check runs).
+- CLI `github-core-forge import <owner/repo | git-url> [--name N] [--issues] [--depth N] [--max-size S]` command for importing real repositories into the forge via local `git clone --mirror` / `push --mirror` with ref verification, size cap (default `200MB`), and duplicate-name refusal (`importer.ts`).
+- Optional `--issues` import for GitHub `owner/repo` sources: paginated fetch of issues, PRs, labels, and comments with token isolation (`GITHUB_TOKEN` sent only to `api.github.com`), graceful rate-limit handling for comments, and skipping PRs whose head/base branch is missing in the mirror with a warning.
+- `PATCH /api/v3/repos/{owner}/{repo}/pulls/{n}` for updating PR title, body, and open/closed state (syncing shadow issue state and recording `pull_request.closed` / `pull_request.reopened` events).
+
+### Fixed
+
+- `readPack` delta resolution now loops by pass until convergence instead of capping retries at `pending.length * 2 + 4`, fixing deep out-of-order delta chains when pushing real repositories.
 
 ## [0.2.1] - 2026-12-21
 
