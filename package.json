@@ -1,6 +1,6 @@
 {
   "name": "github-core-forge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A standalone GitHub-compatible git forge in one Node process: git smart HTTP, REST v3, GraphQL, and MCP over one shared in-memory store.",
   "type": "module",
   "main": "./src/app.ts",
