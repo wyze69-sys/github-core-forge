@@ -143,8 +143,24 @@ describe('standalone server', () => {
     }
   });
 
-  it('GraphQL serves type introspection and queries a created repo', async () => {
+  it('GraphQL serves __schema and __type introspection and queries a created repo', async () => {
     await createRepo(server.baseUrl, 'gql-demo');
+
+    const schemaRes = await fetch(`${server.baseUrl}/api/graphql`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        query: '{ __schema { queryType { name } mutationType { name } types { name kind description fields { name type { name kind ofType { name kind } } } } } }',
+      }),
+    });
+    assert.equal(schemaRes.status, 200);
+    const schemaBody = await schemaRes.json();
+    const schema = schemaBody.data?.__schema;
+    assert.equal(schema?.queryType?.name, 'Query');
+    assert.equal(schema?.mutationType?.name, 'Mutation');
+    const repoType = schema?.types?.find((t) => t.name === 'Repository');
+    assert.equal(repoType?.kind, 'OBJECT');
+    assert.ok(repoType?.fields?.some((f) => f.name === 'name' && f.type?.kind === 'SCALAR'));
 
     const introRes = await fetch(`${server.baseUrl}/api/graphql`, {
       method: 'POST',
@@ -167,19 +183,31 @@ describe('standalone server', () => {
     assert.equal(body.data?.repository?.name, 'gql-demo');
   });
 
-  it('MCP lists tools and reads a created repo', async () => {
+  it('MCP lists tools deterministically and reads a created repo', async () => {
     await createRepo(server.baseUrl, 'mcp-demo');
 
-    const listRes = await fetch(`${server.baseUrl}/mcp`, {
+    const raw1 = await (await fetch(`${server.baseUrl}/mcp`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
-    });
-    assert.equal(listRes.status, 200);
-    const listBody = await listRes.json();
-    const names = listBody.result?.tools?.map((t) => t.name) ?? [];
-    assert.ok(names.includes('create_repo'));
-    assert.ok(names.includes('get_repo'));
+    })).text();
+    const raw2 = await (await fetch(`${server.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    })).text();
+    assert.equal(raw1, raw2);
+
+    const names = JSON.parse(raw1).result?.tools?.map((t) => t.name) ?? [];
+    for (const expected of [
+      'create_repo', 'get_repo', 'list_repos',
+      'commit_file', 'read_file', 'list_files', 'create_branch',
+      'create_issue', 'list_issues',
+      'create_pull_request', 'list_pull_requests', 'get_pull_request', 'merge_pull_request',
+      'add_comment',
+    ]) {
+      assert.ok(names.includes(expected), `missing MCP tool: ${expected}`);
+    }
 
     const callRes = await fetch(`${server.baseUrl}/mcp`, {
       method: 'POST',
@@ -195,6 +223,126 @@ describe('standalone server', () => {
     const callBody = await callRes.json();
     assert.equal(callBody.result?.isError, false);
     assert.equal(callBody.result?.structuredContent?.name, 'mcp-demo');
+  });
+
+  it('MCP supports the full repo -> branch -> PR -> comment -> merge workflow', async () => {
+    let seq = 1;
+    const mcpCall = async (name, args = {}) => {
+      const res = await fetch(`${server.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: seq++,
+          method: 'tools/call',
+          params: { name, arguments: args },
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.error, undefined, `unexpected RPC error in ${name}: ${JSON.stringify(body.error)}`);
+      assert.equal(body.result?.isError, false, `unexpected tool error in ${name}: ${JSON.stringify(body.result)}`);
+      return body.result.structuredContent;
+    };
+
+    const repo = await mcpCall('create_repo', { name: 'agent-flow' });
+    assert.equal(repo.name, 'agent-flow');
+
+    const repos = await mcpCall('list_repos');
+    assert.ok(repos.some((r) => r.name === 'agent-flow'));
+
+    const c1 = await mcpCall('commit_file', {
+      repo: 'agent-flow',
+      path: 'README.md',
+      content: 'v1\n',
+      message: 'init',
+    });
+    assert.match(c1.sha, /^[0-9a-f]{40}$/);
+
+    const files = await mcpCall('list_files', { repo: 'agent-flow' });
+    assert.deepEqual(files.files, ['README.md']);
+
+    const branch = await mcpCall('create_branch', { repo: 'agent-flow', name: 'feature' });
+    assert.equal(branch.name, 'feature');
+    assert.equal(branch.sha, c1.sha);
+
+    const c2 = await mcpCall('commit_file', {
+      repo: 'agent-flow',
+      branch: 'feature',
+      path: 'README.md',
+      content: 'v2\n',
+      message: 'update readme',
+    });
+    assert.match(c2.sha, /^[0-9a-f]{40}$/);
+
+    const pr = await mcpCall('create_pull_request', {
+      owner: 'viewer',
+      repo: 'agent-flow',
+      title: 'Update README',
+      body: 'Bump to v2',
+      head: 'feature',
+      base: 'main',
+    });
+    assert.equal(pr.state, 'open');
+
+    const prs = await mcpCall('list_pull_requests', { repo: 'agent-flow', state: 'open' });
+    assert.ok(prs.some((p) => p.number === pr.number));
+
+    const prDetail = await mcpCall('get_pull_request', { repo: 'agent-flow', pull_number: pr.number });
+    assert.equal(prDetail.number, pr.number);
+    assert.equal(prDetail.mergeable, true);
+
+    const comment = await mcpCall('add_comment', {
+      repo: 'agent-flow',
+      number: pr.number,
+      body: 'Looks good!',
+    });
+    assert.equal(comment.body, 'Looks good!');
+
+    const merged = await mcpCall('merge_pull_request', {
+      owner: 'viewer',
+      repo: 'agent-flow',
+      pull_number: pr.number,
+    });
+    assert.equal(merged.merged, true);
+
+    const readBack = await mcpCall('read_file', { repo: 'agent-flow', path: 'README.md' });
+    assert.equal(readBack.content, 'v2\n');
+  });
+
+  it('POST /__sandbox/reset clears the store and resets deterministic counters', async () => {
+    const first = await createRepo(server.baseUrl, 'reset-check');
+    const resetRes = await fetch(`${server.baseUrl}/__sandbox/reset`, { method: 'POST' });
+    assert.equal(resetRes.status, 200);
+    assert.deepEqual(await resetRes.json(), { ok: true });
+
+    const listRes = await fetch(`${server.baseUrl}/api/v3/user/repos`);
+    assert.equal(listRes.status, 200);
+    assert.deepEqual(await listRes.json(), []);
+
+    const again = await createRepo(server.baseUrl, 'reset-check');
+    assert.equal(again.name, 'reset-check');
+    assert.equal(again.id, 5000);
+    assert.ok(again.id <= first.id);
+  });
+});
+
+describe('auth guard on reset', () => {
+  it('requires FORGE_SHOP_TOKEN for POST /__sandbox/reset when configured', async () => {
+    const srv = await startServer({ FORGE_SHOP_TOKEN: 'secret-token' });
+    try {
+      const denied = await fetch(`${srv.baseUrl}/__sandbox/reset`, { method: 'POST' });
+      assert.equal(denied.status, 401);
+
+      const allowed = await fetch(`${srv.baseUrl}/__sandbox/reset`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer secret-token' },
+      });
+      assert.equal(allowed.status, 200);
+      assert.deepEqual(await allowed.json(), { ok: true });
+    } finally {
+      await srv.stop();
+    }
   });
 });
 
