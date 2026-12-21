@@ -54,6 +54,7 @@ const TOOLS: ToolDef[] = [
     owner: { type: 'string', description: 'The repository owner login.' },
     repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     pull_number: { type: 'number', description: 'The pull request number.' },
+    expected_head_sha: { type: 'string', description: 'Optional expected head commit SHA; merge fails if head has moved.' },
   }, ['owner', 'repo', 'pull_number']),
   tool('list_repos', 'List every repository in the store.', {}, []),
   tool('commit_file', 'Create or update a UTF-8 file on a branch and commit it.', {
@@ -278,7 +279,11 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       const number = typeof rawNumber === 'number' ? rawNumber : Number(rawNumber);
       const pull = Number.isInteger(number) ? repo.pulls.get(number) : undefined;
       if (pull === undefined) return toolErr('Pull request not found');
-      const outcome = performSquashMerge(store, repo, pull);
+      const expectedHeadSha = strArg(args, 'expected_head_sha', 'expectedHeadSha', 'sha') || undefined;
+      const outcome = performSquashMerge(store, repo, pull, { expectedHeadSha });
+      if (outcome.status === 'head-mismatch') {
+        return toolErr(`Head branch was modified (expected ${expectedHeadSha}, actual ${outcome.actualSha})`);
+      }
       if (outcome.status !== 'merged') return toolErr(`Pull request is not mergeable (${outcome.status})`);
       return toolOk({ sha: outcome.sha, merged: true, message: 'Pull Request successfully merged', pull_request: pullJson(store, repo, pull, origin) });
     }

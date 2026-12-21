@@ -674,7 +674,11 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
     case 'mergePullRequest': {
       const found = findPullByGlobalId(store, String(input.pullRequestId ?? ''));
       if (found === null) throw new FieldError('pull request not found for mergePullRequest');
-      const result = performSquashMerge(store, found.repo, found.pull);
+      const expectedHeadOid = typeof input.expectedHeadOid === 'string' && input.expectedHeadOid !== '' ? input.expectedHeadOid : undefined;
+      const result = performSquashMerge(store, found.repo, found.pull, { expectedHeadSha: expectedHeadOid });
+      if (result.status === 'head-mismatch') {
+        throw new FieldError(`Head branch was modified (expected ${expectedHeadOid}, actual ${result.actualSha})`);
+      }
       if (result.status !== 'merged') throw new FieldError(`pull request could not be merged: ${result.status}`);
       return new GObj('MergePullRequestPayload', { pullRequest: pullGObj(found.repo, found.pull) });
     }

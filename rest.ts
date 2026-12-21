@@ -1117,9 +1117,14 @@ async function routePulls(
   if (parts.length === 6 && parts[5] === 'merge' && method === 'PUT') {
     const body = await jsonBody(req, res);
     if (body === undefined) return true;
-    const outcome = performSquashMerge(store, repo, pull);
+    const expectedHeadSha = typeof body.sha === 'string' && body.sha !== '' ? body.sha : undefined;
+    const outcome = performSquashMerge(store, repo, pull, { expectedHeadSha });
     if (outcome.status === 'merged') {
       sendJson(res, 200, { sha: outcome.sha, merged: true, message: 'Pull Request successfully merged' });
+      return true;
+    }
+    if (outcome.status === 'head-mismatch') {
+      sendJson(res, 409, { message: 'Head branch was modified. Review and try the merge again.', documentation_url: 'https://docs.github.com/rest' });
       return true;
     }
     if (outcome.status === 'not-open') {
@@ -1133,9 +1138,16 @@ async function routePulls(
   return false;
 }
 
+export interface SquashMergeOptions {
+  expectedHeadSha?: string;
+  commitTitle?: string;
+  commitMessage?: string;
+}
+
 type MergeOutcome =
   | { status: 'merged'; sha: string }
   | { status: 'not-open' }
+  | { status: 'head-mismatch'; actualSha: string }
   | { status: 'conflict' };
 
 export function checkRunJson(store: Store, repo: RepoRec, checkRun: CheckRunRec, origin: string): Record<string, unknown> {
@@ -1257,11 +1269,19 @@ function combinedStatusJson(
   };
 }
 
-/** Squash-merge a pull request onto its base branch; shared by REST and MCP. */
-export function performSquashMerge(store: Store, repo: RepoRec, pull: PullShape & { state: 'open' | 'closed'; merged: boolean; mergeSha: string | null }): MergeOutcome {
+/** Squash-merge a pull request onto its base branch; shared by REST, MCP, and GraphQL. */
+export function performSquashMerge(
+  store: Store,
+  repo: RepoRec,
+  pull: PullShape & { state: 'open' | 'closed'; merged: boolean; mergeSha: string | null },
+  opts: SquashMergeOptions = {},
+): MergeOutcome {
   if (pull.state !== 'open') return { status: 'not-open' };
   const headTip = repo.refs.get(branchRef(pull.headRef));
   const baseTip = repo.refs.get(branchRef(pull.baseRef));
+  if (opts.expectedHeadSha !== undefined && opts.expectedHeadSha !== '' && headTip !== opts.expectedHeadSha) {
+    return { status: 'head-mismatch', actualSha: headTip ?? '' };
+  }
   if (headTip === undefined || baseTip === undefined) return { status: 'conflict' };
   const base = mergeBase(repo, baseTip, headTip);
   const baseFiles = base === null ? new Map() : listFiles(repo, tipTree(repo, base) ?? '');
