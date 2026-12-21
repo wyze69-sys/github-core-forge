@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-21
+
 ### Fixed
 
 - Reset `x-github-request-id` counter on sandbox reset, seed, and snapshot import so HTTP headers stay deterministic across resets.
