@@ -958,7 +958,7 @@ describe('fidelity fixes and sweep', () => {
         }
         issues { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id } }
         pullRequest(number: ${pr.number}) {
-          id number title body state merged mergeable mergeStateStatus headRefName baseRefName
+          id number title body state isDraft merged mergeable mergeStateStatus headRefName baseRefName
           files { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { path additions deletions changeType } }
           comments { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id } }
           labels { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id name color description } }
@@ -979,6 +979,10 @@ describe('fidelity fixes and sweep', () => {
     assert.equal(m3.errors, undefined, JSON.stringify(m3.errors));
     const m4 = await gql(url, `mutation { createPullRequest(input: { repositoryId: "${repoId}", title: "MP", headRefName: "feat", baseRefName: "main" }) { pullRequest { id } clientMutationId } }`);
     assert.equal(m4.errors, undefined, JSON.stringify(m4.errors));
+    const m4b = await gql(url, `mutation { convertPullRequestToDraft(input: { pullRequestId: "${pr.node_id}" }) { pullRequest { id isDraft } clientMutationId } }`);
+    assert.equal(m4b.errors, undefined, JSON.stringify(m4b.errors));
+    const m4c = await gql(url, `mutation { markPullRequestReadyForReview(input: { pullRequestId: "${pr.node_id}" }) { pullRequest { id isDraft } clientMutationId } }`);
+    assert.equal(m4c.errors, undefined, JSON.stringify(m4c.errors));
     const m5 = await gql(url, `mutation { mergePullRequest(input: { pullRequestId: "${pr.node_id}" }) { pullRequest { id } clientMutationId } }`);
     assert.equal(m5.errors, undefined, JSON.stringify(m5.errors));
   });
@@ -1068,6 +1072,138 @@ describe('fidelity fixes and sweep', () => {
     assert.equal(snap2, snap1);
     const prAfter = await (await fetch(`${base}/pulls/${pr.number}`)).json();
     assert.deepEqual(prAfter.labels.map((l) => l.name), ['auto-pr', 'second-auto']);
+  });
+
+  it('supports draft PRs, merge blocking, GraphQL/MCP transitions, precedence, events, and snapshot round-trip', async () => {
+    const url = server.baseUrl;
+    await fetch(`${url}/__sandbox/reset`, { method: 'POST' });
+    await fetch(`${url}/api/v3/user/repos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'draft-demo' }),
+    });
+    const base = `${url}/api/v3/repos/viewer/draft-demo`;
+
+    const init = await putFile(base, 'shared.txt', 'v0\n', 'init');
+    await createBranch(base, 'feat', init.commit.sha);
+    const headTip = (await putFile(base, 'feat.txt', 'f\n', 'feat', 'feat')).commit.sha;
+
+    // Invalid draft value -> 422.
+    const badDraft = await fetch(`${base}/pulls`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Bad', head: 'feat', base: 'main', draft: 'yes' }),
+    });
+    assert.equal(badDraft.status, 422);
+
+    // Create draft PR via REST.
+    const pr = await (await fetch(`${base}/pulls`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Draft PR', head: 'feat', base: 'main', draft: true }),
+    })).json();
+    assert.equal(pr.draft, true);
+    assert.equal(pr.mergeable_state, 'draft');
+
+    // Draft beats behind/dirty in mergeable_state precedence.
+    await createBranch(base, 'conf', init.commit.sha);
+    const sharedSha = (await (await fetch(`${base}/contents/shared.txt`)).json()).sha;
+    await fetch(`${base}/contents/shared.txt`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ branch: 'main', message: 'main edit', content: Buffer.from('main\n').toString('base64'), sha: sharedSha }),
+    });
+    await fetch(`${base}/contents/shared.txt`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ branch: 'conf', message: 'conf edit', content: Buffer.from('conf\n').toString('base64'), sha: sharedSha }),
+    });
+    const confDraft = await (await fetch(`${base}/pulls`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Conf Draft', head: 'conf', base: 'main', draft: true }),
+    })).json();
+    assert.equal(confDraft.draft, true);
+    assert.equal(confDraft.mergeable, false);
+    assert.equal(confDraft.mergeable_state, 'draft');
+
+    // Expected-SHA guard still returns 409 before draft check.
+    const guardFail = await fetch(`${base}/pulls/${pr.number}/merge`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sha: '0'.repeat(40) }),
+    });
+    assert.equal(guardFail.status, 409);
+
+    // Draft merge blocked (405) with world completely unchanged.
+    const snapBefore = await (await fetch(`${url}/__sandbox/snapshot`)).text();
+    const blockedMerge = await fetch(`${base}/pulls/${pr.number}/merge`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sha: headTip }),
+    });
+    assert.equal(blockedMerge.status, 405);
+    assert.match((await blockedMerge.json()).message, /draft/i);
+    assert.equal(await (await fetch(`${url}/__sandbox/snapshot`)).text(), snapBefore);
+
+    // REST PATCH does not clear draft (mirrors GitHub).
+    const patched = await (await fetch(`${base}/pulls/${pr.number}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Still Draft', draft: false }),
+    })).json();
+    assert.equal(patched.draft, true);
+    assert.equal(patched.title, 'Still Draft');
+
+    // GraphQL markPullRequestReadyForReview transitions to ready and emits event.
+    const ready = await gql(url, `mutation($id: ID!) {
+      markPullRequestReadyForReview(input: { pullRequestId: $id }) {
+        pullRequest { isDraft mergeStateStatus }
+      }
+    }`, { id: pr.node_id });
+    assert.equal(ready.errors, undefined, JSON.stringify(ready.errors));
+    assert.equal(ready.data.markPullRequestReadyForReview.pullRequest.isDraft, false);
+    assert.equal(ready.data.markPullRequestReadyForReview.pullRequest.mergeStateStatus, 'BEHIND');
+
+    // GraphQL convertPullRequestToDraft flips back to draft and emits event.
+    const backDraft = await gql(url, `mutation($id: ID!) {
+      convertPullRequestToDraft(input: { pullRequestId: $id }) {
+        pullRequest { isDraft mergeStateStatus }
+      }
+    }`, { id: pr.node_id });
+    assert.equal(backDraft.errors, undefined);
+    assert.equal(backDraft.data.convertPullRequestToDraft.pullRequest.isDraft, true);
+    assert.equal(backDraft.data.convertPullRequestToDraft.pullRequest.mergeStateStatus, 'DRAFT');
+
+    // Snapshot round-trip preserves draft state byte-identically.
+    const snap1 = await (await fetch(`${url}/__sandbox/snapshot`)).text();
+    await fetch(`${url}/__sandbox/reset`, { method: 'POST' });
+    assert.equal((await fetch(`${url}/__sandbox/snapshot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: snap1,
+    })).status, 200);
+    assert.equal(await (await fetch(`${url}/__sandbox/snapshot`)).text(), snap1);
+
+    // MCP mark_pull_request_ready transitions draft -> ready, then merge succeeds.
+    const mcpReady = await mcpCall(url, 'mark_pull_request_ready', {
+      repo: 'viewer/draft-demo',
+      pull_number: pr.number,
+    });
+    assert.equal(mcpReady.isError, false);
+    assert.equal(mcpReady.structuredContent.draft, false);
+
+    const okMerge = await fetch(`${base}/pulls/${pr.number}/merge`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sha: headTip }),
+    });
+    assert.equal(okMerge.status, 200);
+    assert.equal((await okMerge.json()).merged, true);
+
+    const evs = (await (await fetch(`${url}/__sandbox/events?type=pull_request`)).json()).events;
+    assert.ok(evs.some((e) => e.action === 'ready_for_review' && e.payload.number === pr.number));
+    assert.ok(evs.some((e) => e.action === 'converted_to_draft' && e.payload.number === pr.number));
   });
 });
 

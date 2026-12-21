@@ -244,7 +244,7 @@ describe('repo import', () => {
     });
 
     assert.equal(result.imported, 3);
-    assert.equal(result.prs_imported, 2);
+    assert.equal(result.prs_imported, 3);
     assert.equal(result.prs_skipped, 1);
     assert.equal(result.comments_imported, 2);
     assert.equal(result.labels_created, 3);
@@ -286,15 +286,26 @@ describe('repo import', () => {
     ]);
 
     const prs = await (await fetch(`${url}/api/v3/repos/viewer/imported-demo/pulls?state=all`)).json();
-    assert.equal(prs.length, 2);
+    assert.equal(prs.length, 3);
     const prOpen = prs.find((p) => p.title === 'Add feature');
     const prClosed = prs.find((p) => p.title === 'Closed PR');
+    const prDraft = prs.find((p) => p.title === 'Draft PR');
     assert.equal(prOpen.state, 'open');
+    assert.equal(prOpen.draft, false);
     assert.equal(prOpen.body, 'Open PR body\n\n---\nOriginally by @dave on 2025-02-06 · https://github.com/acme/demo/pull/4');
     assert.deepEqual(prOpen.labels.map((l) => l.name), ['bug', 'enhancement']);
     assert.equal(prClosed.state, 'closed');
     assert.equal(prClosed.body, 'Not merged\n\n---\nOriginally by @eve on 2025-02-07 · https://github.com/acme/demo/pull/5');
     assert.deepEqual(prClosed.labels, []);
+    assert.equal(prDraft.state, 'open');
+    assert.equal(prDraft.draft, true);
+    assert.equal(prDraft.mergeable_state, 'draft');
+    const draftMerge = await fetch(`${url}/api/v3/repos/viewer/imported-demo/pulls/${prDraft.number}/merge`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(draftMerge.status, 405);
 
     const prComments = await (await fetch(`${url}/api/v3/repos/viewer/imported-demo/issues/${prOpen.number}/comments`)).json();
     assert.deepEqual(prComments.map((c) => c.body), [

@@ -1,5 +1,6 @@
 [
   { "number": 4, "head": { "ref": "feature" }, "base": { "ref": "main" }, "state": "open", "merged_at": null },
   { "number": 5, "head": { "ref": "feature" }, "base": { "ref": "main" }, "state": "closed", "merged_at": null },
-  { "number": 6, "head": { "ref": "deleted-branch" }, "base": { "ref": "main" }, "state": "closed", "merged_at": null }
+  { "number": 6, "head": { "ref": "deleted-branch" }, "base": { "ref": "main" }, "state": "closed", "merged_at": null },
+  { "number": 7, "head": { "ref": "feature" }, "base": { "ref": "main" }, "state": "open", "draft": true, "merged_at": null }
 ]

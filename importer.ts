@@ -570,6 +570,7 @@ interface GitHubIssue {
   title?: string;
   body?: string | null;
   state?: string;
+  draft?: boolean;
   labels?: (string | GitHubLabel)[];
   comments?: number;
   pull_request?: unknown;
@@ -583,6 +584,7 @@ interface GitHubPull {
   head?: { ref?: string };
   base?: { ref?: string };
   state?: string;
+  draft?: boolean;
   merged_at?: string | null;
 }
 
@@ -823,6 +825,7 @@ export async function importGitHubIssues(opts: ImportIssuesOptions): Promise<Imp
         continue;
       }
       const labelNames = await ensureLabels(item.labels);
+      const isDraft = pr.draft === true || item.draft === true;
       const prBody = appendProvenance(item.body, {
         login: item.user?.login,
         createdAt: item.created_at,
@@ -833,7 +836,7 @@ export async function importGitHubIssues(opts: ImportIssuesOptions): Promise<Imp
         'POST',
         `${forgeRepoPath}/pulls`,
         forgeToken,
-        { title: item.title ?? '', body: prBody, head: headRef, base: baseRef, labels: labelNames },
+        { title: item.title ?? '', body: prBody, head: headRef, base: baseRef, labels: labelNames, draft: isDraft },
         fetchFn,
       );
       if (createRes.status < 200 || createRes.status >= 300) {

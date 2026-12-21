@@ -3,7 +3,7 @@
 // X-GitHub-Request-Id header; errors are JSON with a string message, never HTML.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { CHECK_CONCLUSIONS, CHECK_STATUSES, Store, nodeId, type CheckConclusion, type CheckRunRec, type CheckStatus, type RepoRec } from './store.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, Store, nodeId, type CheckConclusion, type CheckRunRec, type CheckStatus, type PullRec, type RepoRec } from './store.ts';
 import {
   blobAtPath, branchRef, buildTreeFromFiles, commitTree, commitsExclusive, emptyTreeSha, ident,
   isAncestor, listFiles, mergeBase, parseCommit, parseTree, readObject, reachableCommits,
@@ -907,6 +907,7 @@ interface PullShape {
   body: string;
   state: 'open' | 'closed';
   labels?: string[];
+  draft?: boolean;
   merged: boolean;
   mergeSha: string | null;
   headRef: string;
@@ -955,12 +956,12 @@ export function computePullFileDiffs(repo: RepoRec, pull: PullShape): PullFileDi
   return files;
 }
 
-export type MergeableStateValue = 'dirty' | 'blocked' | 'behind' | 'clean' | 'unknown';
+export type MergeableStateValue = 'draft' | 'dirty' | 'blocked' | 'behind' | 'clean' | 'unknown';
 
-/** Compute mergeability and GitHub mergeable_state with precedence dirty > blocked > behind > clean. */
+/** Compute mergeability and GitHub mergeable_state with precedence draft > dirty > blocked > behind > clean. */
 export function pullMergeableState(
   repo: RepoRec,
-  pull: { state: 'open' | 'closed'; headRef: string; baseRef: string },
+  pull: { state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string },
 ): { mergeable: boolean | null; state: MergeableStateValue } {
   if (pull.state !== 'open') return { mergeable: null, state: 'unknown' };
   const headTip = repo.refs.get(branchRef(pull.headRef));
@@ -970,7 +971,11 @@ export function pullMergeableState(
   const baseFiles = base === null ? new Map() : listFiles(repo, tipTree(repo, base) ?? '');
   const headFiles = listFiles(repo, tipTree(repo, headTip) ?? '');
   const targetFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
-  if (threeWayMerge(baseFiles, headFiles, targetFiles).conflicts.length > 0) {
+  const mergeable = threeWayMerge(baseFiles, headFiles, targetFiles).conflicts.length === 0;
+  if (pull.draft === true) {
+    return { mergeable, state: 'draft' };
+  }
+  if (!mergeable) {
     return { mergeable: false, state: 'dirty' };
   }
   const runs = [...repo.checkRuns.values()].filter((c) => c.headSha === headTip);
@@ -984,7 +989,7 @@ export function pullMergeableState(
 }
 
 /** True/false mergeability via three-way merge; null when closed or refs are missing. */
-export function pullMergeable(repo: RepoRec, pull: { state: 'open' | 'closed'; headRef: string; baseRef: string }): boolean | null {
+export function pullMergeable(repo: RepoRec, pull: { state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string }): boolean | null {
   return pullMergeableState(repo, pull).mergeable;
 }
 
@@ -1031,7 +1036,7 @@ export function pullJson(store: Store, repo: RepoRec, pull: PullShape, origin: s
     commits_url: `${origin}/api/v3/repos/${login}/${repo.name}/pulls/${pull.number}/commits`,
     comments_url: `${origin}/api/v3/repos/${login}/${repo.name}/pulls/${pull.number}/comments`,
     statuses_url: `${origin}/api/v3/repos/${login}/${repo.name}/statuses/${headSha}`,
-    draft: false,
+    draft: pull.draft === true,
     additions,
     deletions,
     changed_files: diffs.length,
@@ -1098,6 +1103,10 @@ async function routePulls(
         validationFailed(res, 'PullRequest', 'head', 'invalid');
         return true;
       }
+      if (body.draft !== undefined && typeof body.draft !== 'boolean') {
+        validationFailed(res, 'PullRequest', 'draft', 'invalid');
+        return true;
+      }
       const number = repo.nextNumber;
       repo.nextNumber += 1;
       const labelNames = ensureRepoLabels(repo, body.labels);
@@ -1108,6 +1117,7 @@ async function routePulls(
         body: typeof body.body === 'string' ? body.body : '',
         state: 'open' as const,
         labels: labelNames,
+        draft: body.draft === true,
         merged: false,
         mergeSha: null as string | null,
         headRef,
@@ -1233,6 +1243,10 @@ async function routePulls(
       sendJson(res, 405, { message: 'Pull Request is not open', documentation_url: 'https://docs.github.com/rest' });
       return true;
     }
+    if (outcome.status === 'draft') {
+      sendJson(res, 405, { message: 'Pull Request is still a draft', documentation_url: 'https://docs.github.com/rest' });
+      return true;
+    }
     sendJson(res, 405, { message: 'Pull Request is not mergeable: merge conflict', documentation_url: 'https://docs.github.com/rest' });
     return true;
   }
@@ -1254,7 +1268,30 @@ type MergeOutcome =
   | { status: 'merged'; sha: string }
   | { status: 'not-open' }
   | { status: 'head-mismatch'; actualSha: string }
+  | { status: 'draft' }
   | { status: 'conflict' };
+
+/** Toggle a pull request between draft and ready for review; shared by GraphQL and MCP. */
+export function setPullDraftState(
+  store: Store,
+  repo: RepoRec,
+  pull: PullRec,
+  draft: boolean,
+): { changed: boolean } | { error: string } {
+  if (pull.state !== 'open') return { error: 'Pull request is not open' };
+  if (pull.draft === draft) return { changed: false };
+  pull.draft = draft;
+  const tick = store.nextTick();
+  pull.updatedSeq = tick;
+  const shadow = repo.issues.get(pull.number);
+  if (shadow !== undefined) shadow.updatedSeq = tick;
+  store.recordEvent('pull_request', draft ? 'converted_to_draft' : 'ready_for_review', repo.name, {
+    number: pull.number,
+    head: pull.headRef,
+    base: pull.baseRef,
+  });
+  return { changed: true };
+}
 
 export function checkRunJson(store: Store, repo: RepoRec, checkRun: CheckRunRec, origin: string): Record<string, unknown> {
   const login = store.login();
@@ -1392,6 +1429,7 @@ export function performPullMerge(
   if (opts.expectedHeadSha !== undefined && opts.expectedHeadSha !== '' && headTip !== opts.expectedHeadSha) {
     return { status: 'head-mismatch', actualSha: headTip ?? '' };
   }
+  if (pull.draft === true) return { status: 'draft' };
   if (headTip === undefined || baseTip === undefined) return { status: 'conflict' };
 
   let mergeSha: string;

@@ -5,7 +5,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { PACKAGE_VERSION, Store, type RepoRec } from './store.ts';
-import { MERGE_METHODS, checkRunJson, commentJson, ensureBranch, forgeAuthor, issueJson, performPullMerge, pullJson, readBody, repoJson, resolveCheckRuns, upsertCheckRun, type MergeMethod } from './rest.ts';
+import { MERGE_METHODS, checkRunJson, commentJson, ensureBranch, forgeAuthor, issueJson, performPullMerge, pullJson, readBody, repoJson, resolveCheckRuns, setPullDraftState, upsertCheckRun, type MergeMethod } from './rest.ts';
 import { blobAtPath, branchRef, commitTree, emptyTreeSha, listFiles, readObject, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 
 const SERVER_INFO = { name: 'github-core-forge', version: PACKAGE_VERSION };
@@ -49,7 +49,13 @@ const TOOLS: ToolDef[] = [
     body: { type: 'string', description: 'The pull request body.' },
     head: { type: 'string', description: 'The head branch name.' },
     base: { type: 'string', description: 'The base branch name.' },
+    draft: { type: 'boolean', description: 'Open as a draft pull request (default false).' },
   }, ['owner', 'repo', 'title', 'head', 'base']),
+  tool('mark_pull_request_ready', 'Mark a draft pull request as ready for review.', {
+    owner: { type: 'string', description: 'The repository owner login.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
+    pull_number: { type: 'number', description: 'The pull request number.' },
+  }, ['repo', 'pull_number']),
   tool('merge_pull_request', 'Merge a pull request into its base branch (merge, squash, or rebase).', {
     owner: { type: 'string', description: 'The repository owner login.' },
     repo: { type: 'string', description: 'The repository name (or owner/repo).' },
@@ -260,6 +266,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
         body: strArg(args, 'body'),
         state: 'open' as const,
         labels: [] as string[],
+        draft: args.draft === true,
         merged: false,
         mergeSha: null as string | null,
         headRef,
@@ -274,6 +281,18 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
         number, title, body: pull.body, state: 'open', labels: [], seq: number, updatedSeq: tick, isPull: true, comments: [],
       });
       store.recordEvent('pull_request', 'opened', repo.name, { number, head: headRef, base: baseRef });
+      return toolOk(pullJson(store, repo, pull, origin));
+    }
+    case 'mark_pull_request_ready': {
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
+      const rawNumber = args.pull_number ?? args.pullNumber ?? args.number;
+      const number = typeof rawNumber === 'number' ? rawNumber : Number(rawNumber);
+      const pull = Number.isInteger(number) ? repo.pulls.get(number) : undefined;
+      if (pull === undefined) return toolErr('Pull request not found');
+      const out = setPullDraftState(store, repo, pull, false);
+      if ('error' in out) return toolErr(out.error);
       return toolOk(pullJson(store, repo, pull, origin));
     }
     case 'merge_pull_request': {
@@ -297,6 +316,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       if (outcome.status === 'head-mismatch') {
         return toolErr(`Head branch was modified (expected ${expectedHeadSha}, actual ${outcome.actualSha})`);
       }
+      if (outcome.status === 'draft') return toolErr('Pull Request is still a draft');
       if (outcome.status !== 'merged') return toolErr(`Pull request is not mergeable (${outcome.status})`);
       return toolOk({ sha: outcome.sha, merged: true, message: 'Pull Request successfully merged', pull_request: pullJson(store, repo, pull, origin) });
     }

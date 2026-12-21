@@ -126,7 +126,7 @@ describe('CLI client', () => {
 
     const tools = runCli(['tools', '--url', url]);
     assert.equal(tools.status, 0);
-    assert.equal(tools.stdout.trim().split('\n').length, 16);
+    assert.equal(tools.stdout.trim().split('\n').length, 17);
 
     const events = runCli(['events', '--url', url, '--json']);
     assert.equal(events.status, 0, events.stderr);

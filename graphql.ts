@@ -6,7 +6,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { nodeId, type IssueRec, type PullRec, type RepoRec, type Store } from './store.ts';
-import { computePullFileDiffs, performPullMerge, pullMergeable, pullMergeableState, readBody, sendJson, type MergeMethod } from './rest.ts';
+import { computePullFileDiffs, performPullMerge, pullMergeable, pullMergeableState, readBody, sendJson, setPullDraftState, type MergeMethod } from './rest.ts';
 
 // ---------------------------------------------------------------- lexer
 
@@ -536,7 +536,7 @@ const SCHEMA_SCALAR_TYPES = ['ID', 'String', 'Int', 'Boolean'] as const;
 const SCHEMA_ENUM_TYPES: Record<string, string[]> = {
   PullRequestMergeMethod: ['MERGE', 'SQUASH', 'REBASE'],
   MergeableState: ['MERGEABLE', 'CONFLICTING', 'UNKNOWN'],
-  MergeStateStatus: ['DIRTY', 'BLOCKED', 'BEHIND', 'CLEAN', 'UNKNOWN'],
+  MergeStateStatus: ['DRAFT', 'DIRTY', 'BLOCKED', 'BEHIND', 'CLEAN', 'UNKNOWN'],
   IssueState: ['OPEN', 'CLOSED'],
   PullRequestState: ['OPEN', 'CLOSED', 'MERGED'],
   PatchStatus: ['ADDED', 'DELETED', 'MODIFIED'],
@@ -555,6 +555,8 @@ const SCHEMA_OBJECT_TYPES: Record<string, Record<string, string>> = {
     closeIssue: 'CloseIssuePayload',
     createPullRequest: 'CreatePullRequestPayload',
     mergePullRequest: 'MergePullRequestPayload',
+    markPullRequestReadyForReview: 'MarkPullRequestReadyForReviewPayload',
+    convertPullRequestToDraft: 'ConvertPullRequestToDraftPayload',
     addComment: 'AddCommentPayload',
   },
   User: { login: 'String!', id: 'ID!', name: 'String!' },
@@ -598,6 +600,7 @@ const SCHEMA_OBJECT_TYPES: Record<string, Record<string, string>> = {
     title: 'String!',
     body: 'String!',
     state: 'PullRequestState!',
+    isDraft: 'Boolean!',
     merged: 'Boolean!',
     mergeable: 'MergeableState!',
     mergeStateStatus: 'MergeStateStatus!',
@@ -645,6 +648,8 @@ const SCHEMA_OBJECT_TYPES: Record<string, Record<string, string>> = {
   CloseIssuePayload: { issue: 'Issue', clientMutationId: 'String' },
   CreatePullRequestPayload: { pullRequest: 'PullRequest', clientMutationId: 'String' },
   MergePullRequestPayload: { pullRequest: 'PullRequest', clientMutationId: 'String' },
+  MarkPullRequestReadyForReviewPayload: { pullRequest: 'PullRequest', clientMutationId: 'String' },
+  ConvertPullRequestToDraftPayload: { pullRequest: 'PullRequest', clientMutationId: 'String' },
   AddCommentPayload: { commentEdge: 'CommentEdge', clientMutationId: 'String' },
   CommentEdge: { node: 'IssueComment', cursor: 'String!' },
   LabelConnection: { nodes: '[Label!]!', pageInfo: 'PageInfo!', totalCount: 'Int!' },
@@ -787,6 +792,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         body: typeof input.body === 'string' ? input.body : '',
         state: 'open',
         labels: [],
+        draft: input.draft === true,
         merged: false,
         mergeSha: null,
         headRef,
@@ -822,8 +828,23 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
       if (result.status === 'head-mismatch') {
         throw new FieldError(`Head branch was modified (expected ${expectedHeadOid}, actual ${result.actualSha})`);
       }
+      if (result.status === 'draft') throw new FieldError('Pull Request is still a draft');
       if (result.status !== 'merged') throw new FieldError(`pull request could not be merged: ${result.status}`);
       return new GObj('MergePullRequestPayload', { pullRequest: pullGObj(found.repo, found.pull) });
+    }
+    case 'markPullRequestReadyForReview': {
+      const found = findPullByGlobalId(store, String(input.pullRequestId ?? ''));
+      if (found === null) throw new FieldError('pull request not found for markPullRequestReadyForReview');
+      const out = setPullDraftState(store, found.repo, found.pull, false);
+      if ('error' in out) throw new FieldError(out.error);
+      return new GObj('MarkPullRequestReadyForReviewPayload', { pullRequest: pullGObj(found.repo, found.pull) });
+    }
+    case 'convertPullRequestToDraft': {
+      const found = findPullByGlobalId(store, String(input.pullRequestId ?? ''));
+      if (found === null) throw new FieldError('pull request not found for convertPullRequestToDraft');
+      const out = setPullDraftState(store, found.repo, found.pull, true);
+      if ('error' in out) throw new FieldError(out.error);
+      return new GObj('ConvertPullRequestToDraftPayload', { pullRequest: pullGObj(found.repo, found.pull) });
     }
     case 'addComment': {
       const subjectId = String(input.subjectId ?? '');
@@ -960,6 +981,7 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
         case 'title': return pull.title;
         case 'body': return pull.body;
         case 'state': return pull.merged ? 'MERGED' : pull.state.toUpperCase();
+        case 'isDraft': return pull.draft;
         case 'merged': return pull.merged;
         case 'mergeable': return mergeableOf(repo, pull);
         case 'mergeStateStatus': return pullMergeableState(repo, pull).state.toUpperCase();
@@ -1053,6 +1075,8 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
       if (field === 'clientMutationId') return null;
       break;
     case 'MergePullRequestPayload':
+    case 'MarkPullRequestReadyForReviewPayload':
+    case 'ConvertPullRequestToDraftPayload':
       if (field === 'pullRequest') return data.pullRequest as GObj;
       if (field === 'clientMutationId') return null;
       break;

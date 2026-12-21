@@ -82,6 +82,7 @@ export interface PullRec {
   body: string;
   state: 'open' | 'closed';
   labels: string[];
+  draft: boolean;
   merged: boolean;
   mergeSha: string | null;
   headRef: string;

@@ -73,6 +73,7 @@ export function exportSnapshot(store: Store): Record<string, unknown> {
         body: p.body,
         state: p.state,
         labels: [...p.labels],
+        draft: p.draft,
         merged: p.merged,
         mergeSha: p.mergeSha,
         headRef: p.headRef,
@@ -252,7 +253,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
       const p = r.pulls[j];
       const pLabel = `${label}.pulls[${j}]`;
       if (!isRecord(p)) return `${pLabel} must be an object`;
-      const pErr = checkKeys(p, ['number', 'title', 'body', 'state', 'labels', 'merged', 'mergeSha', 'headRef', 'baseRef', 'headSha', 'baseSha', 'seq', 'updatedSeq'], pLabel);
+      const pErr = checkKeys(p, ['number', 'title', 'body', 'state', 'labels', 'draft', 'merged', 'mergeSha', 'headRef', 'baseRef', 'headSha', 'baseSha', 'seq', 'updatedSeq'], pLabel);
       if (pErr !== null) return pErr;
       if (!isNonNegInt(p.number) || p.number < 1) return `${pLabel}.number must be a positive integer`;
       if (typeof p.title !== 'string') return `${pLabel}.title must be a string`;
@@ -261,6 +262,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
       if (p.labels !== undefined && (!Array.isArray(p.labels) || !p.labels.every((x) => typeof x === 'string'))) {
         return `${pLabel}.labels must be a string array`;
       }
+      if (p.draft !== undefined && typeof p.draft !== 'boolean') return `${pLabel}.draft must be a boolean`;
       if (typeof p.merged !== 'boolean') return `${pLabel}.merged must be a boolean`;
       if (p.mergeSha !== null && typeof p.mergeSha !== 'string') return `${pLabel}.mergeSha must be a string or null`;
       if (typeof p.headRef !== 'string' || typeof p.baseRef !== 'string') return `${pLabel}.headRef and baseRef must be strings`;
@@ -273,6 +275,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
         body: p.body,
         state: p.state as 'open' | 'closed',
         labels: p.labels !== undefined ? [...p.labels] : [...(issues.get(p.number)?.labels ?? [])],
+        draft: p.draft === true,
         merged: p.merged,
         mergeSha: p.mergeSha,
         headRef: p.headRef,
