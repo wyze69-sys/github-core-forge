@@ -335,6 +335,9 @@ interface GitHubIssue {
   labels?: (string | GitHubLabel)[];
   comments?: number;
   pull_request?: unknown;
+  user?: { login?: string } | null;
+  created_at?: string;
+  html_url?: string;
 }
 
 interface GitHubPull {
@@ -348,6 +351,23 @@ interface GitHubPull {
 interface GitHubComment {
   issue_url?: string;
   body?: string | null;
+  user?: { login?: string } | null;
+  created_at?: string;
+  html_url?: string;
+}
+
+export function appendProvenance(
+  body: string | null | undefined,
+  meta: { login?: string; createdAt?: string; htmlUrl?: string },
+): string {
+  const login = meta.login || 'unknown';
+  const date = (meta.createdAt ?? '').slice(0, 10) || 'unknown-date';
+  const footer = meta.htmlUrl
+    ? `---\nOriginally by @${login} on ${date} · ${meta.htmlUrl}`
+    : `---\nOriginally by @${login} on ${date}`;
+  const text = body ?? '';
+  if (text.trim() === '') return footer;
+  return `${text.trimEnd()}\n\n${footer}`;
 }
 
 const MAX_GITHUB_PAGES = 50;
@@ -452,7 +472,11 @@ export async function importGitHubIssues(opts: ImportIssuesOptions): Promise<Imp
         list = [];
         commentsByIssue.set(issueNum, list);
       }
-      list.push(c.body ?? '');
+      list.push(appendProvenance(c.body, {
+        login: c.user?.login,
+        createdAt: c.created_at,
+        htmlUrl: c.html_url,
+      }));
     }
   }
 
@@ -529,12 +553,17 @@ export async function importGitHubIssues(opts: ImportIssuesOptions): Promise<Imp
         warnings.push(`skipped PR #${item.number} (${headRef || '?'} -> ${baseRef || '?'}): branch not found in mirror`);
         continue;
       }
+      const prBody = appendProvenance(item.body, {
+        login: item.user?.login,
+        createdAt: item.created_at,
+        htmlUrl: item.html_url,
+      });
       const createRes = await forgeFetch(
         baseUrl,
         'POST',
         `${forgeRepoPath}/pulls`,
         forgeToken,
-        { title: item.title ?? '', body: item.body ?? '', head: headRef, base: baseRef },
+        { title: item.title ?? '', body: prBody, head: headRef, base: baseRef },
         fetchFn,
       );
       if (createRes.status < 200 || createRes.status >= 300) {
@@ -560,12 +589,17 @@ export async function importGitHubIssues(opts: ImportIssuesOptions): Promise<Imp
     }
 
     const labelNames = await ensureLabels(item.labels);
+    const issueBody = appendProvenance(item.body, {
+      login: item.user?.login,
+      createdAt: item.created_at,
+      htmlUrl: item.html_url,
+    });
     const createRes = await forgeFetch(
       baseUrl,
       'POST',
       `${forgeRepoPath}/issues`,
       forgeToken,
-      { title: item.title ?? '', body: item.body ?? '', labels: labelNames },
+      { title: item.title ?? '', body: issueBody, labels: labelNames },
       fetchFn,
     );
     if (createRes.status < 200 || createRes.status >= 300) {

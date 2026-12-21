@@ -279,7 +279,7 @@ describe('repo import', () => {
     assert.equal(issues[1].state, 'closed');
 
     const issue1Comments = await (await fetch(`${url}/api/v3/repos/viewer/imported-demo/issues/1/comments`)).json();
-    assert.deepEqual(issue1Comments.map((c) => c.body), ['First comment on #1']);
+    assert.deepEqual(issue1Comments.map((c) => c.body), ['First comment on #1\n\n---\nOriginally by @unknown on unknown-date']);
 
     const prs = await (await fetch(`${url}/api/v3/repos/viewer/imported-demo/pulls?state=all`)).json();
     assert.equal(prs.length, 2);
@@ -289,7 +289,7 @@ describe('repo import', () => {
     assert.equal(prClosed.state, 'closed');
 
     const prComments = await (await fetch(`${url}/api/v3/repos/viewer/imported-demo/issues/${prOpen.number}/comments`)).json();
-    assert.deepEqual(prComments.map((c) => c.body), ['Review note on PR #3']);
+    assert.deepEqual(prComments.map((c) => c.body), ['Review note on PR #3\n\n---\nOriginally by @unknown on unknown-date']);
   });
 
   it('handles existing target, unreachable source, oversized import, and usage errors cleanly', async () => {
