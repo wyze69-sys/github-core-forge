@@ -299,9 +299,10 @@ async function receivePack(store: Store, req: IncomingMessage, res: ServerRespon
     .map((p) => p.payload.toString('utf8').replace(/\n$/, ''));
   let capabilities = '';
   const commands: { oldOid: string; newOid: string; ref: string }[] = [];
-  commandLines.forEach((raw, index) => {
+  for (const raw of commandLines) {
+    if (raw.startsWith('shallow ')) continue;
     let line = raw;
-    if (index === 0) {
+    if (capabilities === '') {
       const nul = line.indexOf('\0');
       if (nul >= 0) {
         capabilities = line.slice(nul + 1);
@@ -312,7 +313,7 @@ async function receivePack(store: Store, req: IncomingMessage, res: ServerRespon
     if (oldOid !== undefined && newOid !== undefined && ref !== undefined) {
       commands.push({ oldOid, newOid, ref });
     }
-  });
+  }
 
   let unpackError: string | null = null;
   if (rest.length > 0) {
