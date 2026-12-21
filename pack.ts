@@ -246,7 +246,7 @@ export function readPack(pack: Buffer, resolveExternal?: (sha: string) => GitObj
   }
   const count = pack.readUInt32BE(8);
   const byOffset = new Map<number, string>();
-  const pending: { offset: number; kind: 'ofs' | 'ref'; baseOffset?: number; baseSha?: string; delta: Buffer }[] = [];
+  let pending: { offset: number; kind: 'ofs' | 'ref'; baseOffset?: number; baseSha?: string; delta: Buffer }[] = [];
   const objects = new Map<string, GitObject>();
   let offset = 12;
   const store = (objOffset: number, type: GitObject['type'], data: Buffer): void => {
@@ -278,22 +278,22 @@ export function readPack(pack: Buffer, resolveExternal?: (sha: string) => GitObj
       store(entryOffset, type, inflated.data);
     }
   }
-  // Resolve deltas, possibly in chains.
-  let guard = pending.length * 2 + 4;
-  while (pending.length > 0 && guard > 0) {
-    guard -= 1;
-    const item = pending[0] as (typeof pending)[0];
-    const baseSha = item.kind === 'ofs' ? byOffset.get(item.baseOffset as number) : item.baseSha;
-    const baseObj = baseSha !== undefined ? (objects.get(baseSha) ?? resolveExternal?.(baseSha) ?? null) : null;
-    if (baseObj === null || baseSha === undefined) {
-      pending.push(pending.shift() as (typeof pending)[0]);
-      continue;
+  // Resolve deltas, possibly in chains of arbitrary depth.
+  while (pending.length > 0) {
+    const nextPending: typeof pending = [];
+    for (const item of pending) {
+      const baseSha = item.kind === 'ofs' ? byOffset.get(item.baseOffset as number) : item.baseSha;
+      const baseObj = baseSha !== undefined ? (objects.get(baseSha) ?? resolveExternal?.(baseSha) ?? null) : null;
+      if (baseObj === null || baseSha === undefined) {
+        nextPending.push(item);
+        continue;
+      }
+      const data = applyDelta(baseObj.data, item.delta);
+      store(item.offset, baseObj.type, data);
     }
-    pending.shift();
-    const data = applyDelta(baseObj.data, item.delta);
-    store(item.offset, baseObj.type, data);
+    if (nextPending.length === pending.length) throw new Error('unresolved pack deltas');
+    pending = nextPending;
   }
-  if (pending.length > 0) throw new Error('unresolved pack deltas');
   return objects;
 }
 

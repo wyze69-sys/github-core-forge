@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { importRepo, parseSizeLimit, parseSource } from './importer.ts';
 
 const USAGE = `Usage: github-core-forge [command] [options]
 
@@ -19,6 +20,8 @@ Sandbox:
   events [--since N] [--type T]            GET /__sandbox/events
   snapshot export [file]                   GET /__sandbox/snapshot to file or stdout
   snapshot import <file | ->               POST /__sandbox/snapshot from file or stdin
+  import <owner/repo | git-url> [--name N] [--issues] [--depth N] [--max-size S]
+                                           Import a real repo into the forge (uses local git)
 
 Forge:
   repos                                    List repositories
@@ -55,6 +58,10 @@ interface ParsedArgs {
   body?: string;
   since?: number;
   type?: string;
+  name?: string;
+  issues?: boolean;
+  depth?: number;
+  maxSize?: string;
 }
 
 function takeValue(argv: string[], i: number, flag: string): string {
@@ -133,6 +140,28 @@ function parseArgs(argv: string[], allowedFlags: Set<string>): ParsedArgs {
       }
       if (arg === '--type') {
         out.type = takeValue(argv, i, '--type');
+        i += 1;
+        continue;
+      }
+      if (arg === '--name') {
+        out.name = takeValue(argv, i, '--name');
+        i += 1;
+        continue;
+      }
+      if (arg === '--issues') {
+        out.issues = true;
+        continue;
+      }
+      if (arg === '--depth') {
+        const raw = takeValue(argv, i, '--depth');
+        const num = Number(raw);
+        if (!Number.isInteger(num) || num < 1) throw new UsageError(`invalid --depth: ${raw}`);
+        out.depth = num;
+        i += 1;
+        continue;
+      }
+      if (arg === '--max-size') {
+        out.maxSize = takeValue(argv, i, '--max-size');
         i += 1;
         continue;
       }
@@ -322,6 +351,46 @@ async function run(): Promise<number> {
       return 0;
     }
     throw new UsageError(`unknown snapshot subcommand: ${sub ?? '(missing)'} (expected export or import)`);
+  }
+
+  if (first === 'import') {
+    const parsed = parseArgs(argv.slice(1), new Set(['--name', '--issues', '--depth', '--max-size']));
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    const source = parsed.positionals[0];
+    if (!source) throw new UsageError('missing <owner/repo | git-url> argument');
+    if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
+    if (parsed.name !== undefined && (parsed.name === '' || parsed.name.includes('/') || parsed.name.includes('\\'))) {
+      throw new UsageError(`invalid --name: ${parsed.name}`);
+    }
+    let maxSizeBytes: number | undefined;
+    if (parsed.maxSize !== undefined) {
+      try {
+        maxSizeBytes = parseSizeLimit(parsed.maxSize);
+      } catch (err) {
+        throw new UsageError(err instanceof Error ? err.message : String(err));
+      }
+    }
+    const src = parseSource(source);
+    if (parsed.issues && src.kind !== 'github') {
+      throw new UsageError('--issues is only supported for GitHub owner/repo sources');
+    }
+    const result = await importRepo({
+      source,
+      forgeUrl: parsed.url,
+      name: parsed.name,
+      depth: parsed.depth,
+      maxSizeBytes,
+      forgeToken: process.env.FORGE_SHOP_TOKEN ?? '',
+    });
+    if (parsed.json) {
+      printJson(result);
+    } else {
+      const mb = (result.mirror_bytes / (1024 * 1024)).toFixed(2);
+      process.stdout.write(
+        `${result.repo}  default=${result.default_branch}  branches=${result.branches.length}  tags=${result.tags.length}  size=${mb}MB\n`,
+      );
+    }
+    return 0;
   }
 
   if (first === 'repos') {
