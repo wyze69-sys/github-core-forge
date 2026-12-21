@@ -58,7 +58,7 @@ docker run --rm -p 3000:3000 github-core-forge
 
 ## MCP tools
 
-`POST /mcp` speaks JSON-RPC 2.0 over streamable HTTP (modern `server/discover` and legacy `initialize` handshakes) with 14 tools operating directly on the shared store. Every repo-taking tool accepts either `owner` + `repo` or a combined `repo: "owner/name"`.
+`POST /mcp` speaks JSON-RPC 2.0 over streamable HTTP (modern `server/discover` and legacy `initialize` handshakes) with 16 tools operating directly on the shared store. Every repo-taking tool accepts either `owner` + `repo` or a combined `repo: "owner/name"`.
 
 - `create_repo` — create a repository owned by the authenticated user.
 - `get_repo` — get a repository by owner and name.
@@ -74,6 +74,16 @@ docker run --rm -p 3000:3000 github-core-forge
 - `get_pull_request` — get a pull request by number, including mergeable state.
 - `merge_pull_request` — squash-merge a pull request into its base branch.
 - `add_comment` — add a comment to an issue or pull request by number.
+- `create_check_run` — create or update a check run for a commit sha.
+- `list_check_runs` — list check runs for the commit a branch, ref, or sha resolves to.
+
+## Checks API
+
+GitHub-shaped CI check runs are stored per repo and keyed by `(name, head_sha)` (posting the same pair again updates it in place):
+
+- `POST /api/v3/repos/{owner}/{repo}/check-runs` — `{name, head_sha, status, conclusion}` (`status` in `queued|in_progress|completed`; `conclusion` required when `completed` and forbidden otherwise, returning `422` on invalid combinations).
+- `GET /api/v3/repos/{owner}/{repo}/commits/{ref}/check-runs` — `{total_count, check_runs}`.
+- `GET /api/v3/repos/{owner}/{repo}/commits/{ref}/status` — combined status (`failure` if any completed run failed, `pending` if any run is queued/in_progress or none exist, else `success`) plus per-run `statuses`.
 
 ### Agent workflow example (MCP-only)
 
@@ -97,10 +107,12 @@ curl -s localhost:<port>/mcp -H 'content-type: application/json' \
 
 ## Sandbox controls
 
-Outside the GitHub-compatible API surface, two endpoints let a harness manage state without restarting the process. When `FORGE_SHOP_TOKEN` is set, both require `Authorization: Bearer <token>`.
+Outside the GitHub-compatible API surface, these endpoints let a harness manage state without restarting the process. When `FORGE_SHOP_TOKEN` is set, all of them require `Authorization: Bearer <token>`.
 
-- `POST /__sandbox/reset` — clears the in-memory store back to its fresh-process state (repos, issues, PRs, counters, and logical clock).
+- `POST /__sandbox/reset` — clears the in-memory store back to its fresh-process state (repos, issues, PRs, check runs, counters, and logical clock).
 - `POST /__sandbox/seed` — validates the JSON world description, resets the store, and deterministically builds the specified repos, files, branches, and issues. Unknown fields return `400` without resetting existing state.
+- `GET /__sandbox/snapshot` — exports the entire store (viewer login, counters, and every repo's objects as base64, refs, labels, issues, pulls, and check runs) in canonical sorted JSON (`version: 1`). Snapshots contain full repository contents — treat them like the code itself.
+- `POST /__sandbox/snapshot` — strictly validates a snapshot (version, fields, base64, and ref integrity) before replacing the store wholesale. Returns `400` without altering existing state on any validation error.
 
 ```sh
 curl -s -X POST localhost:<port>/__sandbox/seed -H 'content-type: application/json' \

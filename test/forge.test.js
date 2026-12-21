@@ -205,9 +205,11 @@ describe('standalone server', () => {
       'create_issue', 'list_issues',
       'create_pull_request', 'list_pull_requests', 'get_pull_request', 'merge_pull_request',
       'add_comment',
+      'create_check_run', 'list_check_runs',
     ]) {
       assert.ok(names.includes(expected), `missing MCP tool: ${expected}`);
     }
+    assert.equal(names.length, 16);
 
     const callRes = await fetch(`${server.baseUrl}/mcp`, {
       method: 'POST',
@@ -409,6 +411,180 @@ describe('standalone server', () => {
     const conflict = await call('get_repo', { owner: 'other', repo: 'viewer/demo' });
     assert.equal(conflict.isError, true);
     assert.match(conflict.content[0].text, /Conflicting owner/);
+  });
+
+  it('checks API lifecycle, combined status, validation, and MCP round-trip', async () => {
+    // Seed a clean repo with a commit on main.
+    const seedRes = await fetch(`${server.baseUrl}/__sandbox/seed`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        repos: [{ name: 'ci-demo', files: [{ path: 'README.md', content: 'ci\n' }] }],
+      }),
+    });
+    const sha = (await seedRes.json()).repos[0].head_sha;
+
+    // No check runs yet -> pending.
+    const s0 = await (await fetch(`${server.baseUrl}/api/v3/repos/viewer/ci-demo/commits/main/status`)).json();
+    assert.equal(s0.state, 'pending');
+    assert.equal(s0.total_count, 0);
+
+    // Invalid combos -> 422.
+    const bad1 = await fetch(`${server.baseUrl}/api/v3/repos/viewer/ci-demo/check-runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'build', head_sha: sha, status: 'completed' }),
+    });
+    assert.equal(bad1.status, 422);
+
+    const bad2 = await fetch(`${server.baseUrl}/api/v3/repos/viewer/ci-demo/check-runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'build', head_sha: sha, status: 'queued', conclusion: 'success' }),
+    });
+    assert.equal(bad2.status, 422);
+
+    // Create queued -> pending.
+    const r1 = await fetch(`${server.baseUrl}/api/v3/repos/viewer/ci-demo/check-runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'build', head_sha: sha, status: 'queued' }),
+    });
+    assert.equal(r1.status, 201);
+    const run1 = await r1.json();
+    assert.equal(run1.status, 'queued');
+    assert.equal(run1.conclusion, null);
+
+    const s1 = await (await fetch(`${server.baseUrl}/api/v3/repos/viewer/ci-demo/commits/${sha}/status`)).json();
+    assert.equal(s1.state, 'pending');
+
+    // Re-run same (name, head_sha) as completed/success -> updates in place, status flips to success.
+    const r2 = await fetch(`${server.baseUrl}/api/v3/repos/viewer/ci-demo/check-runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'build', head_sha: sha, status: 'completed', conclusion: 'success' }),
+    });
+    assert.equal(r2.status, 200);
+    const run2 = await r2.json();
+    assert.equal(run2.id, run1.id);
+    assert.equal(run2.conclusion, 'success');
+
+    const listed = await (await fetch(`${server.baseUrl}/api/v3/repos/viewer/ci-demo/commits/main/check-runs`)).json();
+    assert.equal(listed.total_count, 1);
+
+    const s2 = await (await fetch(`${server.baseUrl}/api/v3/repos/viewer/ci-demo/commits/main/status`)).json();
+    assert.equal(s2.state, 'success');
+
+    // Second check fails via MCP -> combined status flips to failure.
+    const mcpCall = async (name, args) => {
+      const res = await fetch(`${server.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      });
+      return (await res.json()).result;
+    };
+
+    const mcpRun = await mcpCall('create_check_run', {
+      repo: 'viewer/ci-demo',
+      name: 'lint',
+      head_sha: sha,
+      status: 'completed',
+      conclusion: 'failure',
+    });
+    assert.equal(mcpRun.isError, false);
+    assert.equal(mcpRun.structuredContent.conclusion, 'failure');
+
+    const mcpList = await mcpCall('list_check_runs', { repo: 'viewer/ci-demo', ref: 'main' });
+    assert.equal(mcpList.isError, false);
+    assert.equal(mcpList.structuredContent.total_count, 2);
+
+    const s3 = await (await fetch(`${server.baseUrl}/api/v3/repos/viewer/ci-demo/commits/main/status`)).json();
+    assert.equal(s3.state, 'failure');
+    assert.equal(s3.total_count, 2);
+  });
+
+  it('snapshot export -> reset -> import -> export is byte-identical and preserves counters', async () => {
+    const mcpCall = async (name, args) => {
+      const res = await fetch(`${server.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      });
+      const body = await res.json();
+      assert.equal(body.result?.isError, false, `${name} failed: ${JSON.stringify(body)}`);
+      return body.result.structuredContent;
+    };
+
+    await fetch(`${server.baseUrl}/__sandbox/reset`, { method: 'POST' });
+    await mcpCall('create_repo', { name: 'snap-repo', description: 'snapshot world' });
+    const c1 = await mcpCall('commit_file', { repo: 'snap-repo', path: 'README.md', content: 'snap v1\n', message: 'init' });
+    await mcpCall('create_branch', { repo: 'snap-repo', name: 'feat' });
+    await mcpCall('commit_file', { repo: 'snap-repo', branch: 'feat', path: 'a.txt', content: 'hello\n', message: 'add a' });
+    const pr = await mcpCall('create_pull_request', { repo: 'snap-repo', title: 'PR 1', head: 'feat', base: 'main' });
+    await mcpCall('create_check_run', { repo: 'snap-repo', name: 'test', head_sha: c1.sha, status: 'completed', conclusion: 'success' });
+
+    const exp1 = await (await fetch(`${server.baseUrl}/__sandbox/snapshot`)).text();
+    const snap1 = JSON.parse(exp1);
+    assert.equal(snap1.version, 1);
+    assert.equal(snap1.repos.length, 1);
+    assert.equal(snap1.repos[0].pulls.length, 1);
+    assert.equal(snap1.repos[0].checkRuns.length, 1);
+
+    await fetch(`${server.baseUrl}/__sandbox/reset`, { method: 'POST' });
+    const emptyRepos = await (await fetch(`${server.baseUrl}/api/v3/user/repos`)).json();
+    assert.deepEqual(emptyRepos, []);
+
+    const impRes = await fetch(`${server.baseUrl}/__sandbox/snapshot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: exp1,
+    });
+    assert.equal(impRes.status, 200);
+
+    const exp2 = await (await fetch(`${server.baseUrl}/__sandbox/snapshot`)).text();
+    assert.equal(exp2, exp1);
+
+    // Next issue number continues from snapshot counter (PR was #1 -> next issue is #2).
+    const nextIssue = await mcpCall('create_issue', { repo: 'snap-repo', title: 'After import' });
+    assert.equal(nextIssue.number, pr.number + 1);
+
+    // Malformed snapshots are rejected with 400 and leave the store untouched.
+    const badVersion = await fetch(`${server.baseUrl}/__sandbox/snapshot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...snap1, version: 99 }),
+    });
+    assert.equal(badVersion.status, 400);
+
+    const badField = await fetch(`${server.baseUrl}/__sandbox/snapshot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...snap1, unexpected: true }),
+    });
+    assert.equal(badField.status, 400);
+
+    const badB64 = structuredClone(snap1);
+    badB64.repos[0].objects[0].data = '!!!not-base64!!!';
+    const b64Res = await fetch(`${server.baseUrl}/__sandbox/snapshot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(badB64),
+    });
+    assert.equal(b64Res.status, 400);
+
+    const dangling = structuredClone(snap1);
+    dangling.repos[0].refs[0].sha = '0'.repeat(40);
+    const danglingRes = await fetch(`${server.baseUrl}/__sandbox/snapshot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(dangling),
+    });
+    assert.equal(danglingRes.status, 400);
+
+    // Store still has snap-repo and the issue created after import.
+    const issues = await mcpCall('list_issues', { repo: 'snap-repo', state: 'open' });
+    assert.ok(issues.some((i) => i.number === pr.number + 1));
   });
 });
 
