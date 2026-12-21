@@ -48,6 +48,38 @@ export interface ForgeEvent {
   payload: Record<string, unknown>;
 }
 
+export type TraceSurface = 'rest' | 'graphql' | 'mcp' | 'git' | 'sandbox';
+export type TraceActor = 'agent' | 'evaluator' | 'scenario';
+export type MutationOrigin = 'direct' | 'merge' | 'seed' | 'scenario' | null;
+
+export interface TraceEntry {
+  seq: number;
+  timestamp: string;
+  op: string;
+  surface: TraceSurface;
+  actor: TraceActor;
+  repo: string | null;
+  number: number | null;
+  branch: string | null;
+  head_sha: string | null;
+  status: number | string;
+  origin: MutationOrigin;
+  details: Record<string, unknown>;
+}
+
+export interface TraceInput {
+  op: string;
+  surface: TraceSurface;
+  actor: TraceActor;
+  repo?: string | null;
+  number?: number | null;
+  branch?: string | null;
+  headSha?: string | null;
+  status: number | string;
+  origin?: MutationOrigin;
+  details?: Record<string, unknown>;
+}
+
 export interface GitObject {
   type: 'blob' | 'tree' | 'commit' | 'tag';
   /** Raw object payload (for a commit: the header lines plus message; for a tree: binary entries). */
@@ -191,7 +223,11 @@ export class Store {
   private repoIdSeq = 5000;
   private tickSeq = 0;
   private eventSeq = 0;
+  private traceSeq = 0;
   events: ForgeEvent[] = [];
+  trace: TraceEntry[] = [];
+  traceEnabled = process.env.FORGE_TRACE !== '0';
+  onTraceRecorded: ((entry: TraceEntry) => void) | null = null;
   private isoCacheTick = -1;
   private isoCacheText = '';
 
@@ -208,6 +244,48 @@ export class Store {
     };
     this.events.push(event);
     return event;
+  }
+
+  /** Record an operation trace entry without advancing the logical clock. */
+  recordTrace(input: TraceInput): TraceEntry {
+    const repo = input.repo === undefined || input.repo === null
+      ? null
+      : (input.repo.includes('/') ? input.repo : `${this.login()}/${input.repo}`);
+    const entry: TraceEntry = {
+      seq: this.traceEnabled ? this.traceSeq + 1 : this.traceSeq,
+      timestamp: this.peekIso(),
+      op: input.op,
+      surface: input.surface,
+      actor: input.actor,
+      repo,
+      number: input.number ?? null,
+      branch: input.branch ?? null,
+      head_sha: input.headSha ?? null,
+      status: input.status,
+      origin: input.origin ?? null,
+      details: input.details ?? {},
+    };
+    if (this.traceEnabled) {
+      this.traceSeq += 1;
+      entry.seq = this.traceSeq;
+      this.trace.push(entry);
+    }
+    this.onTraceRecorded?.(entry);
+    return entry;
+  }
+
+  /** Return recorded trace entries in monotonic seq order, optionally filtered. */
+  getTrace(opts: { since?: number; type?: string } = {}): TraceEntry[] {
+    let items = this.trace;
+    if (opts.since !== undefined) {
+      const since = opts.since;
+      items = items.filter((e) => e.seq > since);
+    }
+    if (opts.type !== undefined && opts.type !== '') {
+      const wanted = opts.type;
+      items = items.filter((e) => e.op === wanted || e.op.startsWith(`${wanted}.`));
+    }
+    return items;
   }
 
   /** Return recorded events in monotonic seq order, optionally filtered. */
@@ -338,21 +416,24 @@ export class Store {
     this.repoIdSeq = 5000;
     this.tickSeq = 0;
     this.eventSeq = 0;
+    this.traceSeq = 0;
     this.events = [];
+    this.trace = [];
     this.isoCacheTick = -1;
     this.isoCacheText = '';
   }
 
   /** Export internal deterministic counters for snapshot serialization. */
-  getCounters(): { repoIdSeq: number; tickSeq: number; eventSeq: number } {
-    return { repoIdSeq: this.repoIdSeq, tickSeq: this.tickSeq, eventSeq: this.eventSeq };
+  getCounters(): { repoIdSeq: number; tickSeq: number; eventSeq: number; traceSeq: number } {
+    return { repoIdSeq: this.repoIdSeq, tickSeq: this.tickSeq, eventSeq: this.eventSeq, traceSeq: this.traceSeq };
   }
 
   /** Restore internal deterministic counters from a validated snapshot. */
-  setCounters(counters: { repoIdSeq: number; tickSeq: number; eventSeq?: number }): void {
+  setCounters(counters: { repoIdSeq: number; tickSeq: number; eventSeq?: number; traceSeq?: number }): void {
     this.repoIdSeq = counters.repoIdSeq;
     this.tickSeq = counters.tickSeq;
     this.eventSeq = counters.eventSeq ?? 0;
+    this.traceSeq = counters.traceSeq ?? 0;
     this.isoCacheTick = -1;
     this.isoCacheText = '';
   }

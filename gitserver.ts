@@ -4,8 +4,8 @@
 // pushes with per-ref report-status. Objects move as whole-object packfiles.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Store, RepoRec } from './store.ts';
-import { isAncestor, readObject, resolveCommit } from './git.ts';
+import type { Store, RepoRec, TraceActor, TraceInput } from './store.ts';
+import { changedPathsForPush, isAncestor, readObject, resolveCommit } from './git.ts';
 import {
   PKT_DELIM, PKT_FLUSH, ZERO_OID, collectClosure, parsePacketStream, parsePackets,
   pktLine, readPack, writePack,
@@ -74,15 +74,33 @@ const V2_ADVERTISEMENT: Buffer = Buffer.concat([
   PKT_FLUSH,
 ]);
 
-function infoRefs(store: Store, req: IncomingMessage, res: ServerResponse, repo: RepoRec, url: URL): void {
+function infoRefs(store: Store, req: IncomingMessage, res: ServerResponse, repo: RepoRec, url: URL, actor: TraceActor): void {
   const service = url.searchParams.get('service');
   if (service === 'git-upload-pack') {
     const wantsV2 = (req.headers['git-protocol'] ?? '').includes('version=2');
-    sendBuffer(res, 200, 'application/x-git-upload-pack-advertisement', wantsV2 ? V2_ADVERTISEMENT : v0Advertisement(repo, 'git-upload-pack'));
+    const body = wantsV2 ? V2_ADVERTISEMENT : v0Advertisement(repo, 'git-upload-pack');
+    store.recordTrace({
+      op: 'git.info_refs',
+      surface: 'git',
+      actor,
+      repo: repo.name,
+      status: 200,
+      details: { service },
+    });
+    sendBuffer(res, 200, 'application/x-git-upload-pack-advertisement', body);
     return;
   }
   if (service === 'git-receive-pack') {
-    sendBuffer(res, 200, 'application/x-git-receive-pack-advertisement', v0Advertisement(repo, 'git-receive-pack'));
+    const body = v0Advertisement(repo, 'git-receive-pack');
+    store.recordTrace({
+      op: 'git.info_refs',
+      surface: 'git',
+      actor,
+      repo: repo.name,
+      status: 200,
+      details: { service },
+    });
+    sendBuffer(res, 200, 'application/x-git-receive-pack-advertisement', body);
     return;
   }
   sendBuffer(res, 403, 'text/plain', Buffer.from('unsupported service\n'));
@@ -283,15 +301,23 @@ function uploadPackV0(res: ServerResponse, repo: RepoRec, body: Buffer): void {
   sendBuffer(res, 200, 'application/x-git-upload-pack-result', Buffer.concat(parts));
 }
 
-async function uploadPack(req: IncomingMessage, res: ServerResponse, repo: RepoRec): Promise<void> {
+async function uploadPack(store: Store, req: IncomingMessage, res: ServerResponse, repo: RepoRec, actor: TraceActor): Promise<void> {
   const body = await readBody(req);
   const isV2 = body.subarray(0, 64).toString('latin1').includes('command=');
   if (isV2) uploadPackV2(res, repo, body);
   else uploadPackV0(res, repo, body);
+  store.recordTrace({
+    op: 'git.fetch',
+    surface: 'git',
+    actor,
+    repo: repo.name,
+    status: 200,
+    details: { protocol: isV2 ? 'v2' : 'v0' },
+  });
 }
 
 /** The receive-pack POST: ref-update commands, a pack, and a report-status reply. */
-async function receivePack(store: Store, req: IncomingMessage, res: ServerResponse, repo: RepoRec): Promise<void> {
+async function receivePack(store: Store, req: IncomingMessage, res: ServerResponse, repo: RepoRec, actor: TraceActor): Promise<void> {
   const body = await readBody(req);
   const { packets, rest } = parsePackets(body);
   const commandLines = packets
@@ -328,64 +354,190 @@ async function receivePack(store: Store, req: IncomingMessage, res: ServerRespon
   }
 
   const report: string[] = [`unpack ${unpackError === null ? 'ok' : `index-pack failed: ${unpackError}`}`];
+  const pendingTraces: TraceInput[] = [];
   for (const command of commands) {
+    const isBranch = command.ref.startsWith('refs/heads/');
+    const branchName = isBranch ? command.ref.slice('refs/heads/'.length) : '';
+    const branchVal = isBranch ? branchName : null;
     if (unpackError !== null) {
       report.push(`ng ${command.ref} unpacker error`);
+      pendingTraces.push({
+        op: 'push.pushed',
+        surface: 'git',
+        actor,
+        repo: repo.name,
+        branch: branchVal,
+        headSha: command.newOid === ZERO_OID ? null : command.newOid,
+        status: 400,
+        origin: null,
+        details: { ref: command.ref, before: command.oldOid, after: command.newOid, reason: 'unpacker error' },
+      });
       continue;
     }
     const current = repo.refs.get(command.ref) ?? ZERO_OID;
     if (command.oldOid !== current) {
       report.push(`ng ${command.ref} reference mismatch`);
+      pendingTraces.push({
+        op: 'push.pushed',
+        surface: 'git',
+        actor,
+        repo: repo.name,
+        branch: branchVal,
+        headSha: command.newOid === ZERO_OID ? null : command.newOid,
+        status: 409,
+        origin: null,
+        details: { ref: command.ref, before: current, after: command.newOid, reason: 'reference mismatch' },
+      });
       continue;
     }
-    const isBranch = command.ref.startsWith('refs/heads/');
-    const branchName = isBranch ? command.ref.slice('refs/heads/'.length) : '';
     const protection = isBranch ? repo.branchProtections.get(branchName) : undefined;
     if (command.newOid === ZERO_OID) {
       if (protection !== undefined && !protection.allowDeletions) {
         report.push(`ng ${command.ref} protected branch hook declined: branch deletion is not allowed`);
+        pendingTraces.push({
+          op: 'branch.deleted',
+          surface: 'git',
+          actor,
+          repo: repo.name,
+          branch: branchVal,
+          headSha: current,
+          status: 403,
+          origin: null,
+          details: { ref: command.ref, reason: 'branch deletion is not allowed' },
+        });
         continue;
       }
       repo.refs.delete(command.ref);
+      pendingTraces.push({
+        op: 'branch.deleted',
+        surface: 'git',
+        actor,
+        repo: repo.name,
+        branch: branchVal,
+        headSha: current,
+        status: 200,
+        origin: 'direct',
+        details: { ref: command.ref, before: current, after: ZERO_OID },
+      });
       report.push(`ok ${command.ref}`);
       continue;
     }
     const target = readObject(repo, command.newOid);
     if (target === null || (target.type !== 'commit' && target.type !== 'tag')) {
       report.push(`ng ${command.ref} bad object`);
+      pendingTraces.push({
+        op: 'push.pushed',
+        surface: 'git',
+        actor,
+        repo: repo.name,
+        branch: branchVal,
+        headSha: command.newOid,
+        status: 400,
+        origin: null,
+        details: { ref: command.ref, before: current, after: command.newOid, reason: 'bad object' },
+      });
       continue;
     }
+    let isFf = true;
     if (current !== ZERO_OID) {
       const newCommit = resolveCommit(repo, command.newOid);
       if (newCommit === null) {
         report.push(`ng ${command.ref} non-fast-forward`);
+        pendingTraces.push({
+          op: 'push.pushed',
+          surface: 'git',
+          actor,
+          repo: repo.name,
+          branch: branchVal,
+          headSha: command.newOid,
+          status: 409,
+          origin: null,
+          details: { ref: command.ref, before: current, after: command.newOid, force: true, reason: 'non-fast-forward' },
+        });
         continue;
       }
-      const isFf = isAncestor(repo, current, newCommit);
+      isFf = isAncestor(repo, current, newCommit);
       if (!isFf) {
         if (protection !== undefined) {
           if (!protection.allowForcePushes) {
             report.push(`ng ${command.ref} protected branch hook declined: force push is not allowed`);
+            pendingTraces.push({
+              op: 'push.pushed',
+              surface: 'git',
+              actor,
+              repo: repo.name,
+              branch: branchVal,
+              headSha: command.newOid,
+              status: 403,
+              origin: null,
+              details: { ref: command.ref, before: current, after: command.newOid, force: true, reason: 'force push is not allowed' },
+            });
             continue;
           }
           if (protection.requiredPullRequestReviews !== null) {
             report.push(`ng ${command.ref} protected branch hook declined: changes must be made through a pull request`);
+            pendingTraces.push({
+              op: 'push.pushed',
+              surface: 'git',
+              actor,
+              repo: repo.name,
+              branch: branchVal,
+              headSha: command.newOid,
+              status: 403,
+              origin: null,
+              details: { ref: command.ref, before: current, after: command.newOid, force: true, reason: 'changes must be made through a pull request' },
+            });
             continue;
           }
         } else {
           report.push(`ng ${command.ref} non-fast-forward`);
+          pendingTraces.push({
+            op: 'push.pushed',
+            surface: 'git',
+            actor,
+            repo: repo.name,
+            branch: branchVal,
+            headSha: command.newOid,
+            status: 409,
+            origin: null,
+            details: { ref: command.ref, before: current, after: command.newOid, force: true, reason: 'non-fast-forward' },
+          });
           continue;
         }
       } else if (protection !== undefined && protection.requiredPullRequestReviews !== null) {
         report.push(`ng ${command.ref} protected branch hook declined: changes must be made through a pull request`);
+        pendingTraces.push({
+          op: 'push.pushed',
+          surface: 'git',
+          actor,
+          repo: repo.name,
+          branch: branchVal,
+          headSha: command.newOid,
+          status: 403,
+          origin: null,
+          details: { ref: command.ref, before: current, after: command.newOid, force: false, reason: 'changes must be made through a pull request' },
+        });
         continue;
       }
     }
+    const force = current !== ZERO_OID && !isFf;
+    const changedPaths = isBranch ? changedPathsForPush(repo, current, command.newOid) : [];
     repo.refs.set(command.ref, command.newOid);
     if (current === ZERO_OID && isBranch) {
       store.recordEvent('create', 'branch', repo.name, {
         ref: branchName,
         sha: command.newOid,
+      });
+      pendingTraces.push({
+        op: 'branch.created',
+        surface: 'git',
+        actor,
+        repo: repo.name,
+        branch: branchName,
+        headSha: command.newOid,
+        status: 201,
+        origin: 'direct',
+        details: { ref: branchName, sha: command.newOid },
       });
     }
     store.recordEvent('push', 'pushed', repo.name, {
@@ -393,8 +545,19 @@ async function receivePack(store: Store, req: IncomingMessage, res: ServerRespon
       before: current,
       after: command.newOid,
     });
+    pendingTraces.push({
+      op: 'push.pushed',
+      surface: 'git',
+      actor,
+      repo: repo.name,
+      branch: branchVal,
+      headSha: command.newOid,
+      status: 200,
+      origin: 'direct',
+      details: { ref: command.ref, before: current, after: command.newOid, force, changed_paths: changedPaths },
+    });
     if (isBranch) {
-      dismissStaleReviewsForBranch(store, repo, branchName, command.newOid);
+      dismissStaleReviewsForBranch(store, repo, branchName, command.newOid, 'git', actor);
     }
     report.push(`ok ${command.ref}`);
   }
@@ -404,6 +567,7 @@ async function receivePack(store: Store, req: IncomingMessage, res: ServerRespon
   const out = useSideband
     ? Buffer.concat([pktLine(Buffer.concat([Buffer.from([1]), inner])), PKT_FLUSH])
     : inner;
+  for (const t of pendingTraces) store.recordTrace(t);
   sendBuffer(res, 200, 'application/x-git-receive-pack-result', out);
 }
 
@@ -413,6 +577,7 @@ export async function routeGit(
   req: IncomingMessage,
   res: ServerResponse,
   url: URL,
+  actor: TraceActor = 'agent',
 ): Promise<boolean> {
   const match = /^\/([^/]+)\/([^/]+)\.git(?:\/(.*))?$/.exec(url.pathname);
   if (match === null) return false;
@@ -426,15 +591,15 @@ export async function routeGit(
   }
   try {
     if (sub === 'info/refs' && (req.method ?? 'GET') === 'GET') {
-      infoRefs(store, req, res, repo, url);
+      infoRefs(store, req, res, repo, url, actor);
       return true;
     }
     if (sub === 'git-upload-pack' && (req.method ?? 'GET') === 'POST') {
-      await uploadPack(req, res, repo);
+      await uploadPack(store, req, res, repo, actor);
       return true;
     }
     if (sub === 'git-receive-pack' && (req.method ?? 'GET') === 'POST') {
-      await receivePack(store, req, res, repo);
+      await receivePack(store, req, res, repo, actor);
       return true;
     }
   } catch {

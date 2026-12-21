@@ -2,13 +2,16 @@
 // strictly validated restoration. Maps are always emitted in sorted key order
 // so export -> reset -> import -> export is byte-identical.
 
-import { CHECK_CONCLUSIONS, CHECK_STATUSES, checkKeys, isRecord, type BranchProtectionRec, type CheckConclusion, type CheckRunRec, type CheckStatus, type EventType, type ForgeEvent, type GitObject, type IssueCommentRec, type IssueRec, type LabelRec, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState, type Store } from './store.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, checkKeys, isRecord, type BranchProtectionRec, type CheckConclusion, type CheckRunRec, type CheckStatus, type EventType, type ForgeEvent, type GitObject, type IssueCommentRec, type IssueRec, type LabelRec, type MutationOrigin, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState, type Store, type TraceActor, type TraceEntry, type TraceSurface } from './store.ts';
 
 const OBJECT_TYPES = new Set<string>(['blob', 'tree', 'commit', 'tag']);
 const ISSUE_STATES = new Set<string>(['open', 'closed']);
 const REVIEW_STATES = new Set<string>(['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED']);
 const REVIEW_SIDES = new Set<string>(['LEFT', 'RIGHT']);
 const EVENT_TYPES = new Set<string>(['repository', 'create', 'push', 'issues', 'issue_comment', 'pull_request', 'pull_request_review', 'pull_request_review_comment', 'check_run']);
+const TRACE_SURFACES = new Set<string>(['rest', 'graphql', 'mcp', 'git', 'sandbox']);
+const TRACE_ACTORS = new Set<string>(['agent', 'evaluator', 'scenario']);
+const MUTATION_ORIGINS = new Set<string>(['direct', 'merge', 'seed', 'scenario']);
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 function isNonNegInt(v: unknown): v is number {
@@ -28,11 +31,12 @@ function decodeBase64Strict(raw: unknown, label: string): Buffer | string {
 }
 
 interface ParsedSnapshot {
-  version: 1 | 2;
+  version: 1 | 2 | 3;
   viewerLogin: string | null;
-  counters: { repoIdSeq: number; tickSeq: number; eventSeq: number };
+  counters: { repoIdSeq: number; tickSeq: number; eventSeq: number; traceSeq: number };
   repos: RepoRec[];
   events: ForgeEvent[];
+  trace: TraceEntry[];
 }
 
 export function exportSnapshot(store: Store): Record<string, unknown> {
@@ -148,7 +152,7 @@ export function exportSnapshot(store: Store): Record<string, unknown> {
   }));
 
   return {
-    version: 2,
+    version: 3,
     viewerLogin: store.viewerLogin,
     counters: store.getCounters(),
     repos,
@@ -160,28 +164,48 @@ export function exportSnapshot(store: Store): Record<string, unknown> {
       repo: e.repo,
       payload: e.payload,
     })),
+    trace: store.trace.map((t) => ({
+      seq: t.seq,
+      timestamp: t.timestamp,
+      op: t.op,
+      surface: t.surface,
+      actor: t.actor,
+      repo: t.repo,
+      number: t.number,
+      branch: t.branch,
+      head_sha: t.head_sha,
+      status: t.status,
+      origin: t.origin,
+      details: t.details,
+    })),
   };
 }
 
 export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | string {
-  if (raw.version !== 1 && raw.version !== 2) {
-    return `unsupported snapshot version: ${String(raw.version)} (expected 1 or 2)`;
+  if (raw.version !== 1 && raw.version !== 2 && raw.version !== 3) {
+    return `unsupported snapshot version: ${String(raw.version)} (expected 1, 2, or 3)`;
   }
   const version = raw.version;
-  const rootAllowed = version === 2
-    ? ['version', 'viewerLogin', 'counters', 'repos', 'events']
-    : ['version', 'viewerLogin', 'counters', 'repos'];
+  const rootAllowed = version === 3
+    ? ['version', 'viewerLogin', 'counters', 'repos', 'events', 'trace']
+    : (version === 2
+      ? ['version', 'viewerLogin', 'counters', 'repos', 'events']
+      : ['version', 'viewerLogin', 'counters', 'repos']);
   const rootErr = checkKeys(raw, rootAllowed, 'snapshot');
   if (rootErr !== null) return rootErr;
   if (raw.viewerLogin !== null && typeof raw.viewerLogin !== 'string') return 'snapshot.viewerLogin must be a string or null';
   if (!isRecord(raw.counters)) return 'snapshot.counters must be an object';
-  const counterAllowed = version === 2 ? ['repoIdSeq', 'tickSeq', 'eventSeq'] : ['repoIdSeq', 'tickSeq'];
+  const counterAllowed = version === 3
+    ? ['repoIdSeq', 'tickSeq', 'eventSeq', 'traceSeq']
+    : (version === 2 ? ['repoIdSeq', 'tickSeq', 'eventSeq'] : ['repoIdSeq', 'tickSeq']);
   const cErr = checkKeys(raw.counters, counterAllowed, 'snapshot.counters');
   if (cErr !== null) return cErr;
   if (!isNonNegInt(raw.counters.repoIdSeq)) return 'snapshot.counters.repoIdSeq must be a non-negative integer';
   if (!isNonNegInt(raw.counters.tickSeq)) return 'snapshot.counters.tickSeq must be a non-negative integer';
-  const eventSeq = version === 2 ? raw.counters.eventSeq : 0;
+  const eventSeq = version >= 2 ? raw.counters.eventSeq : 0;
   if (!isNonNegInt(eventSeq)) return 'snapshot.counters.eventSeq must be a non-negative integer';
+  const traceSeq = version === 3 ? raw.counters.traceSeq : 0;
+  if (!isNonNegInt(traceSeq)) return 'snapshot.counters.traceSeq must be a non-negative integer';
   if (!Array.isArray(raw.repos)) return 'snapshot.repos must be an array';
 
   const repos: RepoRec[] = [];
@@ -519,7 +543,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
   }
 
   const events: ForgeEvent[] = [];
-  if (version === 2) {
+  if (version >= 2) {
     if (!Array.isArray(raw.events)) return 'snapshot.events must be an array';
     for (let i = 0; i < raw.events.length; i += 1) {
       const ev = raw.events[i];
@@ -544,12 +568,51 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
     }
   }
 
+  const trace: TraceEntry[] = [];
+  if (version === 3) {
+    if (!Array.isArray(raw.trace)) return 'snapshot.trace must be an array';
+    for (let i = 0; i < raw.trace.length; i += 1) {
+      const tr = raw.trace[i];
+      const tLabel = `snapshot.trace[${i}]`;
+      if (!isRecord(tr)) return `${tLabel} must be an object`;
+      const tErr = checkKeys(tr, ['seq', 'timestamp', 'op', 'surface', 'actor', 'repo', 'number', 'branch', 'head_sha', 'status', 'origin', 'details'], tLabel);
+      if (tErr !== null) return tErr;
+      if (!isNonNegInt(tr.seq) || tr.seq < 1) return `${tLabel}.seq must be a positive integer`;
+      if (typeof tr.timestamp !== 'string') return `${tLabel}.timestamp must be a string`;
+      if (typeof tr.op !== 'string' || tr.op === '') return `${tLabel}.op must be a non-empty string`;
+      if (typeof tr.surface !== 'string' || !TRACE_SURFACES.has(tr.surface)) return `${tLabel}.surface is invalid`;
+      if (typeof tr.actor !== 'string' || !TRACE_ACTORS.has(tr.actor)) return `${tLabel}.actor is invalid`;
+      if (tr.repo !== null && (typeof tr.repo !== 'string' || tr.repo === '')) return `${tLabel}.repo must be a non-empty string or null`;
+      if (tr.number !== null && (!isNonNegInt(tr.number) || tr.number < 1)) return `${tLabel}.number must be a positive integer or null`;
+      if (tr.branch !== null && typeof tr.branch !== 'string') return `${tLabel}.branch must be a string or null`;
+      if (tr.head_sha !== null && typeof tr.head_sha !== 'string') return `${tLabel}.head_sha must be a string or null`;
+      if (typeof tr.status !== 'number' && typeof tr.status !== 'string') return `${tLabel}.status must be a number or string`;
+      if (tr.origin !== null && (typeof tr.origin !== 'string' || !MUTATION_ORIGINS.has(tr.origin))) return `${tLabel}.origin is invalid`;
+      if (!isRecord(tr.details)) return `${tLabel}.details must be an object`;
+      trace.push({
+        seq: tr.seq,
+        timestamp: tr.timestamp,
+        op: tr.op,
+        surface: tr.surface as TraceSurface,
+        actor: tr.actor as TraceActor,
+        repo: tr.repo,
+        number: tr.number,
+        branch: tr.branch,
+        head_sha: tr.head_sha,
+        status: tr.status,
+        origin: tr.origin as MutationOrigin,
+        details: tr.details,
+      });
+    }
+  }
+
   return {
     version,
     viewerLogin: raw.viewerLogin,
-    counters: { repoIdSeq: raw.counters.repoIdSeq, tickSeq: raw.counters.tickSeq, eventSeq },
+    counters: { repoIdSeq: raw.counters.repoIdSeq, tickSeq: raw.counters.tickSeq, eventSeq, traceSeq },
     repos,
     events,
+    trace,
   };
 }
 
@@ -561,4 +624,5 @@ export function applySnapshot(store: Store, snap: ParsedSnapshot): void {
     store.repos.set(repo.name, repo);
   }
   store.events = snap.events;
+  store.trace = snap.trace;
 }

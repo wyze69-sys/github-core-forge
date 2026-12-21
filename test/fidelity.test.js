@@ -70,6 +70,13 @@ async function createBranch(base, name, sha) {
   assert.equal(res.status, 201);
 }
 
+function stripTrace(snapText) {
+  const obj = JSON.parse(snapText);
+  delete obj.trace;
+  if (obj.counters) delete obj.counters.traceSeq;
+  return JSON.stringify(obj);
+}
+
 describe('fidelity fixes and sweep', () => {
   let server;
 
@@ -467,7 +474,9 @@ describe('fidelity fixes and sweep', () => {
       });
       assert.equal(confRes.status, 405);
       const snapAfter = await (await fetch(`${url}/__sandbox/snapshot`)).text();
-      assert.equal(snapAfter, snapBefore);
+      assert.equal(stripTrace(snapAfter), stripTrace(snapBefore));
+      const tr = (await (await fetch(`${url}/__sandbox/trace?type=pull_request.merged`)).json()).trace;
+      assert.equal(tr.at(-1).status, 405);
     }
 
     // --- Squash merge (explicit via REST, MCP, GraphQL) ---
@@ -644,7 +653,9 @@ describe('fidelity fixes and sweep', () => {
     });
     assert.equal(rconfRes.status, 405);
     const snapAfter = await (await fetch(`${url}/__sandbox/snapshot`)).text();
-    assert.equal(snapAfter, snapBefore);
+    assert.equal(stripTrace(snapAfter), stripTrace(snapBefore));
+    const tr = (await (await fetch(`${url}/__sandbox/trace?type=pull_request.merged`)).json()).trace;
+    assert.equal(tr.at(-1).status, 405);
   });
 
   it('computes full PR mergeable_state values and precedence across REST and GraphQL', async () => {
@@ -1147,7 +1158,9 @@ describe('fidelity fixes and sweep', () => {
     });
     assert.equal(blockedMerge.status, 405);
     assert.match((await blockedMerge.json()).message, /draft/i);
-    assert.equal(await (await fetch(`${url}/__sandbox/snapshot`)).text(), snapBefore);
+    assert.equal(stripTrace(await (await fetch(`${url}/__sandbox/snapshot`)).text()), stripTrace(snapBefore));
+    const tr = (await (await fetch(`${url}/__sandbox/trace?type=pull_request.merged`)).json()).trace;
+    assert.equal(tr.at(-1).status, 405);
 
     // REST PATCH does not clear draft (mirrors GitHub).
     const patched = await (await fetch(`${base}/pulls/${pr.number}`, {

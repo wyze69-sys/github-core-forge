@@ -5,7 +5,7 @@
 // clients feature-detect, Relay node(id:) reads, and operation batching.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { nodeId, type IssueRec, type PullRec, type PullReviewRec, type RepoRec, type Store } from './store.ts';
+import { nodeId, type IssueRec, type PullRec, type PullReviewRec, type RepoRec, type Store, type TraceActor, type TraceInput } from './store.ts';
 import { computePullFileDiffs, performPullMerge, pullMergeable, pullMergeableState, pullReviewDecision, readBody, sendJson, setPullDraftState, submitPullReview, type MergeMethod } from './rest.ts';
 
 // ---------------------------------------------------------------- lexer
@@ -349,6 +349,8 @@ const UNKNOWN_FIELD = Symbol('unknown-field');
 
 interface Ctx {
   store: Store;
+  actor: TraceActor;
+  pendingTraces: TraceInput[];
   vars: Record<string, unknown>;
   fragments: Map<string, SelectionNode[]>;
   errors: { message: string; path: (string | number)[] }[];
@@ -732,10 +734,17 @@ function resolveField(ctx: Ctx, typeName: string, source: GObj | null, field: st
         }
         if (decoded.kind === 'Issue') {
           const found = findIssueByGlobalId(store, String(args.id ?? ''));
+          if (found !== null) {
+            ctx.pendingTraces.push({ op: 'issue.read', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.issue.number, status: 200 });
+          }
           return found === null ? null : issueGObj(found.repo, found.issue);
         }
         if (decoded.kind === 'PullRequest') {
           const found = findPullByGlobalId(store, String(args.id ?? ''));
+          if (found !== null) {
+            const headSha = found.repo.refs.get(`refs/heads/${found.pull.headRef}`) ?? found.pull.headSha;
+            ctx.pendingTraces.push({ op: 'pull_request.read', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.headRef, headSha, status: 200 });
+          }
           return found === null ? null : pullGObj(found.repo, found.pull);
         }
         return null;
@@ -777,6 +786,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
       };
       repo.issues.set(issue.number, issue);
       store.recordEvent('issues', 'opened', repo.name, { number: issue.number, title: issue.title });
+      ctx.pendingTraces.push({ op: 'issue.opened', surface: 'graphql', actor: ctx.actor, repo: repo.name, number: issue.number, status: 201, origin: 'direct', details: { title: issue.title } });
       return new GObj('CreateIssuePayload', { issue: issueGObj(repo, issue) });
     }
     case 'closeIssue': {
@@ -786,6 +796,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         found.issue.state = 'closed';
         found.issue.updatedSeq = store.nextTick();
         store.recordEvent('issues', 'closed', found.repo.name, { number: found.issue.number, title: found.issue.title });
+        ctx.pendingTraces.push({ op: 'issue.closed', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.issue.number, status: 200, origin: 'direct' });
       }
       return new GObj('CloseIssuePayload', { issue: issueGObj(found.repo, found.issue) });
     }
@@ -823,29 +834,47 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         labels: [], seq: pull.seq, updatedSeq: tick, isPull: true, comments: [],
       });
       store.recordEvent('pull_request', 'opened', repo.name, { number: pull.number, head: headRef, base: baseRef });
+      ctx.pendingTraces.push({ op: 'pull_request.opened', surface: 'graphql', actor: ctx.actor, repo: repo.name, number: pull.number, branch: headRef, headSha, status: 201, origin: 'direct', details: { base: baseRef, draft: pull.draft } });
       return new GObj('CreatePullRequestPayload', { pullRequest: pullGObj(repo, pull) });
     }
     case 'mergePullRequest': {
       const found = findPullByGlobalId(store, String(input.pullRequestId ?? ''));
       if (found === null) throw new FieldError('pull request not found for mergePullRequest');
+      const headTipBefore = found.repo.refs.get(`refs/heads/${found.pull.headRef}`) ?? found.pull.headSha;
+      const baseTipBefore = found.repo.refs.get(`refs/heads/${found.pull.baseRef}`) ?? found.pull.baseSha;
       const rawMethod = input.mergeMethod;
       let method: MergeMethod = 'merge';
       if (rawMethod !== undefined && rawMethod !== null) {
         if (rawMethod === 'MERGE') method = 'merge';
         else if (rawMethod === 'SQUASH') method = 'squash';
         else if (rawMethod === 'REBASE') method = 'rebase';
-        else throw new FieldError('Invalid mergeMethod: expected MERGE, SQUASH, or REBASE');
+        else {
+          ctx.pendingTraces.push({ op: 'pull_request.merged', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.baseRef, headSha: headTipBefore, status: 422, details: { reason: 'invalid mergeMethod' } });
+          throw new FieldError('Invalid mergeMethod: expected MERGE, SQUASH, or REBASE');
+        }
       }
       const expectedHeadOid = typeof input.expectedHeadOid === 'string' && input.expectedHeadOid !== '' ? input.expectedHeadOid : undefined;
       const commitTitle = typeof input.commitHeadline === 'string' ? input.commitHeadline : undefined;
       const commitMessage = typeof input.commitBody === 'string' ? input.commitBody : undefined;
       const result = performPullMerge(store, found.repo, found.pull, { method, expectedHeadSha: expectedHeadOid, commitTitle, commitMessage });
       if (result.status === 'head-mismatch') {
+        ctx.pendingTraces.push({ op: 'pull_request.merged', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.baseRef, headSha: headTipBefore, status: 409, details: { reason: result.status, expected_head_sha: expectedHeadOid ?? null } });
         throw new FieldError(`Head branch was modified (expected ${expectedHeadOid}, actual ${result.actualSha})`);
       }
-      if (result.status === 'draft') throw new FieldError('Pull Request is still a draft');
-      if (result.status === 'blocked') throw new FieldError(`Pull Request is not mergeable: ${result.reason}`);
-      if (result.status !== 'merged') throw new FieldError(`pull request could not be merged: ${result.status}`);
+      if (result.status === 'draft') {
+        ctx.pendingTraces.push({ op: 'pull_request.merged', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.baseRef, headSha: headTipBefore, status: 405, details: { reason: result.status, expected_head_sha: expectedHeadOid ?? null } });
+        throw new FieldError('Pull Request is still a draft');
+      }
+      if (result.status === 'blocked') {
+        ctx.pendingTraces.push({ op: 'pull_request.merged', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.baseRef, headSha: headTipBefore, status: 405, details: { reason: result.reason, expected_head_sha: expectedHeadOid ?? null } });
+        throw new FieldError(`Pull Request is not mergeable: ${result.reason}`);
+      }
+      if (result.status !== 'merged') {
+        ctx.pendingTraces.push({ op: 'pull_request.merged', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.baseRef, headSha: headTipBefore, status: 405, details: { reason: result.status, expected_head_sha: expectedHeadOid ?? null } });
+        throw new FieldError(`pull request could not be merged: ${result.status}`);
+      }
+      ctx.pendingTraces.push({ op: 'push.pushed', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.baseRef, headSha: result.sha, status: 200, origin: 'merge', details: { ref: `refs/heads/${found.pull.baseRef}`, before: baseTipBefore, after: result.sha, force: false, pull_number: found.pull.number } });
+      ctx.pendingTraces.push({ op: 'pull_request.merged', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.baseRef, headSha: headTipBefore, status: 200, origin: 'merge', details: { head_ref: found.pull.headRef, base_ref: found.pull.baseRef, merge_sha: result.sha, merge_method: method, expected_head_sha: expectedHeadOid ?? null } });
       return new GObj('MergePullRequestPayload', { pullRequest: pullGObj(found.repo, found.pull) });
     }
     case 'markPullRequestReadyForReview': {
@@ -853,6 +882,8 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
       if (found === null) throw new FieldError('pull request not found for markPullRequestReadyForReview');
       const out = setPullDraftState(store, found.repo, found.pull, false);
       if ('error' in out) throw new FieldError(out.error);
+      const headSha = found.repo.refs.get(`refs/heads/${found.pull.headRef}`) ?? found.pull.headSha;
+      ctx.pendingTraces.push({ op: 'pull_request.ready_for_review', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.headRef, headSha, status: 200, origin: 'direct' });
       return new GObj('MarkPullRequestReadyForReviewPayload', { pullRequest: pullGObj(found.repo, found.pull) });
     }
     case 'convertPullRequestToDraft': {
@@ -860,6 +891,8 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
       if (found === null) throw new FieldError('pull request not found for convertPullRequestToDraft');
       const out = setPullDraftState(store, found.repo, found.pull, true);
       if ('error' in out) throw new FieldError(out.error);
+      const headSha = found.repo.refs.get(`refs/heads/${found.pull.headRef}`) ?? found.pull.headSha;
+      ctx.pendingTraces.push({ op: 'pull_request.converted_to_draft', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.headRef, headSha, status: 200, origin: 'direct' });
       return new GObj('ConvertPullRequestToDraftPayload', { pullRequest: pullGObj(found.repo, found.pull) });
     }
     case 'addPullRequestReview': {
@@ -872,6 +905,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         author: input.author,
       });
       if ('error' in out) throw new FieldError(out.error);
+      ctx.pendingTraces.push({ op: 'review.submitted', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.headRef, headSha: out.review.commitId, status: 200, origin: 'direct', details: { id: out.review.id, state: out.review.state, author: out.review.author } });
       return new GObj('AddPullRequestReviewPayload', {
         pullRequestReview: new GObj('PullRequestReview', { repo: found.repo, review: out.review }),
       });
@@ -900,6 +934,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         if (linkedPull !== undefined) linkedPull.updatedSeq = tick;
       }
       store.recordEvent('issue_comment', 'created', found.repo.name, { id: comment.id, issue_number: found.issue.number });
+      ctx.pendingTraces.push({ op: 'comment.created', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.issue.number, status: 201, origin: 'direct', details: { id: comment.id } });
       const node = new GObj('IssueComment', { repo: found.repo, issue: found.issue, comment });
       return new GObj('AddCommentPayload', {
         commentEdge: new GObj('CommentEdge', { node, cursor: cursorOf(comment.seq) }),
@@ -938,6 +973,9 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
         case 'updatedAt': return store.peekIso();
         case 'issue': {
           const rec = repo.issues.get(Number(args.number ?? 0));
+          if (rec !== undefined && !rec.isPull) {
+            ctx.pendingTraces.push({ op: 'issue.read', surface: 'graphql', actor: ctx.actor, repo: repo.name, number: rec.number, status: 200 });
+          }
           return rec === undefined || rec.isPull ? null : issueGObj(repo, rec);
         }
         case 'issues': {
@@ -950,10 +988,15 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
           const order = parseOrderBy(args.orderBy);
           sortByOrder(items, order, (i) => i.comments.length);
           const connection = paginate(items.map((issue) => issueGObj(repo, issue)), (item) => (item.data.issue as IssueRec).seq, args);
+          ctx.pendingTraces.push({ op: 'issue.list', surface: 'graphql', actor: ctx.actor, repo: repo.name, status: 200, details: { count: items.length } });
           return connectionGObj('IssueConnection', connection);
         }
         case 'pullRequest': {
           const pull = repo.pulls.get(Number(args.number ?? 0));
+          if (pull !== undefined) {
+            const headSha = repo.refs.get(`refs/heads/${pull.headRef}`) ?? pull.headSha;
+            ctx.pendingTraces.push({ op: 'pull_request.read', surface: 'graphql', actor: ctx.actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha, status: 200 });
+          }
           return pull === undefined ? null : pullGObj(repo, pull);
         }
         case 'pullRequests': {
@@ -966,6 +1009,17 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
           const order = parseOrderBy(args.orderBy);
           sortByOrder(items, order, (p) => repo.issues.get(p.number)?.comments.length ?? 0);
           const connection = paginate(items.map((pull) => pullGObj(repo, pull)), (item) => (item.data.pull as PullRec).seq, args);
+          ctx.pendingTraces.push({
+            op: 'pull_request.list',
+            surface: 'graphql',
+            actor: ctx.actor,
+            repo: repo.name,
+            status: 200,
+            details: {
+              count: items.length,
+              pulls: items.map((p) => ({ number: p.number, head_sha: repo.refs.get(`refs/heads/${p.headRef}`) ?? p.headSha })),
+            },
+          });
           return connectionGObj('PullRequestConnection', connection);
         }
       }
@@ -1022,6 +1076,7 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
             .sort((a, b) => a.id - b.id)
             .map((review) => new GObj('PullRequestReview', { repo, review }));
           const connection = paginate(items, (item) => (item.data.review as PullReviewRec).seq, args);
+          ctx.pendingTraces.push({ op: 'review.read', surface: 'graphql', actor: ctx.actor, repo: repo.name, number: pull.number, branch: pull.headRef, status: 200, details: { count: items.length } });
           return connectionGObj('PullRequestReviewConnection', connection);
         }
         case 'headRefName': return pull.headRef;
@@ -1255,7 +1310,7 @@ interface OperationResult {
   errors?: { message: string; path?: (string | number)[] }[];
 }
 
-function executeOperation(store: Store, operation: unknown): OperationResult {
+function executeOperation(store: Store, operation: unknown, actor: TraceActor): OperationResult {
   if (operation === null || typeof operation !== 'object') {
     return { data: null, errors: [{ message: 'operation must be an object' }] };
   }
@@ -1277,16 +1332,17 @@ function executeOperation(store: Store, operation: unknown): OperationResult {
     ? (operations.find((op) => op.name === body.operationName) ?? operations[0])
     : operations[0];
   if (chosen === undefined) return { data: null, errors: [{ message: 'no operation in document' }] };
-  const ctx: Ctx = { store, vars, fragments, errors: [] };
+  const ctx: Ctx = { store, actor, pendingTraces: [], vars, fragments, errors: [] };
   const rootType = chosen.type === 'mutation' ? 'Mutation' : 'Query';
   const data = executeSelectionSet(ctx, rootType, null, chosen.selectionSet, []);
   const result: OperationResult = { data };
   if (ctx.errors.length > 0) result.errors = ctx.errors;
+  for (const t of ctx.pendingTraces) store.recordTrace(t);
   return result;
 }
 
 /** POST /api/graphql — one operation, or an array of them answered in order. */
-export async function routeGraphql(store: Store, req: IncomingMessage, res: ServerResponse): Promise<void> {
+export async function routeGraphql(store: Store, req: IncomingMessage, res: ServerResponse, actor: TraceActor = 'agent'): Promise<void> {
   const raw = await readBody(req);
   let parsed: unknown;
   try {
@@ -1296,8 +1352,8 @@ export async function routeGraphql(store: Store, req: IncomingMessage, res: Serv
     return;
   }
   if (Array.isArray(parsed)) {
-    sendJson(res, 200, parsed.map((operation) => executeOperation(store, operation)));
+    sendJson(res, 200, parsed.map((operation) => executeOperation(store, operation, actor)));
     return;
   }
-  sendJson(res, 200, executeOperation(store, parsed));
+  sendJson(res, 200, executeOperation(store, parsed, actor));
 }

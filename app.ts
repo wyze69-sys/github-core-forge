@@ -3,7 +3,7 @@
 // the request surface.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { PACKAGE_VERSION, Store, checkKeys, isRecord, type BranchProtectionRec } from './store.ts';
+import { PACKAGE_VERSION, Store, checkKeys, isRecord, type BranchProtectionRec, type TraceActor } from './store.ts';
 import { routeRest, sendJson, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, parseBranchProtectionPayload, resetRequestSeq, JSON_TYPE } from './rest.ts';
 import { branchRef, commitTree, emptyTreeSha, setBlobAtPath, tipTree, writeObject } from './git.ts';
 import { routeMcp } from './mcp.ts';
@@ -96,7 +96,22 @@ function parseSeed(raw: Record<string, unknown>): SeedRepo[] | string {
 }
 
 function commitSeedFiles(store: Store, repo: NonNullable<ReturnType<Store['createRepo']>>, branch: string, files: SeedFile[]): void {
+  const created = !repo.refs.has(branchRef(branch));
   ensureBranch(store, repo, branch);
+  const seededTip = repo.refs.get(branchRef(branch));
+  if (created && seededTip !== undefined) {
+    store.recordTrace({
+      op: 'branch.created',
+      surface: 'sandbox',
+      actor: 'evaluator',
+      repo: repo.name,
+      branch,
+      headSha: seededTip,
+      status: 201,
+      origin: 'seed',
+      details: { ref: branch, sha: seededTip },
+    });
+  }
   for (const file of files) {
     const before = repo.refs.get(branchRef(branch)) ?? '0'.repeat(40);
     const treeSha = tipTree(repo, branchRef(branch)) ?? emptyTreeSha(repo);
@@ -104,6 +119,17 @@ function commitSeedFiles(store: Store, repo: NonNullable<ReturnType<Store['creat
     const newTree = setBlobAtPath(repo, treeSha, file.path, blobSha);
     const commitSha = commitTree(repo, branch, newTree, `seed: ${file.path}`, forgeAuthor(store));
     store.recordEvent('push', 'pushed', repo.name, { ref: branchRef(branch), before, after: commitSha });
+    store.recordTrace({
+      op: 'push.pushed',
+      surface: 'sandbox',
+      actor: 'evaluator',
+      repo: repo.name,
+      branch,
+      headSha: commitSha,
+      status: 200,
+      origin: 'seed',
+      details: { ref: branchRef(branch), before, after: commitSha, path: file.path, force: false, changed_paths: [file.path] },
+    });
   }
 }
 
@@ -114,6 +140,15 @@ function applySeed(store: Store, repos: SeedRepo[]): Record<string, unknown> {
   for (const spec of repos) {
     const repo = store.createRepo(spec.name, spec.description, false);
     if (repo === null) throw new Error(`duplicate repository name "${spec.name}"`);
+    store.recordTrace({
+      op: 'repository.created',
+      surface: 'sandbox',
+      actor: 'evaluator',
+      repo: repo.name,
+      status: 201,
+      origin: 'seed',
+      details: { id: repo.id, name: repo.name, default_branch: repo.defaultBranch },
+    });
     commitSeedFiles(store, repo, repo.defaultBranch, spec.files);
     for (const branch of spec.branches) {
       commitSeedFiles(store, repo, branch.name, branch.files);
@@ -126,6 +161,16 @@ function applySeed(store: Store, repos: SeedRepo[]): Record<string, unknown> {
         number, title: iss.title, body: iss.body, state: 'open', labels: [], seq: number, updatedSeq: store.nextTick(), isPull: false, comments: [],
       });
       store.recordEvent('issues', 'opened', repo.name, { number, title: iss.title });
+      store.recordTrace({
+        op: 'issue.opened',
+        surface: 'sandbox',
+        actor: 'evaluator',
+        repo: repo.name,
+        number,
+        status: 201,
+        origin: 'seed',
+        details: { title: iss.title },
+      });
       issueNumbers.push(number);
     }
     for (const protection of spec.protections) {
@@ -233,6 +278,10 @@ async function handle(
     }
   }
 
+  const actor: TraceActor = isSandbox
+    ? 'evaluator'
+    : (evaluatorToken !== '' && authHeader === `Bearer ${evaluatorToken}` ? 'evaluator' : 'agent');
+
   // Sandbox control endpoints (outside GitHub API surface).
   if (method === 'POST' && path === '/__sandbox/reset') {
     store.reset();
@@ -270,6 +319,22 @@ async function handle(
     }
     const typeParam = url.searchParams.get('type') ?? undefined;
     sendJson(res, 200, { events: store.getEvents({ since, type: typeParam }) });
+    return;
+  }
+
+  if (method === 'GET' && path === '/__sandbox/trace') {
+    const sinceParam = url.searchParams.get('since');
+    let since: number | undefined;
+    if (sinceParam !== null && sinceParam !== '') {
+      const parsed = Number(sinceParam);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        badRequest(res, 'query parameter "since" must be a non-negative integer');
+        return;
+      }
+      since = parsed;
+    }
+    const typeParam = url.searchParams.get('type') ?? undefined;
+    sendJson(res, 200, { trace: store.getTrace({ since, type: typeParam }) });
     return;
   }
 
@@ -324,23 +389,23 @@ async function handle(
 
   if (path === '/api/v3' || path.startsWith('/api/v3/')) {
     const parts = path.slice('/api/v3'.length).split('/').filter((p) => p !== '');
-    if (await routeRest(store, req, res, url, parts)) return;
+    if (await routeRest(store, req, res, url, parts, actor)) return;
     notFound(res);
     return;
   }
 
   // The MCP endpoint: JSON-RPC over streamable HTTP.
   if (method === 'POST' && path === '/mcp') {
-    await routeMcp(store, req, res);
+    await routeMcp(store, req, res, actor);
     return;
   }
 
   // Git smart HTTP at /{owner}/{repo}.git/...
-  if (await routeGit(store, req, res, url)) return;
+  if (await routeGit(store, req, res, url, actor)) return;
 
   // GraphQL at /api/graphql (POST only).
   if (url.pathname === '/api/graphql' && (req.method ?? 'GET') === 'POST') {
-    await routeGraphql(store, req, res);
+    await routeGraphql(store, req, res, actor);
     return;
   }
 

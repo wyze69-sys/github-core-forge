@@ -527,11 +527,12 @@ describe('standalone server', () => {
 
     const exp1 = await (await fetch(`${server.baseUrl}/__sandbox/snapshot`)).text();
     const snap1 = JSON.parse(exp1);
-    assert.equal(snap1.version, 2);
+    assert.equal(snap1.version, 3);
     assert.equal(snap1.repos.length, 1);
     assert.equal(snap1.repos[0].pulls.length, 1);
     assert.equal(snap1.repos[0].checkRuns.length, 1);
     assert.ok(Array.isArray(snap1.events) && snap1.events.length > 0);
+    assert.ok(Array.isArray(snap1.trace) && snap1.trace.length > 0);
 
     await fetch(`${server.baseUrl}/__sandbox/reset`, { method: 'POST' });
     const emptyRepos = await (await fetch(`${server.baseUrl}/api/v3/user/repos`)).json();

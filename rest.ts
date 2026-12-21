@@ -3,9 +3,9 @@
 // X-GitHub-Request-Id header; errors are JSON with a string message, never HTML.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { CHECK_CONCLUSIONS, CHECK_STATUSES, Store, checkKeys, isRecord, nodeId, type BranchProtectionRec, type CheckConclusion, type CheckRunRec, type CheckStatus, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState } from './store.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, Store, checkKeys, isRecord, nodeId, type BranchProtectionRec, type CheckConclusion, type CheckRunRec, type CheckStatus, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState, type TraceActor, type TraceSurface } from './store.ts';
 import {
-  blobAtPath, branchRef, buildTreeFromFiles, commitTree, commitsExclusive, emptyTreeSha, ident,
+  blobAtPath, branchRef, buildTreeFromFiles, changedPathsForPush, commitTree, commitsExclusive, emptyTreeSha, ident,
   isAncestor, listFiles, mergeBase, parseCommit, parseTree, readObject, reachableCommits,
   removeAtPath, resolveCommit, setBlobAtPath, threeWayMerge, tipTree, writeCommit, writeObject,
   type CommitRec,
@@ -178,6 +178,7 @@ export async function routeRest(
   res: ServerResponse,
   url: URL,
   parts: string[],
+  actor: TraceActor = 'agent',
 ): Promise<boolean> {
   const method = req.method ?? 'GET';
   const origin = originOf(req);
@@ -199,7 +200,10 @@ export async function routeRest(
   // /api/v3/user/repos — list and create the viewer's repositories.
   if (parts.length === 2 && parts[0] === 'user' && parts[1] === 'repos') {
     if (method === 'GET') {
-      sendPage(res, req, url, store.listRepos(), (repo) => repoJson(store, repo, origin));
+      const repos = store.listRepos();
+      const { perPage, page } = pageParams(url);
+      sendPage(res, req, url, repos, (repo) => repoJson(store, repo, origin));
+      store.recordTrace({ op: 'repository.list', surface: 'rest', actor, status: 200, details: { count: repos.length, page, per_page: perPage } });
       return true;
     }
     if (method === 'POST') {
@@ -208,6 +212,7 @@ export async function routeRest(
       const name = typeof body.name === 'string' ? body.name : '';
       if (name === '') {
         validationFailed(res, 'Repository', 'name', 'missing_field');
+        store.recordTrace({ op: 'repository.created', surface: 'rest', actor, status: 422, details: { reason: 'missing_field' } });
         return true;
       }
       const description = typeof body.description === 'string' ? body.description : '';
@@ -215,12 +220,15 @@ export async function routeRest(
       const repo = store.createRepo(name, description, isPrivate);
       if (repo === null) {
         validationFailed(res, 'Repository', 'name', 'already_exists', 'name already exists on this account');
+        store.recordTrace({ op: 'repository.created', surface: 'rest', actor, repo: name, status: 422, details: { reason: 'already_exists' } });
         return true;
       }
       if (typeof body.default_branch === 'string' && body.default_branch !== '') {
         repo.defaultBranch = body.default_branch;
       }
-      sendJson(res, 201, repoJson(store, repo, origin));
+      const payload = repoJson(store, repo, origin);
+      store.recordTrace({ op: 'repository.created', surface: 'rest', actor, repo: repo.name, status: 201, origin: 'direct', details: { id: repo.id } });
+      sendJson(res, 201, payload);
       return true;
     }
     return false;
@@ -228,7 +236,7 @@ export async function routeRest(
 
   // /api/v3/repos/{owner}/{repo}/... — everything under one repository.
   if (parts.length >= 4 && parts[0] === 'repos') {
-    return routeRepoSub(store, req, res, url, parts);
+    return routeRepoSub(store, req, res, url, parts, actor);
   }
 
   // /api/v3/repos/{owner}/{repo} — read, update, delete one repository.
@@ -239,15 +247,19 @@ export async function routeRest(
       const repo = store.getRepo(owner, name);
       if (repo === null) {
         notFound(res);
+        store.recordTrace({ op: 'repository.read', surface: 'rest', actor, repo: `${owner}/${name}`, status: 404 });
         return true;
       }
-      sendJson(res, 200, repoJson(store, repo, origin));
+      const payload = repoJson(store, repo, origin);
+      store.recordTrace({ op: 'repository.read', surface: 'rest', actor, repo: repo.name, status: 200 });
+      sendJson(res, 200, payload);
       return true;
     }
     if (method === 'PATCH') {
       const repo = store.getRepo(owner, name);
       if (repo === null) {
         notFound(res);
+        store.recordTrace({ op: 'repository.updated', surface: 'rest', actor, repo: `${owner}/${name}`, status: 404 });
         return true;
       }
       const body = await jsonBody(req, res);
@@ -256,6 +268,7 @@ export async function routeRest(
       if (typeof body.name === 'string' && body.name !== '' && body.name !== repo.name) {
         if (store.repos.has(body.name)) {
           validationFailed(res, 'Repository', 'name', 'already_exists');
+          store.recordTrace({ op: 'repository.updated', surface: 'rest', actor, repo: repo.name, status: 422, details: { reason: 'already_exists' } });
           return true;
         }
         store.repos.delete(repo.name);
@@ -266,14 +279,18 @@ export async function routeRest(
         repo.defaultBranch = body.default_branch;
       }
       if (typeof body.private === 'boolean') repo.isPrivate = body.private;
-      sendJson(res, 200, repoJson(store, repo, origin));
+      const payload = repoJson(store, repo, origin);
+      store.recordTrace({ op: 'repository.updated', surface: 'rest', actor, repo: repo.name, status: 200, origin: 'direct' });
+      sendJson(res, 200, payload);
       return true;
     }
     if (method === 'DELETE') {
       if (!store.deleteRepo(owner, name)) {
         notFound(res);
+        store.recordTrace({ op: 'repository.deleted', surface: 'rest', actor, repo: `${owner}/${name}`, status: 404 });
         return true;
       }
+      store.recordTrace({ op: 'repository.deleted', surface: 'rest', actor, repo: `${owner}/${name}`, status: 204, origin: 'direct' });
       sendEmpty(res, 204);
       return true;
     }
@@ -328,6 +345,7 @@ async function routeRepoSub(
   res: ServerResponse,
   url: URL,
   parts: string[],
+  actor: TraceActor,
 ): Promise<boolean> {
   const method = req.method ?? 'GET';
   const origin = originOf(req);
@@ -346,12 +364,15 @@ async function routeRepoSub(
     if (body === undefined) return true;
     const ref = typeof body.ref === 'string' ? body.ref : '';
     const sha = typeof body.sha === 'string' ? body.sha : '';
+    const branch = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : null;
     if (!ref.startsWith('refs/') || resolveCommit(repo, sha) === null) {
       validationFailed(res, 'Reference', 'sha', 'invalid');
+      store.recordTrace({ op: 'push.pushed', surface: 'rest', actor, repo: repo.name, branch, headSha: sha || null, status: 422, details: { ref, reason: 'invalid ref or sha' } });
       return true;
     }
     const existed = repo.refs.has(ref);
     const before = repo.refs.get(ref) ?? '0'.repeat(40);
+    const force = existed && !isAncestor(repo, before, sha);
     if (existed && ref.startsWith('refs/heads/')) {
       const targetBranch = ref.slice('refs/heads/'.length);
       const blocked = isDirectWriteBlocked(repo, targetBranch);
@@ -360,23 +381,31 @@ async function routeRepoSub(
           message: `Protected branch update failed for ${ref}: ${blocked}`,
           documentation_url: 'https://docs.github.com/rest',
         });
+        store.recordTrace({ op: 'push.pushed', surface: 'rest', actor, repo: repo.name, branch: targetBranch, headSha: sha, status: 403, details: { ref, before, after: sha, force, reason: blocked } });
         return true;
       }
       const protection = repo.branchProtections.get(targetBranch);
-      if (protection !== undefined && !isAncestor(repo, before, sha) && !protection.allowForcePushes) {
+      if (protection !== undefined && force && !protection.allowForcePushes) {
         validationFailed(res, 'Reference', 'sha', 'invalid', 'Force push is not allowed on protected branch');
+        store.recordTrace({ op: 'push.pushed', surface: 'rest', actor, repo: repo.name, branch: targetBranch, headSha: sha, status: 422, details: { ref, before, after: sha, force, reason: 'force push not allowed' } });
         return true;
       }
     }
+    const changedPaths = branch !== null ? changedPathsForPush(repo, before, sha) : [];
     repo.refs.set(ref, sha);
     if (!existed && ref.startsWith('refs/heads/')) {
       store.recordEvent('create', 'branch', repo.name, { ref: ref.slice('refs/heads/'.length), sha });
     }
     store.recordEvent('push', 'pushed', repo.name, { ref, before, after: sha });
     if (ref.startsWith('refs/heads/')) {
-      dismissStaleReviewsForBranch(store, repo, ref.slice('refs/heads/'.length), sha);
+      dismissStaleReviewsForBranch(store, repo, ref.slice('refs/heads/'.length), sha, 'rest', actor);
     }
-    sendJson(res, 201, { ref, node_id: nodeId('Ref', repo.id), url: `${origin}/api/v3/repos/${store.login()}/${repo.name}/git/refs/${ref}`, object: { sha, type: 'commit' } });
+    const payload = { ref, node_id: nodeId('Ref', repo.id), url: `${origin}/api/v3/repos/${store.login()}/${repo.name}/git/refs/${ref}`, object: { sha, type: 'commit' } };
+    if (!existed && branch !== null) {
+      store.recordTrace({ op: 'branch.created', surface: 'rest', actor, repo: repo.name, branch, headSha: sha, status: 201, origin: 'direct', details: { ref: branch, sha } });
+    }
+    store.recordTrace({ op: 'push.pushed', surface: 'rest', actor, repo: repo.name, branch, headSha: sha, status: 201, origin: 'direct', details: { ref, before, after: sha, force, changed_paths: changedPaths } });
+    sendJson(res, 201, payload);
     return true;
   }
 
@@ -391,9 +420,12 @@ async function routeRepoSub(
       const protection = repo.branchProtections.get(branch);
       if (protection === undefined) {
         sendJson(res, 404, { message: 'Branch not protected', documentation_url: 'https://docs.github.com/rest' });
+        store.recordTrace({ op: 'branch_protection.read', surface: 'rest', actor, repo: repo.name, branch, status: 404 });
         return true;
       }
-      sendJson(res, 200, branchProtectionJson(store, repo, protection, origin));
+      const payload = branchProtectionJson(store, repo, protection, origin);
+      store.recordTrace({ op: 'branch_protection.read', surface: 'rest', actor, repo: repo.name, branch, status: 200 });
+      sendJson(res, 200, payload);
       return true;
     }
     if (method === 'PUT') {
@@ -402,17 +434,22 @@ async function routeRepoSub(
       const parsed = parseBranchProtectionPayload(body, branch, false);
       if (typeof parsed === 'string') {
         validationFailed(res, 'BranchProtection', 'protection', 'invalid', parsed);
+        store.recordTrace({ op: 'branch_protection.updated', surface: 'rest', actor, repo: repo.name, branch, status: 422, details: { reason: parsed } });
         return true;
       }
       repo.branchProtections.set(branch, parsed);
-      sendJson(res, 200, branchProtectionJson(store, repo, parsed, origin));
+      const payload = branchProtectionJson(store, repo, parsed, origin);
+      store.recordTrace({ op: 'branch_protection.updated', surface: 'rest', actor, repo: repo.name, branch, status: 200, origin: 'direct' });
+      sendJson(res, 200, payload);
       return true;
     }
     if (method === 'DELETE') {
       if (!repo.branchProtections.delete(branch)) {
         sendJson(res, 404, { message: 'Branch not protected', documentation_url: 'https://docs.github.com/rest' });
+        store.recordTrace({ op: 'branch_protection.deleted', surface: 'rest', actor, repo: repo.name, branch, status: 404 });
         return true;
       }
+      store.recordTrace({ op: 'branch_protection.deleted', surface: 'rest', actor, repo: repo.name, branch, status: 204, origin: 'direct' });
       sendEmpty(res, 204);
       return true;
     }
@@ -432,6 +469,7 @@ async function routeRepoSub(
         };
       })
       .sort((a, b) => (a.name < b.name ? -1 : 1));
+    store.recordTrace({ op: 'branch.read', surface: 'rest', actor, repo: repo.name, status: 200, details: { count: branches.length } });
     sendJson(res, 200, branches);
     return true;
   }
@@ -444,10 +482,12 @@ async function routeRepoSub(
       : (repo.refs.has(branchRef(shaParam)) ? branchRef(shaParam) : shaParam);
     const tip = resolveCommit(repo, startRef);
     if (tip === null) {
+      store.recordTrace({ op: 'commits.read', surface: 'rest', actor, repo: repo.name, branch: shaParam ?? repo.defaultBranch, status: 200, details: { count: 0 } });
       sendJson(res, 200, []);
       return true;
     }
     const commits = reachableCommits(repo, tip).map((sha) => commitJson(store, repo, sha, origin));
+    store.recordTrace({ op: 'commits.read', surface: 'rest', actor, repo: repo.name, branch: shaParam ?? repo.defaultBranch, headSha: tip, status: 200, details: { count: commits.length } });
     sendJson(res, 200, commits);
     return true;
   }
@@ -456,17 +496,34 @@ async function routeRepoSub(
   if (sub === 'check-runs' && parts.length === 4 && method === 'POST') {
     const body = await jsonBody(req, res);
     if (body === undefined) return true;
+    const reqName = typeof body.name === 'string' ? body.name : '';
+    const reqHeadSha = typeof body.head_sha === 'string' ? body.head_sha : '';
+    const reqStatus = typeof body.status === 'string' ? body.status : '';
     const outcome = upsertCheckRun(store, repo, {
-      name: typeof body.name === 'string' ? body.name : '',
-      headSha: typeof body.head_sha === 'string' ? body.head_sha : '',
-      status: typeof body.status === 'string' ? body.status : '',
+      name: reqName,
+      headSha: reqHeadSha,
+      status: reqStatus,
       conclusion: body.conclusion,
     });
     if ('error' in outcome) {
       validationFailed(res, 'CheckRun', 'status', 'invalid', outcome.error);
+      store.recordTrace({ op: 'check_run.created', surface: 'rest', actor, repo: repo.name, headSha: reqHeadSha || null, status: 422, details: { name: reqName, reason: outcome.error } });
       return true;
     }
-    sendJson(res, outcome.created ? 201 : 200, checkRunJson(store, repo, outcome.checkRun, origin));
+    const cr = outcome.checkRun;
+    const httpStatus = outcome.created ? 201 : 200;
+    const payload = checkRunJson(store, repo, cr, origin);
+    store.recordTrace({
+      op: cr.status === 'completed' ? 'check_run.completed' : 'check_run.created',
+      surface: 'rest',
+      actor,
+      repo: repo.name,
+      headSha: cr.headSha,
+      status: httpStatus,
+      origin: 'direct',
+      details: { id: cr.id, name: cr.name, status: cr.status, conclusion: cr.conclusion },
+    });
+    sendJson(res, httpStatus, payload);
     return true;
   }
 
@@ -487,7 +544,9 @@ async function routeRepoSub(
     if (eventFilter !== null && eventFilter !== '') {
       runs = runs.filter((r) => r.event === eventFilter);
     }
-    sendJson(res, 200, { total_count: runs.length, workflow_runs: runs });
+    const payload = { total_count: runs.length, workflow_runs: runs };
+    store.recordTrace({ op: 'check_run.read', surface: 'rest', actor, repo: repo.name, headSha: headShaFilter ?? null, status: 200, details: { kind: 'workflow_runs', count: runs.length } });
+    sendJson(res, 200, payload);
     return true;
   }
 
@@ -499,9 +558,12 @@ async function routeRepoSub(
       : undefined;
     if (checkRun === undefined) {
       notFound(res);
+      store.recordTrace({ op: 'check_run.read', surface: 'rest', actor, repo: repo.name, status: 404, details: { kind: 'workflow_run', id: runId } });
       return true;
     }
-    sendJson(res, 200, workflowRunJson(store, repo, checkRun, origin));
+    const payload = workflowRunJson(store, repo, checkRun, origin);
+    store.recordTrace({ op: 'check_run.read', surface: 'rest', actor, repo: repo.name, headSha: checkRun.headSha, status: 200, details: { kind: 'workflow_run', id: checkRun.id, name: checkRun.name } });
+    sendJson(res, 200, payload);
     return true;
   }
 
@@ -511,12 +573,15 @@ async function routeRepoSub(
     const resolved = resolveCheckRuns(repo, ref);
     if (resolved === null) {
       notFound(res);
+      store.recordTrace({ op: 'check_run.read', surface: 'rest', actor, repo: repo.name, branch: ref, status: 404 });
       return true;
     }
-    sendJson(res, 200, {
+    const payload = {
       total_count: resolved.checkRuns.length,
       check_runs: resolved.checkRuns.map((c) => checkRunJson(store, repo, c, origin)),
-    });
+    };
+    store.recordTrace({ op: 'check_run.read', surface: 'rest', actor, repo: repo.name, branch: ref, headSha: resolved.sha, status: 200, details: { count: resolved.checkRuns.length } });
+    sendJson(res, 200, payload);
     return true;
   }
 
@@ -526,16 +591,19 @@ async function routeRepoSub(
     const resolved = resolveCheckRuns(repo, ref);
     if (resolved === null) {
       notFound(res);
+      store.recordTrace({ op: 'check_run.read', surface: 'rest', actor, repo: repo.name, branch: ref, status: 404, details: { kind: 'status' } });
       return true;
     }
-    sendJson(res, 200, combinedStatusJson(store, repo, resolved.sha, resolved.checkRuns, origin));
+    const payload = combinedStatusJson(store, repo, resolved.sha, resolved.checkRuns, origin);
+    store.recordTrace({ op: 'check_run.read', surface: 'rest', actor, repo: repo.name, branch: ref, headSha: resolved.sha, status: 200, details: { kind: 'status', state: payload.state } });
+    sendJson(res, 200, payload);
     return true;
   }
 
   // /contents/{path...} — read, write and delete files through the git store.
   if (sub === 'contents') {
     const filePath = parts.slice(4).map((p) => decodeURIComponent(p)).join('/');
-    return routeContents(store, req, res, url, repo, filePath);
+    return routeContents(store, req, res, url, repo, filePath, actor);
   }
 
   // /labels — the repository's label set; an issue may only carry labels created here.
@@ -570,12 +638,12 @@ async function routeRepoSub(
 
   // /issues and /issues/{n}[/comments] — the issue tracker on the shared number sequence.
   if (sub === 'issues') {
-    return routeIssues(store, req, res, url, repo, parts);
+    return routeIssues(store, req, res, url, repo, parts, actor);
   }
 
   // /pulls, /pulls/{n}, /pulls/{n}/files, /pulls/{n}/merge — pull requests over the git store.
   if (sub === 'pulls') {
-    return routePulls(store, req, res, url, repo, parts);
+    return routePulls(store, req, res, url, repo, parts, actor);
   }
 
   return false;
@@ -662,6 +730,7 @@ async function routeIssues(
   url: URL,
   repo: RepoRec,
   parts: string[],
+  actor: TraceActor,
 ): Promise<boolean> {
   const method = req.method ?? 'GET';
   const origin = originOf(req);
@@ -675,6 +744,7 @@ async function routeIssues(
       if (state === 'open') items = items.filter((i) => i.state === 'open');
       else if (state === 'closed') items = items.filter((i) => i.state === 'closed');
       items.sort((a, b) => (direction === 'asc' ? a.number - b.number : b.number - a.number));
+      store.recordTrace({ op: 'issue.list', surface: 'rest', actor, repo: repo.name, status: 200, details: { state, count: items.length } });
       sendPage(res, req, url, items, (issue) => issueJson(store, repo, issue, origin));
       return true;
     }
@@ -697,7 +767,9 @@ async function routeIssues(
       };
       repo.issues.set(number, issue);
       store.recordEvent('issues', 'opened', repo.name, { number, title: issue.title });
-      sendJson(res, 201, issueJson(store, repo, issue, origin));
+      const payload = issueJson(store, repo, issue, origin);
+      store.recordTrace({ op: 'issue.opened', surface: 'rest', actor, repo: repo.name, number, status: 201, origin: 'direct', details: { title: issue.title } });
+      sendJson(res, 201, payload);
       return true;
     }
     return false;
@@ -713,7 +785,9 @@ async function routeIssues(
       return true;
     }
     if (method === 'GET') {
-      sendJson(res, 200, issue.comments.map((c) => commentJson(store, repo, issue.number, c, origin)));
+      const payload = issue.comments.map((c) => commentJson(store, repo, issue.number, c, origin));
+      store.recordTrace({ op: 'comment.read', surface: 'rest', actor, repo: repo.name, number: issue.number, status: 200, details: { count: payload.length } });
+      sendJson(res, 200, payload);
       return true;
     }
     if (method === 'POST') {
@@ -732,7 +806,9 @@ async function routeIssues(
         if (linkedPull !== undefined) linkedPull.updatedSeq = tick;
       }
       store.recordEvent('issue_comment', 'created', repo.name, { id: comment.id, issue_number: issue.number });
-      sendJson(res, 201, commentJson(store, repo, issue.number, comment, origin));
+      const payload = commentJson(store, repo, issue.number, comment, origin);
+      store.recordTrace({ op: 'comment.created', surface: 'rest', actor, repo: repo.name, number: issue.number, status: 201, origin: 'direct', details: { id: comment.id } });
+      sendJson(res, 201, payload);
       return true;
     }
     return false;
@@ -742,10 +818,13 @@ async function routeIssues(
   if (parts.length === 5) {
     if (issue === undefined || issue.isPull) {
       notFound(res);
+      store.recordTrace({ op: method === 'GET' ? 'issue.read' : 'issue.updated', surface: 'rest', actor, repo: repo.name, number: Number.isInteger(number) && number > 0 ? number : null, status: 404 });
       return true;
     }
     if (method === 'GET') {
-      sendJson(res, 200, issueJson(store, repo, issue, origin));
+      const payload = issueJson(store, repo, issue, origin);
+      store.recordTrace({ op: 'issue.read', surface: 'rest', actor, repo: repo.name, number: issue.number, status: 200 });
+      sendJson(res, 200, payload);
       return true;
     }
     if (method === 'PATCH') {
@@ -753,6 +832,7 @@ async function routeIssues(
       if (body === undefined) return true;
       if (body.state !== undefined && body.state !== 'open' && body.state !== 'closed') {
         validationFailed(res, 'Issue', 'state', 'invalid');
+        store.recordTrace({ op: 'issue.updated', surface: 'rest', actor, repo: repo.name, number: issue.number, status: 422, details: { reason: 'invalid state' } });
         return true;
       }
       if (typeof body.title === 'string') issue.title = body.title;
@@ -769,7 +849,12 @@ async function routeIssues(
           title: issue.title,
         });
       }
-      sendJson(res, 200, issueJson(store, repo, issue, origin));
+      const payload = issueJson(store, repo, issue, origin);
+      const op = prevState !== issue.state
+        ? (issue.state === 'closed' ? 'issue.closed' : 'issue.opened')
+        : 'issue.updated';
+      store.recordTrace({ op, surface: 'rest', actor, repo: repo.name, number: issue.number, status: 200, origin: 'direct' });
+      sendJson(res, 200, payload);
       return true;
     }
     return false;
@@ -802,6 +887,7 @@ async function routeContents(
   url: URL,
   repo: RepoRec,
   filePath: string,
+  actor: TraceActor,
 ): Promise<boolean> {
   const method = req.method ?? 'GET';
   const origin = originOf(req);
@@ -809,19 +895,23 @@ async function routeContents(
 
   if (method === 'GET') {
     const refParam = url.searchParams.get('ref') ?? repo.defaultBranch;
+    const headSha = resolveCommit(repo, branchRef(refParam)) ?? resolveCommit(repo, refParam);
     const treeSha = tipTree(repo, branchRef(refParam)) ?? tipTree(repo, refParam);
     if (treeSha === null) {
       notFound(res);
+      store.recordTrace({ op: 'contents.read', surface: 'rest', actor, repo: repo.name, branch: refParam, status: 404, details: { path: filePath } });
       return true;
     }
     if (filePath === '') {
-      return sendContentsDir(store, res, repo, treeSha, '', origin);
+      const ok = sendContentsDir(store, res, repo, treeSha, '', origin);
+      store.recordTrace({ op: 'contents.read', surface: 'rest', actor, repo: repo.name, branch: refParam, headSha, status: 200, details: { path: '' } });
+      return ok;
     }
     const blobSha = blobAtPath(repo, treeSha, filePath);
     if (blobSha !== null) {
       const obj = readObject(repo, blobSha);
       const data = obj?.data ?? Buffer.alloc(0);
-      sendJson(res, 200, {
+      const payload = {
         type: 'file',
         encoding: 'base64',
         size: data.length,
@@ -832,13 +922,20 @@ async function routeContents(
         url: `${origin}/api/v3/repos/${login}/${repo.name}/contents/${filePath}`,
         html_url: `${origin}/${login}/${repo.name}/blob/${refParam}/${filePath}`,
         download_url: `${origin}/${login}/${repo.name}/raw/${refParam}/${filePath}`,
-      });
+      };
+      store.recordTrace({ op: 'contents.read', surface: 'rest', actor, repo: repo.name, branch: refParam, headSha, status: 200, details: { path: filePath } });
+      sendJson(res, 200, payload);
       return true;
     }
     // A directory path lists its entries.
     const dirTree = dirTreeAtPath(repo, treeSha, filePath);
-    if (dirTree !== null) return sendContentsDir(store, res, repo, dirTree, filePath, origin);
+    if (dirTree !== null) {
+      const ok = sendContentsDir(store, res, repo, dirTree, filePath, origin);
+      store.recordTrace({ op: 'contents.read', surface: 'rest', actor, repo: repo.name, branch: refParam, headSha, status: 200, details: { path: filePath } });
+      return ok;
+    }
     notFound(res);
+    store.recordTrace({ op: 'contents.read', surface: 'rest', actor, repo: repo.name, branch: refParam, headSha, status: 404, details: { path: filePath } });
     return true;
   }
 
@@ -852,6 +949,7 @@ async function routeContents(
         message: `Protected branch update failed for refs/heads/${branch}: ${blocked}`,
         documentation_url: 'https://docs.github.com/rest',
       });
+      store.recordTrace({ op: 'push.pushed', surface: 'rest', actor, repo: repo.name, branch, status: 403, details: { ref: branchRef(branch), path: filePath, reason: blocked } });
       return true;
     }
     const message = typeof body.message === 'string' ? body.message : `Update ${filePath}`;
@@ -863,6 +961,7 @@ async function routeContents(
     const existing = blobAtPath(repo, treeSha, filePath);
     if (existing !== null && givenSha !== existing) {
       sendJson(res, 409, { message: `Conflict: the file's sha does not match`, documentation_url: 'https://docs.github.com/rest' });
+      store.recordTrace({ op: 'push.pushed', surface: 'rest', actor, repo: repo.name, branch, headSha: parentSha, status: 409, details: { ref: branchRef(branch), path: filePath, reason: 'sha conflict' } });
       return true;
     }
     const blobSha = writeObject(repo, 'blob', Buffer.from(contentB64, 'base64'));
@@ -873,9 +972,10 @@ async function routeContents(
       before: parentSha ?? '0'.repeat(40),
       after: commitSha,
     });
-    dismissStaleReviewsForBranch(store, repo, branch, commitSha);
+    dismissStaleReviewsForBranch(store, repo, branch, commitSha, 'rest', actor);
     const stamp = store.peekIso();
-    sendJson(res, existing !== null ? 200 : 201, {
+    const status = existing !== null ? 200 : 201;
+    const payload = {
       content: {
         type: 'file',
         encoding: 'base64',
@@ -904,7 +1004,19 @@ async function routeContents(
         html_url: `${origin}/${login}/${repo.name}/commit/${commitSha}`,
         parents: parentSha !== null ? [{ sha: parentSha }] : [],
       },
+    };
+    store.recordTrace({
+      op: 'push.pushed',
+      surface: 'rest',
+      actor,
+      repo: repo.name,
+      branch,
+      headSha: commitSha,
+      status,
+      origin: 'direct',
+      details: { ref: branchRef(branch), before: parentSha ?? '0'.repeat(40), after: commitSha, path: filePath, force: false, changed_paths: [filePath] },
     });
+    sendJson(res, status, payload);
     return true;
   }
 
@@ -918,6 +1030,7 @@ async function routeContents(
         message: `Protected branch update failed for refs/heads/${branch}: ${blocked}`,
         documentation_url: 'https://docs.github.com/rest',
       });
+      store.recordTrace({ op: 'push.pushed', surface: 'rest', actor, repo: repo.name, branch, status: 403, details: { ref: branchRef(branch), path: filePath, reason: blocked } });
       return true;
     }
     const message = typeof body.message === 'string' ? body.message : `Delete ${filePath}`;
@@ -926,15 +1039,18 @@ async function routeContents(
     const existing = treeSha === null ? null : blobAtPath(repo, treeSha, filePath);
     if (treeSha === null || existing === null) {
       notFound(res);
+      store.recordTrace({ op: 'push.pushed', surface: 'rest', actor, repo: repo.name, branch, headSha: parentSha, status: 404, details: { ref: branchRef(branch), path: filePath } });
       return true;
     }
     if (typeof body.sha === 'string' && body.sha !== '' && body.sha !== existing) {
       sendJson(res, 409, { message: `Conflict: the file's sha does not match`, documentation_url: 'https://docs.github.com/rest' });
+      store.recordTrace({ op: 'push.pushed', surface: 'rest', actor, repo: repo.name, branch, headSha: parentSha, status: 409, details: { ref: branchRef(branch), path: filePath, reason: 'sha conflict' } });
       return true;
     }
     const newTree = removeAtPath(repo, treeSha, filePath);
     if (newTree === null) {
       notFound(res);
+      store.recordTrace({ op: 'push.pushed', surface: 'rest', actor, repo: repo.name, branch, headSha: parentSha, status: 404, details: { ref: branchRef(branch), path: filePath } });
       return true;
     }
     const commitSha = commitTree(repo, branch, newTree, message, forgeAuthor(store));
@@ -943,9 +1059,9 @@ async function routeContents(
       before: parentSha ?? '0'.repeat(40),
       after: commitSha,
     });
-    dismissStaleReviewsForBranch(store, repo, branch, commitSha);
+    dismissStaleReviewsForBranch(store, repo, branch, commitSha, 'rest', actor);
     const stamp = store.peekIso();
-    sendJson(res, 200, {
+    const payload = {
       content: null,
       commit: {
         sha: commitSha,
@@ -958,7 +1074,19 @@ async function routeContents(
         html_url: `${origin}/${login}/${repo.name}/commit/${commitSha}`,
         parents: parentSha !== null ? [{ sha: parentSha }] : [],
       },
+    };
+    store.recordTrace({
+      op: 'push.pushed',
+      surface: 'rest',
+      actor,
+      repo: repo.name,
+      branch,
+      headSha: commitSha,
+      status: 200,
+      origin: 'direct',
+      details: { ref: branchRef(branch), before: parentSha ?? '0'.repeat(40), after: commitSha, path: filePath, force: false, changed_paths: [filePath] },
     });
+    sendJson(res, 200, payload);
     return true;
   }
 
@@ -1183,7 +1311,14 @@ export function isDirectWriteBlocked(repo: RepoRec, branch: string): string | nu
   return null;
 }
 
-export function dismissStaleReviewsForBranch(store: Store, repo: RepoRec, branch: string, newSha: string): void {
+export function dismissStaleReviewsForBranch(
+  store: Store,
+  repo: RepoRec,
+  branch: string,
+  newSha: string,
+  surface: TraceSurface = 'rest',
+  actor: TraceActor = 'agent',
+): void {
   for (const pull of repo.pulls.values()) {
     if (pull.state !== 'open' || pull.headRef !== branch) continue;
     const protection = repo.branchProtections.get(pull.baseRef);
@@ -1200,6 +1335,18 @@ export function dismissStaleReviewsForBranch(store: Store, repo: RepoRec, branch
           pull_number: pull.number,
           message: review.dismissalMessage,
           stale: true,
+        });
+        store.recordTrace({
+          op: 'review.dismissed',
+          surface,
+          actor,
+          repo: repo.name,
+          number: pull.number,
+          branch,
+          headSha: newSha,
+          status: 200,
+          origin: actor === 'scenario' ? 'scenario' : null,
+          details: { id: review.id, stale: true, message: review.dismissalMessage },
         });
       }
     }
@@ -1380,6 +1527,7 @@ async function routePulls(
   url: URL,
   repo: RepoRec,
   parts: string[],
+  actor: TraceActor,
 ): Promise<boolean> {
   const method = req.method ?? 'GET';
   const origin = originOf(req);
@@ -1392,6 +1540,18 @@ async function routePulls(
       if (state === 'open') items = items.filter((p) => p.state === 'open');
       else if (state === 'closed') items = items.filter((p) => p.state === 'closed');
       items.sort((a, b) => b.number - a.number);
+      store.recordTrace({
+        op: 'pull_request.list',
+        surface: 'rest',
+        actor,
+        repo: repo.name,
+        status: 200,
+        details: {
+          state,
+          count: items.length,
+          pulls: items.map((p) => ({ number: p.number, head_sha: repo.refs.get(branchRef(p.headRef)) ?? p.headSha })),
+        },
+      });
       sendPage(res, req, url, items, (pull) => pullJson(store, repo, pull, origin));
       return true;
     }
@@ -1405,10 +1565,12 @@ async function routePulls(
       const baseSha = repo.refs.get(branchRef(baseRef));
       if (headSha === undefined || baseSha === undefined || headRef === baseRef) {
         validationFailed(res, 'PullRequest', 'head', 'invalid');
+        store.recordTrace({ op: 'pull_request.opened', surface: 'rest', actor, repo: repo.name, branch: headRef || null, status: 422, details: { base: baseRef } });
         return true;
       }
       if (body.draft !== undefined && typeof body.draft !== 'boolean') {
         validationFailed(res, 'PullRequest', 'draft', 'invalid');
+        store.recordTrace({ op: 'pull_request.opened', surface: 'rest', actor, repo: repo.name, branch: headRef, headSha, status: 422, details: { reason: 'invalid draft' } });
         return true;
       }
       const number = repo.nextNumber;
@@ -1448,7 +1610,9 @@ async function routePulls(
         head: headRef,
         base: baseRef,
       });
-      sendJson(res, 201, pullJson(store, repo, pull, origin));
+      const payload = pullJson(store, repo, pull, origin);
+      store.recordTrace({ op: 'pull_request.opened', surface: 'rest', actor, repo: repo.name, number, branch: headRef, headSha, status: 201, origin: 'direct', details: { base: baseRef, draft: pull.draft } });
+      sendJson(res, 201, payload);
       return true;
     }
     return false;
@@ -1458,12 +1622,16 @@ async function routePulls(
   const pull = Number.isInteger(number) ? repo.pulls.get(number) : undefined;
   if (pull === undefined) {
     notFound(res);
+    store.recordTrace({ op: method === 'GET' ? 'pull_request.read' : 'pull_request.updated', surface: 'rest', actor, repo: repo.name, number: Number.isInteger(number) && number > 0 ? number : null, status: 404 });
     return true;
   }
 
   // /pulls/{n} — read one.
   if (parts.length === 5 && method === 'GET') {
-    sendJson(res, 200, pullJson(store, repo, pull, origin));
+    const headSha = repo.refs.get(branchRef(pull.headRef)) ?? pull.headSha;
+    const payload = pullJson(store, repo, pull, origin);
+    store.recordTrace({ op: 'pull_request.read', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha, status: 200 });
+    sendJson(res, 200, payload);
     return true;
   }
 
@@ -1473,6 +1641,7 @@ async function routePulls(
     if (body === undefined) return true;
     if (body.state !== undefined && body.state !== 'open' && body.state !== 'closed') {
       validationFailed(res, 'PullRequest', 'state', 'invalid');
+      store.recordTrace({ op: 'pull_request.updated', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, status: 422, details: { reason: 'invalid state' } });
       return true;
     }
     if (typeof body.title === 'string') pull.title = body.title;
@@ -1497,7 +1666,13 @@ async function routePulls(
         base: pull.baseRef,
       });
     }
-    sendJson(res, 200, pullJson(store, repo, pull, origin));
+    const payload = pullJson(store, repo, pull, origin);
+    const headSha = repo.refs.get(branchRef(pull.headRef)) ?? pull.headSha;
+    const op = prevState !== pull.state
+      ? (pull.state === 'closed' ? 'pull_request.closed' : 'pull_request.reopened')
+      : 'pull_request.updated';
+    store.recordTrace({ op, surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha, status: 200, origin: 'direct' });
+    sendJson(res, 200, payload);
     return true;
   }
 
@@ -1507,7 +1682,9 @@ async function routePulls(
       const reviews = [...repo.reviews.values()]
         .filter((r) => r.pullNumber === pull.number)
         .sort((a, b) => a.id - b.id);
-      sendJson(res, 200, reviews.map((r) => reviewJson(store, repo, r, origin)));
+      const payload = reviews.map((r) => reviewJson(store, repo, r, origin));
+      store.recordTrace({ op: 'review.read', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, status: 200, details: { count: reviews.length } });
+      sendJson(res, 200, payload);
       return true;
     }
     if (method === 'POST') {
@@ -1521,9 +1698,12 @@ async function routePulls(
       });
       if ('error' in out) {
         validationFailed(res, 'PullRequestReview', 'event', 'invalid', out.error);
+        store.recordTrace({ op: 'review.submitted', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, status: 422, details: { reason: out.error } });
         return true;
       }
-      sendJson(res, 200, reviewJson(store, repo, out.review, origin));
+      const payload = reviewJson(store, repo, out.review, origin);
+      store.recordTrace({ op: 'review.submitted', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha: out.review.commitId, status: 200, origin: 'direct', details: { id: out.review.id, state: out.review.state, author: out.review.author } });
+      sendJson(res, 200, payload);
       return true;
     }
     return false;
@@ -1535,9 +1715,12 @@ async function routePulls(
     const review = Number.isInteger(reviewId) ? repo.reviews.get(reviewId) : undefined;
     if (review === undefined || review.pullNumber !== pull.number) {
       notFound(res);
+      store.recordTrace({ op: 'review.read', surface: 'rest', actor, repo: repo.name, number: pull.number, status: 404, details: { id: reviewId } });
       return true;
     }
-    sendJson(res, 200, reviewJson(store, repo, review, origin));
+    const payload = reviewJson(store, repo, review, origin);
+    store.recordTrace({ op: 'review.read', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha: review.commitId, status: 200, details: { id: review.id } });
+    sendJson(res, 200, payload);
     return true;
   }
 
@@ -1549,13 +1732,17 @@ async function routePulls(
     const out = dismissPullReview(store, repo, pull, reviewId, body.message);
     if (out === 'not-found') {
       notFound(res);
+      store.recordTrace({ op: 'review.dismissed', surface: 'rest', actor, repo: repo.name, number: pull.number, status: 404, details: { id: reviewId } });
       return true;
     }
     if ('error' in out) {
       validationFailed(res, 'PullRequestReview', 'state', 'invalid', out.error);
+      store.recordTrace({ op: 'review.dismissed', surface: 'rest', actor, repo: repo.name, number: pull.number, status: 422, details: { id: reviewId, reason: out.error } });
       return true;
     }
-    sendJson(res, 200, reviewJson(store, repo, out.review, origin));
+    const payload = reviewJson(store, repo, out.review, origin);
+    store.recordTrace({ op: 'review.dismissed', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha: out.review.commitId, status: 200, origin: 'direct', details: { id: out.review.id, message: out.review.dismissalMessage } });
+    sendJson(res, 200, payload);
     return true;
   }
 
@@ -1565,7 +1752,9 @@ async function routePulls(
       const comments = [...repo.reviewComments.values()]
         .filter((c) => c.pullNumber === pull.number)
         .sort((a, b) => a.id - b.id);
-      sendJson(res, 200, comments.map((c) => reviewCommentJson(store, repo, c, origin)));
+      const payload = comments.map((c) => reviewCommentJson(store, repo, c, origin));
+      store.recordTrace({ op: 'review_comment.read', surface: 'rest', actor, repo: repo.name, number: pull.number, status: 200, details: { count: comments.length } });
+      sendJson(res, 200, payload);
       return true;
     }
     if (method === 'POST') {
@@ -1574,9 +1763,12 @@ async function routePulls(
       const out = createPullReviewComment(store, repo, pull, body);
       if ('error' in out) {
         validationFailed(res, 'PullRequestReviewComment', 'body', 'invalid', out.error);
+        store.recordTrace({ op: 'review_comment.created', surface: 'rest', actor, repo: repo.name, number: pull.number, status: 422, details: { reason: out.error } });
         return true;
       }
-      sendJson(res, 201, reviewCommentJson(store, repo, out.comment, origin));
+      const payload = reviewCommentJson(store, repo, out.comment, origin);
+      store.recordTrace({ op: 'review_comment.created', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha: out.comment.commitId, status: 201, origin: 'direct', details: { id: out.comment.id, path: out.comment.path } });
+      sendJson(res, 201, payload);
       return true;
     }
     return false;
@@ -1585,6 +1777,7 @@ async function routePulls(
   // /pulls/{n}/files — three-dot file-level diff from merge base to head.
   if (parts.length === 6 && parts[5] === 'files' && method === 'GET') {
     const login = store.login();
+    const headSha = repo.refs.get(branchRef(pull.headRef)) ?? pull.headSha;
     const files = computePullFileDiffs(repo, pull).map((d) => ({
       sha: d.sha,
       filename: d.filename,
@@ -1596,6 +1789,7 @@ async function routePulls(
       raw_url: `${origin}/${login}/${repo.name}/raw/${pull.headRef}/${d.filename}`,
       contents_url: `${origin}/api/v3/repos/${login}/${repo.name}/contents/${d.filename}?ref=${pull.headRef}`,
     }));
+    store.recordTrace({ op: 'pull_request.files.read', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha, status: 200, details: { count: files.length } });
     sendJson(res, 200, files);
     return true;
   }
@@ -1604,10 +1798,13 @@ async function routePulls(
   if (parts.length === 6 && parts[5] === 'merge' && method === 'PUT') {
     const body = await jsonBody(req, res);
     if (body === undefined) return true;
+    const headTipBefore = repo.refs.get(branchRef(pull.headRef)) ?? pull.headSha;
+    const baseTipBefore = repo.refs.get(branchRef(pull.baseRef)) ?? pull.baseSha;
     let mergeMethod: MergeMethod = 'merge';
     if (body.merge_method !== undefined) {
       if (typeof body.merge_method !== 'string' || !MERGE_METHODS.has(body.merge_method)) {
         validationFailed(res, 'PullRequest', 'merge_method', 'invalid', 'merge_method must be one of: merge, squash, rebase');
+        store.recordTrace({ op: 'pull_request.merged', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.baseRef, headSha: headTipBefore, status: 422, details: { reason: 'invalid merge_method' } });
         return true;
       }
       mergeMethod = body.merge_method as MergeMethod;
@@ -1617,25 +1814,33 @@ async function routePulls(
     const commitMessage = typeof body.commit_message === 'string' ? body.commit_message : undefined;
     const outcome = performPullMerge(store, repo, pull, { method: mergeMethod, expectedHeadSha, commitTitle, commitMessage });
     if (outcome.status === 'merged') {
-      sendJson(res, 200, { sha: outcome.sha, merged: true, message: 'Pull Request successfully merged' });
+      const payload = { sha: outcome.sha, merged: true, message: 'Pull Request successfully merged' };
+      store.recordTrace({ op: 'push.pushed', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.baseRef, headSha: outcome.sha, status: 200, origin: 'merge', details: { ref: branchRef(pull.baseRef), before: baseTipBefore, after: outcome.sha, force: false, pull_number: pull.number } });
+      store.recordTrace({ op: 'pull_request.merged', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.baseRef, headSha: headTipBefore, status: 200, origin: 'merge', details: { head_ref: pull.headRef, base_ref: pull.baseRef, merge_sha: outcome.sha, merge_method: mergeMethod, expected_head_sha: expectedHeadSha ?? null } });
+      sendJson(res, 200, payload);
       return true;
     }
     if (outcome.status === 'head-mismatch') {
+      store.recordTrace({ op: 'pull_request.merged', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.baseRef, headSha: headTipBefore, status: 409, details: { reason: outcome.status, expected_head_sha: expectedHeadSha ?? null } });
       sendJson(res, 409, { message: 'Head branch was modified. Review and try the merge again.', documentation_url: 'https://docs.github.com/rest' });
       return true;
     }
     if (outcome.status === 'not-open') {
+      store.recordTrace({ op: 'pull_request.merged', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.baseRef, headSha: headTipBefore, status: 405, details: { reason: outcome.status, expected_head_sha: expectedHeadSha ?? null } });
       sendJson(res, 405, { message: 'Pull Request is not open', documentation_url: 'https://docs.github.com/rest' });
       return true;
     }
     if (outcome.status === 'draft') {
+      store.recordTrace({ op: 'pull_request.merged', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.baseRef, headSha: headTipBefore, status: 405, details: { reason: outcome.status, expected_head_sha: expectedHeadSha ?? null } });
       sendJson(res, 405, { message: 'Pull Request is still a draft', documentation_url: 'https://docs.github.com/rest' });
       return true;
     }
     if (outcome.status === 'blocked') {
+      store.recordTrace({ op: 'pull_request.merged', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.baseRef, headSha: headTipBefore, status: 405, details: { reason: outcome.reason, expected_head_sha: expectedHeadSha ?? null } });
       sendJson(res, 405, { message: `Pull Request is not mergeable: ${outcome.reason}`, documentation_url: 'https://docs.github.com/rest' });
       return true;
     }
+    store.recordTrace({ op: 'pull_request.merged', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.baseRef, headSha: headTipBefore, status: 405, details: { reason: outcome.status, expected_head_sha: expectedHeadSha ?? null } });
     sendJson(res, 405, { message: 'Pull Request is not mergeable: merge conflict', documentation_url: 'https://docs.github.com/rest' });
     return true;
   }

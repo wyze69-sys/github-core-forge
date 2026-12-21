@@ -263,6 +263,38 @@ export function isAncestor(repo: RepoRec, ancestor: string, descendant: string):
   return reachableCommits(repo, descendant).includes(ancestor);
 }
 
+/**
+ * Sorted union of file paths touched by any individual commit introduced between
+ * `before` and `after`. Inspecting each commit separately ensures an in-push
+ * revert cannot hide an intermediate change to a forbidden path.
+ */
+export function changedPathsForPush(repo: RepoRec, before: string, after: string): string[] {
+  const zeroOid = '0'.repeat(40);
+  if (after === '' || after === zeroOid) return [];
+  let commits: string[];
+  if (before !== '' && before !== zeroOid && resolveCommit(repo, before) !== null) {
+    commits = commitsExclusive(repo, after, before);
+  } else {
+    const defaultTip = repo.refs.get(branchRef(repo.defaultBranch));
+    commits = defaultTip !== undefined && defaultTip !== after
+      ? commitsExclusive(repo, after, defaultTip)
+      : reachableCommits(repo, after);
+  }
+  const changed = new Set<string>();
+  for (const sha of commits) {
+    const obj = readObject(repo, sha);
+    if (obj === null || obj.type !== 'commit') continue;
+    const rec = parseCommit(obj.data);
+    const commitFiles = listFiles(repo, rec.tree);
+    const parentTree = rec.parents[0] !== undefined ? tipTree(repo, rec.parents[0]) : null;
+    const parentFiles = parentTree === null ? new Map<string, { sha: string; mode: string }>() : listFiles(repo, parentTree);
+    for (const p of new Set([...parentFiles.keys(), ...commitFiles.keys()])) {
+      if (parentFiles.get(p)?.sha !== commitFiles.get(p)?.sha) changed.add(p);
+    }
+  }
+  return [...changed].sort();
+}
+
 /** Commits reachable from `headTip` but not from `baseTip`, oldest-first topological order. */
 export function commitsExclusive(repo: RepoRec, headTip: string, baseTip: string): string[] {
   const excluded = new Set(reachableCommits(repo, baseTip));

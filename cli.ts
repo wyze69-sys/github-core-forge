@@ -19,6 +19,7 @@ Sandbox:
   reset                                    POST /__sandbox/reset
   seed <file.json | ->                     POST /__sandbox/seed from file or stdin
   events [--since N] [--type T]            GET /__sandbox/events
+  trace [--since N] [--type T]             GET /__sandbox/trace
   snapshot export [file] [--gzip]          GET /__sandbox/snapshot to file or stdout
   snapshot import <file | ->               POST /__sandbox/snapshot (auto-detects gzip)
   import <owner/repo | git-url> [--name N] [--branch B] [--issues[=open|all]] [--depth N] [--max-size S]
@@ -362,6 +363,30 @@ async function run(): Promise<number> {
     else {
       for (const e of data.events) {
         process.stdout.write(`#${e.seq}  ${e.type}.${e.action}  ${e.repo}  ${JSON.stringify(e.payload)}\n`);
+      }
+    }
+    return 0;
+  }
+
+  if (first === 'trace') {
+    const parsed = parseArgs(argv.slice(1), new Set(['--since', '--type']));
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument: ${parsed.positionals[0]}`);
+    const params = new URLSearchParams();
+    if (parsed.since !== undefined) params.set('since', String(parsed.since));
+    if (parsed.type !== undefined) params.set('type', parsed.type);
+    const qs = params.toString();
+    const data = await request(parsed.url, 'GET', `/__sandbox/trace${qs ? `?${qs}` : ''}`, undefined, sandboxToken()) as {
+      trace: { seq: number; op: string; surface: string; actor: string; repo: string | null; number: number | null; branch: string | null; head_sha: string | null; status: number | string; origin: string | null }[];
+    };
+    if (parsed.json) printJson(data);
+    else if (data.trace.length === 0) process.stdout.write('(no trace entries)\n');
+    else {
+      for (const t of data.trace) {
+        const ref = t.number !== null ? ` #${t.number}` : (t.branch !== null ? ` ${t.branch}` : '');
+        const sha = t.head_sha !== null ? ` @${t.head_sha.slice(0, 7)}` : '';
+        const origin = t.origin !== null ? ` origin=${t.origin}` : '';
+        process.stdout.write(`#${t.seq}  ${t.op}  [${t.surface}/${t.actor}]  ${t.repo ?? '-'}${ref}${sha}  status=${t.status}${origin}\n`);
       }
     }
     return 0;
