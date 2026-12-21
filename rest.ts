@@ -470,6 +470,41 @@ async function routeRepoSub(
     return true;
   }
 
+  // GET /actions/runs — workflow-run records derived from check runs (no execution).
+  if (sub === 'actions' && parts[4] === 'runs' && parts.length === 5 && method === 'GET') {
+    const headShaFilter = url.searchParams.get('head_sha');
+    const statusFilter = url.searchParams.get('status');
+    const eventFilter = url.searchParams.get('event');
+    let runs = [...repo.checkRuns.values()]
+      .sort((a, b) => b.id - a.id)
+      .map((c) => workflowRunJson(store, repo, c, origin));
+    if (headShaFilter !== null && headShaFilter !== '') {
+      runs = runs.filter((r) => r.head_sha === headShaFilter);
+    }
+    if (statusFilter !== null && statusFilter !== '') {
+      runs = runs.filter((r) => r.status === statusFilter);
+    }
+    if (eventFilter !== null && eventFilter !== '') {
+      runs = runs.filter((r) => r.event === eventFilter);
+    }
+    sendJson(res, 200, { total_count: runs.length, workflow_runs: runs });
+    return true;
+  }
+
+  // GET /actions/runs/{id} — single workflow-run record derived from check run id.
+  if (sub === 'actions' && parts[4] === 'runs' && parts.length === 6 && method === 'GET') {
+    const runId = Number(parts[5]);
+    const checkRun = Number.isInteger(runId)
+      ? [...repo.checkRuns.values()].find((c) => c.id === runId)
+      : undefined;
+    if (checkRun === undefined) {
+      notFound(res);
+      return true;
+    }
+    sendJson(res, 200, workflowRunJson(store, repo, checkRun, origin));
+    return true;
+  }
+
   // GET /commits/{ref}/check-runs — list check runs for the commit ref resolves to.
   if (sub === 'commits' && parts.length >= 6 && parts[parts.length - 1] === 'check-runs' && method === 'GET') {
     const ref = parts.slice(4, -1).map((p) => decodeURIComponent(p)).join('/');
@@ -1967,6 +2002,34 @@ export function checkRunJson(store: Store, repo: RepoRec, checkRun: CheckRunRec,
     completed_at: checkRun.completedAt,
     url: `${origin}/api/v3/repos/${login}/${repo.name}/check-runs/${checkRun.id}`,
     html_url: `${origin}/${login}/${repo.name}/runs/${checkRun.id}`,
+  };
+}
+
+function workflowRunJson(store: Store, repo: RepoRec, checkRun: CheckRunRec, origin: string): Record<string, unknown> {
+  const login = store.login();
+  const headBranch = [...repo.refs.entries()]
+    .filter(([ref, sha]) => ref.startsWith('refs/heads/') && sha === checkRun.headSha)
+    .map(([ref]) => ref.slice('refs/heads/'.length))
+    .sort()[0] ?? null;
+  const matchesPr = [...repo.pulls.values()].some((p) => {
+    const tip = repo.refs.get(branchRef(p.headRef));
+    return tip === checkRun.headSha || p.headSha === checkRun.headSha;
+  });
+  const event = matchesPr ? 'pull_request' : 'push';
+  return {
+    id: checkRun.id,
+    node_id: nodeId('WorkflowRun', repo.id * 100000 + checkRun.id),
+    name: checkRun.name,
+    head_branch: headBranch,
+    head_sha: checkRun.headSha,
+    run_number: checkRun.id,
+    event,
+    status: checkRun.status,
+    conclusion: checkRun.conclusion,
+    created_at: checkRun.startedAt,
+    updated_at: checkRun.completedAt ?? checkRun.startedAt,
+    url: `${origin}/api/v3/repos/${login}/${repo.name}/actions/runs/${checkRun.id}`,
+    html_url: `${origin}/${login}/${repo.name}/actions/runs/${checkRun.id}`,
   };
 }
 

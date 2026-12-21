@@ -1621,6 +1621,78 @@ describe('fidelity fixes and sweep', () => {
     const sp = await (await fetch(`${url}/api/v3/repos/viewer/seeded-prot/branches/main/protection`)).json();
     assert.deepEqual(sp.required_status_checks.contexts, ['build']);
   });
+
+  it('exposes deterministic workflow-run records derived from check runs (no execution)', async () => {
+    const url = server.baseUrl;
+    const runScenario = async () => {
+      await fetch(`${url}/__sandbox/reset`, { method: 'POST' });
+      await fetch(`${url}/api/v3/user/repos`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'wf-demo' }),
+      });
+      const base = `${url}/api/v3/repos/viewer/wf-demo`;
+
+      const empty = await (await fetch(`${base}/actions/runs`)).json();
+      assert.deepEqual(empty, { total_count: 0, workflow_runs: [] });
+      assert.equal((await fetch(`${base}/actions/runs/999`)).status, 404);
+
+      const mainTip = (await putFile(base, 'README.md', 'v1\n', 'init')).commit.sha;
+      await createBranch(base, 'feat', mainTip);
+      const featTip = (await putFile(base, 'f.txt', 'f\n', 'feat', 'feat')).commit.sha;
+      await fetch(`${base}/pulls`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'PR', head: 'feat', base: 'main' }),
+      });
+
+      const r1 = await (await fetch(`${base}/check-runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'build', head_sha: mainTip, status: 'completed', conclusion: 'success' }),
+      })).json();
+      const r2 = await mcpCall(url, 'create_check_run', {
+        repo: 'viewer/wf-demo',
+        name: 'test',
+        head_sha: featTip,
+        status: 'in_progress',
+      });
+      assert.equal(r2.isError, false);
+
+      // Update run #2 in place -> completed/failure reflected on GET /actions/runs/{id}.
+      await fetch(`${base}/check-runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'test', head_sha: featTip, status: 'completed', conclusion: 'failure' }),
+      });
+
+      const allRaw = await (await fetch(`${base}/actions/runs`)).text();
+      const all = JSON.parse(allRaw);
+      assert.equal(all.total_count, 2);
+      assert.deepEqual(all.workflow_runs.map((r) => [r.id, r.name, r.event, r.head_branch, r.conclusion]), [
+        [r2.structuredContent.id, 'test', 'pull_request', 'feat', 'failure'],
+        [r1.id, 'build', 'push', 'main', 'success'],
+      ]);
+
+      const single = await (await fetch(`${base}/actions/runs/${r1.id}`)).json();
+      assert.equal(single.id, r1.id);
+      assert.equal(single.head_sha, mainTip);
+
+      const byEvent = await (await fetch(`${base}/actions/runs?event=pull_request`)).json();
+      assert.equal(byEvent.total_count, 1);
+      assert.equal(byEvent.workflow_runs[0].name, 'test');
+
+      const bySha = await (await fetch(`${base}/actions/runs?head_sha=${mainTip}&status=completed`)).json();
+      assert.equal(bySha.total_count, 1);
+      assert.equal(bySha.workflow_runs[0].name, 'build');
+
+      return allRaw;
+    };
+
+    const raw1 = await runScenario();
+    const raw2 = await runScenario();
+    assert.equal(raw1, raw2);
+  });
 });
 
 describe('evaluator and agent token separation', () => {
