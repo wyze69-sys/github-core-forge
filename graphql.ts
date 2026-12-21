@@ -6,8 +6,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { nodeId, type IssueRec, type PullRec, type RepoRec, type Store } from './store.ts';
-import { listFiles, mergeBase, readObject, tipTree } from './git.ts';
-import { lineDiffCounts, performSquashMerge, pullMergeable, readBody, sendJson } from './rest.ts';
+import { computePullFileDiffs, performSquashMerge, pullMergeable, readBody, sendJson } from './rest.ts';
 
 // ---------------------------------------------------------------- lexer
 
@@ -407,15 +406,6 @@ function pullGObj(repo: RepoRec, pull: PullRec): GObj {
   return new GObj('PullRequest', { repo, pull });
 }
 
-/** A commit's files as a flat path -> blob sha map. */
-function filesAt(repo: RepoRec, commitSha: string): Map<string, string> {
-  const out = new Map<string, string>();
-  const tree = tipTree(repo, commitSha);
-  if (tree === null) return out;
-  for (const [path, entry] of listFiles(repo, tree)) out.set(path, entry.sha);
-  return out;
-}
-
 /** MERGEABLE / CONFLICTING / UNKNOWN for a pull request, reusing REST's three-way merge. */
 function mergeableOf(repo: RepoRec, pull: PullRec): string {
   const result = pullMergeable(repo, pull);
@@ -429,26 +419,14 @@ interface PullFileDiff {
   changeType: 'ADDED' | 'DELETED' | 'MODIFIED';
 }
 
-/** File-level diff details a pull request introduces (merge-base tree against head tree). */
+/** File-level diff details a pull request introduces (shared three-dot implementation with REST). */
 function pullFileDiffs(repo: RepoRec, pull: PullRec): PullFileDiff[] {
-  const headSha = repo.refs.get(`refs/heads/${pull.headRef}`) ?? pull.headSha;
-  const baseSha = repo.refs.get(`refs/heads/${pull.baseRef}`) ?? pull.baseSha;
-  const base = mergeBase(repo, baseSha, headSha) ?? baseSha;
-  const atBase = filesAt(repo, base);
-  const atHead = filesAt(repo, headSha);
-  const paths = new Set([...atBase.keys(), ...atHead.keys()]);
-  const out: PullFileDiff[] = [];
-  for (const path of [...paths].sort()) {
-    const oldSha = atBase.get(path);
-    const newSha = atHead.get(path);
-    if (oldSha === newSha) continue;
-    const oldText = oldSha === undefined ? '' : (readObject(repo, oldSha)?.data.toString('utf8') ?? '');
-    const newText = newSha === undefined ? '' : (readObject(repo, newSha)?.data.toString('utf8') ?? '');
-    const counts = lineDiffCounts(oldText, newText);
-    const changeType = oldSha === undefined ? 'ADDED' : newSha === undefined ? 'DELETED' : 'MODIFIED';
-    out.push({ path, additions: counts.additions, deletions: counts.deletions, changeType });
-  }
-  return out;
+  return computePullFileDiffs(repo, pull).map((d) => ({
+    path: d.filename,
+    additions: d.additions,
+    deletions: d.deletions,
+    changeType: d.status === 'added' ? 'ADDED' : d.status === 'removed' ? 'DELETED' : 'MODIFIED',
+  }));
 }
 
 interface Connection {

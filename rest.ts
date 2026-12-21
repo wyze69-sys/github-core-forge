@@ -883,6 +883,48 @@ interface PullShape {
   mergeSha: string | null;
   headRef: string;
   baseRef: string;
+  headSha?: string;
+  baseSha?: string;
+}
+
+export interface PullFileDiffRec {
+  filename: string;
+  sha: string;
+  status: 'added' | 'removed' | 'modified';
+  additions: number;
+  deletions: number;
+  changes: number;
+}
+
+/** Three-dot PR file diff from merge-base(base, head) -> head (falls back to base when no common ancestor exists). */
+export function computePullFileDiffs(repo: RepoRec, pull: PullShape): PullFileDiffRec[] {
+  const headSha = repo.refs.get(branchRef(pull.headRef)) ?? pull.headSha ?? '';
+  const baseSha = repo.refs.get(branchRef(pull.baseRef)) ?? pull.baseSha ?? '';
+  const ancestorSha = (baseSha !== '' && headSha !== '' ? mergeBase(repo, baseSha, headSha) : null) ?? baseSha;
+  const baseTree = ancestorSha === '' ? null : tipTree(repo, ancestorSha);
+  const headTree = headSha === '' ? null : tipTree(repo, headSha);
+  const baseFiles = baseTree === null ? new Map() : listFiles(repo, baseTree);
+  const headFiles = headTree === null ? new Map() : listFiles(repo, headTree);
+  const paths = new Set([...baseFiles.keys(), ...headFiles.keys()]);
+  const files: PullFileDiffRec[] = [];
+  for (const filePath of [...paths].sort()) {
+    const b = baseFiles.get(filePath);
+    const h = headFiles.get(filePath);
+    if (b?.sha === h?.sha) continue;
+    const status = b === undefined ? 'added' : h === undefined ? 'removed' : 'modified';
+    const oldText = b === undefined ? '' : (readObject(repo, b.sha)?.data.toString('utf8') ?? '');
+    const newText = h === undefined ? '' : (readObject(repo, h.sha)?.data.toString('utf8') ?? '');
+    const counts = lineDiffCounts(oldText, newText);
+    files.push({
+      filename: filePath,
+      sha: h?.sha ?? b?.sha ?? '',
+      status,
+      additions: counts.additions,
+      deletions: counts.deletions,
+      changes: counts.additions + counts.deletions,
+    });
+  }
+  return files;
 }
 
 /** True/false mergeability via three-way merge; null when closed or refs are missing. */
@@ -904,6 +946,9 @@ export function pullJson(store: Store, repo: RepoRec, pull: PullShape, origin: s
   const headSha = repo.refs.get(branchRef(pull.headRef)) ?? '';
   const baseSha = repo.refs.get(branchRef(pull.baseRef)) ?? '';
   const mergeable = pullMergeable(repo, pull);
+  const diffs = computePullFileDiffs(repo, pull);
+  const additions = diffs.reduce((sum, f) => sum + f.additions, 0);
+  const deletions = diffs.reduce((sum, f) => sum + f.deletions, 0);
   const side = (ref: string, sha: string): Record<string, unknown> => ({
     label: `${login}:${ref}`,
     ref,
@@ -939,9 +984,9 @@ export function pullJson(store: Store, repo: RepoRec, pull: PullShape, origin: s
     comments_url: `${origin}/api/v3/repos/${login}/${repo.name}/pulls/${pull.number}/comments`,
     statuses_url: `${origin}/api/v3/repos/${login}/${repo.name}/statuses/${headSha}`,
     draft: false,
-    additions: 0,
-    deletions: 0,
-    changed_files: 0,
+    additions,
+    deletions,
+    changed_files: diffs.length,
   };
 }
 
@@ -1080,35 +1125,20 @@ async function routePulls(
     return true;
   }
 
-  // /pulls/{n}/files — the file-level diff between the base and head trees.
+  // /pulls/{n}/files — three-dot file-level diff from merge base to head.
   if (parts.length === 6 && parts[5] === 'files' && method === 'GET') {
     const login = store.login();
-    const baseTree = tipTree(repo, branchRef(pull.baseRef));
-    const headTree = tipTree(repo, branchRef(pull.headRef));
-    const baseFiles = baseTree === null ? new Map() : listFiles(repo, baseTree);
-    const headFiles = headTree === null ? new Map() : listFiles(repo, headTree);
-    const paths = new Set([...baseFiles.keys(), ...headFiles.keys()]);
-    const files: Record<string, unknown>[] = [];
-    for (const path of [...paths].sort()) {
-      const b = baseFiles.get(path);
-      const h = headFiles.get(path);
-      if (b?.sha === h?.sha) continue;
-      const status = b === undefined ? 'added' : h === undefined ? 'removed' : 'modified';
-      const oldText = b === undefined ? '' : (readObject(repo, b.sha)?.data.toString('utf8') ?? '');
-      const newText = h === undefined ? '' : (readObject(repo, h.sha)?.data.toString('utf8') ?? '');
-      const counts = lineDiffCounts(oldText, newText);
-      files.push({
-        sha: h?.sha ?? b?.sha ?? '',
-        filename: path,
-        status,
-        additions: counts.additions,
-        deletions: counts.deletions,
-        changes: counts.additions + counts.deletions,
-        blob_url: `${origin}/api/v3/repos/${login}/${repo.name}/git/blobs/${h?.sha ?? b?.sha ?? ''}`,
-        raw_url: `${origin}/${login}/${repo.name}/raw/${pull.headRef}/${path}`,
-        contents_url: `${origin}/api/v3/repos/${login}/${repo.name}/contents/${path}?ref=${pull.headRef}`,
-      });
-    }
+    const files = computePullFileDiffs(repo, pull).map((d) => ({
+      sha: d.sha,
+      filename: d.filename,
+      status: d.status,
+      additions: d.additions,
+      deletions: d.deletions,
+      changes: d.changes,
+      blob_url: `${origin}/api/v3/repos/${login}/${repo.name}/git/blobs/${d.sha}`,
+      raw_url: `${origin}/${login}/${repo.name}/raw/${pull.headRef}/${d.filename}`,
+      contents_url: `${origin}/api/v3/repos/${login}/${repo.name}/contents/${d.filename}?ref=${pull.headRef}`,
+    }));
     sendJson(res, 200, files);
     return true;
   }

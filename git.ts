@@ -303,9 +303,9 @@ function generations(repo: RepoRec, tipSha: string): Map<string, number> {
       const obj = readObject(repo, sha);
       if (obj === null || obj.type !== 'commit') continue;
       for (const parent of parseCommit(obj.data).parents) {
-        const want = (gens.get(sha) ?? 0) + 1;
-        if ((gens.get(parent) ?? 0) < want) {
-          gens.set(parent, want);
+        const want = (gens.get(parent) ?? 0) + 1;
+        if ((gens.get(sha) ?? 0) < want) {
+          gens.set(sha, want);
           changed = true;
         }
       }
