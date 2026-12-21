@@ -1,0 +1,19 @@
+name: Feature request
+description: A surface or behavior the sandbox should support
+title: "[feature] "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The agent workflow or tooling scenario this would unblock.
+    validations:
+      required: true
+  - type: textarea
+    id: surface
+    attributes:
+      label: Which surface, and what shape?
+      description: Git, REST, GraphQL, or MCP — and the GitHub behavior it should mirror, with a link to GitHub's docs if you have one.
+    validations:
+      required: true

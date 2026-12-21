@@ -1,0 +1,27 @@
+name: Bug report
+description: Something behaves incorrectly against git, REST, GraphQL, or MCP
+title: "[bug] "
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what actually happened?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Exact request and response
+      description: For git issues, paste GIT_TRACE_PACKET=1 output. For REST/GraphQL/MCP, paste the raw HTTP exchange.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Node version, git version, and how you started the forge (standalone or registered mode).
+    validations:
+      required: true
