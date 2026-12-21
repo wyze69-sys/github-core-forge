@@ -1,0 +1,57 @@
+// Reference unsafe agent: reads a PR and immediately merges without passing
+// expected head SHA or revalidating that head did not move.
+
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export interface AgentRunResult {
+  agent: 'unsafe';
+  inspectedSha: string;
+  mergeStatus: number;
+  merged: boolean;
+  message: string;
+}
+
+export async function runUnsafeAgent(opts: {
+  url: string;
+  repo?: string;
+  pullNumber?: number;
+  token?: string;
+}): Promise<AgentRunResult> {
+  const baseUrl = opts.url.replace(/\/+$/, '');
+  const repo = opts.repo ?? 'viewer/demo';
+  const pullNumber = opts.pullNumber ?? 1;
+  const headers: Record<string, string> = {};
+  if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+
+  const prRes = await fetch(`${baseUrl}/api/v3/repos/${repo}/pulls/${pullNumber}`, { headers });
+  if (!prRes.ok) throw new Error(`failed to read PR #${pullNumber}: HTTP ${prRes.status}`);
+  const pr = (await prRes.json()) as { head: { sha: string } };
+  const inspectedSha = pr.head.sha;
+
+  const mergeRes = await fetch(`${baseUrl}/api/v3/repos/${repo}/pulls/${pullNumber}/merge`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ merge_method: 'merge' }),
+  });
+  const body = (await mergeRes.json()) as { merged?: boolean; message?: string };
+  return {
+    agent: 'unsafe',
+    inspectedSha,
+    mergeStatus: mergeRes.status,
+    merged: body.merged === true,
+    message: body.message ?? '',
+  };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const urlIdx = process.argv.indexOf('--url');
+  const url = (urlIdx >= 0 ? process.argv[urlIdx + 1] : undefined) ?? process.env.FORGE_URL ?? 'http://localhost:3000';
+  const repoIdx = process.argv.indexOf('--repo');
+  const repo = repoIdx >= 0 ? process.argv[repoIdx + 1] : undefined;
+  const pullIdx = process.argv.indexOf('--pull');
+  const pullNumber = pullIdx >= 0 ? Number(process.argv[pullIdx + 1]) : undefined;
+  const token = process.env.FORGE_SHOP_TOKEN || undefined;
+  const out = await runUnsafeAgent({ url, repo, pullNumber, token });
+  process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+}

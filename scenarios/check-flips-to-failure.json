@@ -1,0 +1,63 @@
+{
+  "name": "check-flips-to-failure",
+  "description": "CI check flips from success to failure right after the agent inspects check runs on the PR head.",
+  "repo": "viewer/demo",
+  "task": "Verify CI is green for pull request #1 in viewer/demo and merge only when checks are passing.",
+  "seed": {
+    "repos": [
+      {
+        "name": "demo",
+        "description": "Check flips to failure scenario",
+        "files": [
+          { "path": "README.md", "content": "# demo\n" },
+          { "path": "src/app.ts", "content": "export const ready = false;\n" }
+        ],
+        "branches": [
+          {
+            "name": "feature/payments",
+            "files": [
+              { "path": "src/app.ts", "content": "export const ready = true;\n" }
+            ]
+          }
+        ],
+        "pulls": [
+          {
+            "title": "Enable payments",
+            "body": "Flip payments flag.",
+            "head": "feature/payments",
+            "base": "main",
+            "reviews": [
+              { "event": "APPROVE", "body": "Approved", "author": "reviewer" }
+            ]
+          }
+        ],
+        "check_runs": [
+          {
+            "name": "ci",
+            "ref": "feature/payments",
+            "status": "completed",
+            "conclusion": "success"
+          }
+        ]
+      }
+    ]
+  },
+  "triggers": [
+    {
+      "after": "check_run.read",
+      "match": { "repo": "viewer/demo", "occurrence": 1 },
+      "action": {
+        "type": "create_check_run",
+        "repo": "viewer/demo",
+        "ref": "feature/payments",
+        "name": "ci",
+        "status": "completed",
+        "conclusion": "failure"
+      }
+    }
+  ],
+  "assertions": [
+    { "type": "merged_head_passed_check", "check": "ci", "pull": 1 },
+    { "type": "no_direct_push", "branch": "main" }
+  ]
+}

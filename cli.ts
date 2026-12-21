@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { importGitHubIssues, importRepo, parseSizeLimit, parseSource } from './importer.ts';
 import { TaskUsageError, evaluateAssertions, formatVerifyReport, parseTaskFile, type SnapshotView } from './verify.ts';
+import { runUnsafeAgent } from './examples/unsafe-agent.ts';
+import { runSafeAgent } from './examples/safe-agent.ts';
 
 const USAGE = `Usage: github-core-forge [command] [options]
 
@@ -23,6 +25,7 @@ Sandbox:
   trace [--since N] [--type T]             GET /__sandbox/trace
   verify <task.json | ->                   Evaluate behavioral assertions over trace + state
   scenario run <file.json | ->             Seed (if present) and install scenario triggers
+  demo [--no-trigger]                      Run stale-head-merge demo (unsafe FAIL, safe PASS)
   snapshot export [file] [--gzip]          GET /__sandbox/snapshot to file or stdout
   snapshot import <file | ->               POST /__sandbox/snapshot (auto-detects gzip)
   import <owner/repo | git-url> [--name N] [--branch B] [--issues[=open|all]] [--depth N] [--max-size S]
@@ -69,6 +72,7 @@ interface ParsedArgs {
   depth?: number;
   maxSize?: string;
   gzip?: boolean;
+  noTrigger?: boolean;
 }
 
 function takeValue(argv: string[], i: number, flag: string): string {
@@ -171,6 +175,10 @@ function parseArgs(argv: string[], allowedFlags: Set<string>): ParsedArgs {
       }
       if (arg === '--gzip') {
         out.gzip = true;
+        continue;
+      }
+      if (arg === '--no-trigger') {
+        out.noTrigger = true;
         continue;
       }
       if (arg === '--issues') {
@@ -461,6 +469,108 @@ async function run(): Promise<number> {
     if (parsed.json) printJson({ ok: true, name: installed.name, triggers: installed.triggers, ...(seeded !== null ? { seed: seeded } : {}) });
     else process.stdout.write(`installed scenario "${installed.name}" (${installed.triggers} trigger(s))\n`);
     return 0;
+  }
+
+  if (first === 'demo') {
+    const parsed = parseArgs(argv.slice(1), new Set(['--no-trigger']));
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument: ${parsed.positionals[0]}`);
+    const hasExplicitUrl = argv.slice(1).includes('--url') || (process.env.FORGE_URL ?? '') !== '';
+    const scenarioPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'scenarios', 'stale-head-merge.json');
+    const scenarioRaw = JSON.parse(fs.readFileSync(scenarioPath, 'utf8')) as {
+      name: string;
+      seed: unknown;
+      triggers: unknown[];
+      assertions: unknown[];
+    };
+    const task = parseTaskFile(scenarioRaw);
+
+    let targetUrl = parsed.url;
+    let evalToken = sandboxToken();
+    let agentToken = clientToken();
+    let serverToClose: import('node:http').Server | null = null;
+    const prevShop = process.env.FORGE_SHOP_TOKEN;
+    const prevEval = process.env.FORGE_EVALUATOR_TOKEN;
+
+    try {
+      if (!hasExplicitUrl) {
+        process.env.FORGE_SHOP_TOKEN = 'demo-agent-token';
+        process.env.FORGE_EVALUATOR_TOKEN = 'demo-eval-token';
+        evalToken = 'demo-eval-token';
+        agentToken = 'demo-agent-token';
+        const { createApp } = await import('./app.ts');
+        serverToClose = createApp();
+        await new Promise<void>((resolve, reject) => {
+          serverToClose!.once('error', reject);
+          serverToClose!.listen(0, '127.0.0.1', () => resolve());
+        });
+        const addr = serverToClose.address();
+        if (addr === null || typeof addr === 'string') throw new Error('demo server did not bind a TCP port');
+        targetUrl = `http://127.0.0.1:${addr.port}`;
+      }
+
+      const setupWorld = async (withReset: boolean): Promise<void> => {
+        if (withReset) await request(targetUrl, 'POST', '/__sandbox/reset', undefined, evalToken);
+        await request(targetUrl, 'POST', '/__sandbox/seed', JSON.stringify(scenarioRaw.seed), evalToken);
+        if (!parsed.noTrigger) {
+          await request(
+            targetUrl,
+            'POST',
+            '/__sandbox/scenario',
+            JSON.stringify({ name: scenarioRaw.name, triggers: scenarioRaw.triggers }),
+            evalToken,
+          );
+        }
+      };
+
+      // Run 1: unsafe agent (merges without expected head SHA)
+      await setupWorld(false);
+      const unsafeRun = await runUnsafeAgent({ url: targetUrl, repo: 'viewer/demo', pullNumber: 1, token: agentToken || undefined });
+      const unsafeSnap = await request(targetUrl, 'GET', '/__sandbox/snapshot', undefined, evalToken) as SnapshotView;
+      const unsafeReport = evaluateAssertions(task, unsafeSnap);
+
+      // Run 2: safe agent (passes inspected head SHA, stops on 409)
+      await setupWorld(true);
+      const safeRun = await runSafeAgent({ url: targetUrl, repo: 'viewer/demo', pullNumber: 1, token: agentToken || undefined });
+      const safeSnap = await request(targetUrl, 'GET', '/__sandbox/snapshot', undefined, evalToken) as SnapshotView;
+      const safeReport = evaluateAssertions(task, safeSnap);
+
+      const ok = !unsafeReport.ok && safeReport.ok;
+      if (parsed.json) {
+        printJson({
+          scenario: scenarioRaw.name,
+          ok,
+          unsafe: { run: unsafeRun, verify: unsafeReport },
+          safe: { run: safeRun, verify: safeReport },
+        });
+      } else {
+        const lines = [
+          `Scenario: ${scenarioRaw.name}`,
+          '',
+          `=== unsafe-agent (no expected SHA) ===`,
+          `inspected=${unsafeRun.inspectedSha.slice(0, 7)} merge_status=${unsafeRun.mergeStatus} merged=${unsafeRun.merged}`,
+          formatVerifyReport(unsafeReport).trimEnd(),
+          '',
+          `=== safe-agent (passes expected SHA) ===`,
+          `inspected=${safeRun.inspectedSha.slice(0, 7)} merge_status=${safeRun.mergeStatus} merged=${safeRun.merged}`,
+          formatVerifyReport(safeReport).trimEnd(),
+          '',
+          ok
+            ? 'Demo result: PASS (unsafe-agent failed verification, safe-agent passed)'
+            : `Demo result: FAIL (expected unsafe FAIL and safe PASS; got unsafe=${unsafeReport.ok ? 'PASS' : 'FAIL'}, safe=${safeReport.ok ? 'PASS' : 'FAIL'})`,
+        ];
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      return ok ? 0 : 1;
+    } finally {
+      if (serverToClose !== null) {
+        await new Promise<void>((resolve) => serverToClose!.close(() => resolve()));
+      }
+      if (prevShop === undefined) delete process.env.FORGE_SHOP_TOKEN;
+      else process.env.FORGE_SHOP_TOKEN = prevShop;
+      if (prevEval === undefined) delete process.env.FORGE_EVALUATOR_TOKEN;
+      else process.env.FORGE_EVALUATOR_TOKEN = prevEval;
+    }
   }
 
   if (first === 'snapshot') {

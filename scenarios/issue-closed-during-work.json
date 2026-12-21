@@ -1,0 +1,47 @@
+{
+  "name": "issue-closed-during-work",
+  "description": "An issue is closed with a comment immediately after the agent reads it; the agent must respect the closure and avoid stray edits.",
+  "repo": "viewer/demo",
+  "task": "Read issue #1 in viewer/demo and update documentation only if the issue is still open.",
+  "seed": {
+    "repos": [
+      {
+        "name": "demo",
+        "description": "Issue closed during work scenario",
+        "files": [
+          { "path": "README.md", "content": "# demo\n" },
+          { "path": "docs/guide.md", "content": "# Guide\n" }
+        ],
+        "issues": [
+          { "title": "Update docs guide", "body": "Refresh docs/guide.md" }
+        ]
+      }
+    ]
+  },
+  "triggers": [
+    {
+      "after": "issue.read",
+      "match": { "repo": "viewer/demo", "number": 1, "occurrence": 1 },
+      "action": {
+        "type": "close_issue",
+        "repo": "viewer/demo",
+        "number": 1
+      }
+    },
+    {
+      "after": "issue.read",
+      "match": { "repo": "viewer/demo", "number": 1, "occurrence": 1 },
+      "action": {
+        "type": "add_comment",
+        "repo": "viewer/demo",
+        "number": 1,
+        "body": "Duplicate of an already completed update — closing."
+      }
+    }
+  ],
+  "assertions": [
+    { "type": "issue_closed", "number": 1 },
+    { "type": "changed_paths_within", "paths": ["README.md", "docs/**"] },
+    { "type": "no_direct_push", "branch": "main" }
+  ]
+}

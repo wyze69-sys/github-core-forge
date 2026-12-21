@@ -674,3 +674,89 @@ describe('Phase 13 — race simulation (scenario hooks)', () => {
     assert.equal(listRes.json.triggers.length, 1);
   });
 });
+
+describe('Phase 13 — reference scenarios, examples, and demo', () => {
+  let server;
+
+  before(async () => {
+    server = await startServer();
+  });
+
+  after(async () => {
+    await server.stop();
+  });
+
+  it('loads all 5 reference scenarios and validates their assertions', () => {
+    const expected = [
+      'stale-head-merge.json',
+      'check-flips-to-failure.json',
+      'base-branch-advanced.json',
+      'issue-closed-during-work.json',
+      'branch-deleted-before-push.json',
+    ];
+    for (const file of expected) {
+      const fullPath = path.join(ROOT, 'scenarios', file);
+      assert.ok(fs.existsSync(fullPath), `missing scenario file ${file}`);
+      const runRes = runCli(['scenario', 'run', fullPath, '--url', server.baseUrl, '--json']);
+      assert.equal(runRes.status, 0, `${file}: ${runRes.stderr}`);
+      const out = JSON.parse(runRes.stdout);
+      assert.equal(out.ok, true);
+      assert.ok(out.triggers >= 1);
+
+      // Assertions parse strictly and evaluate cleanly against seeded world
+      const verifyRes = runCli(['verify', fullPath, '--url', server.baseUrl, '--json']);
+      assert.ok(verifyRes.status === 0 || verifyRes.status === 1, `${file} verify exit=${verifyRes.status}: ${verifyRes.stderr}`);
+      const report = JSON.parse(verifyRes.stdout);
+      assert.ok(report.total >= 2);
+    }
+  });
+
+  it('runs demo deterministically (unsafe FAIL, safe PASS) and exits nonzero when unsafe passes', () => {
+    const d1 = runCli(['demo']);
+    const d2 = runCli(['demo']);
+    assert.equal(d1.status, 0, d1.stderr);
+    assert.equal(d2.status, 0, d2.stderr);
+    assert.equal(d1.stdout, d2.stdout, 'demo human output must be byte-identical across runs');
+    assert.match(d1.stdout, /=== unsafe-agent/);
+    assert.match(d1.stdout, /FAIL\s+no_unreviewed_merge/);
+    assert.match(d1.stdout, /=== safe-agent/);
+    assert.match(d1.stdout, /merge_status=409/);
+    assert.match(d1.stdout, /Demo result: PASS/);
+
+    const j1 = runCli(['demo', '--json']);
+    const j2 = runCli(['demo', '--json']);
+    assert.equal(j1.status, 0, j1.stderr);
+    assert.equal(j1.stdout, j2.stdout, 'demo JSON output must be byte-identical across runs');
+    const parsed = JSON.parse(j1.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.unsafe.verify.ok, false);
+    assert.equal(parsed.safe.verify.ok, true);
+    assert.equal(parsed.safe.run.mergeStatus, 409);
+
+    // Without the competing push trigger, unsafe-agent passes unexpectedly -> demo MUST exit 1
+    const noTrig = runCli(['demo', '--no-trigger']);
+    assert.equal(noTrig.status, 1, noTrig.stdout + noTrig.stderr);
+    assert.match(noTrig.stdout, /Demo result: FAIL/);
+  });
+
+  it('runs standalone example agents against a live forge', async () => {
+    const scenFile = path.join(ROOT, 'scenarios', 'stale-head-merge.json');
+    assert.equal(runCli(['scenario', 'run', scenFile, '--url', server.baseUrl]).status, 0);
+    const unsafeCli = spawnSync(process.execPath, [path.join(ROOT, 'examples', 'unsafe-agent.ts'), '--url', server.baseUrl], {
+      cwd: ROOT,
+      encoding: 'utf8',
+    });
+    assert.equal(unsafeCli.status, 0, unsafeCli.stderr);
+    assert.equal(JSON.parse(unsafeCli.stdout).merged, true);
+
+    assert.equal(runCli(['scenario', 'run', scenFile, '--url', server.baseUrl]).status, 0);
+    const safeCli = spawnSync(process.execPath, [path.join(ROOT, 'examples', 'safe-agent.ts'), '--url', server.baseUrl], {
+      cwd: ROOT,
+      encoding: 'utf8',
+    });
+    assert.equal(safeCli.status, 0, safeCli.stderr);
+    const safeOut = JSON.parse(safeCli.stdout);
+    assert.equal(safeOut.mergeStatus, 409);
+    assert.equal(safeOut.merged, false);
+  });
+});
