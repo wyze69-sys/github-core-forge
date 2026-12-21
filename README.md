@@ -49,11 +49,16 @@ cd demo && echo hello > README.md && git add . && git commit -m init
 git push origin HEAD:main
 ```
 
-Set `PORT` to bind a specific port instead of a kernel-chosen one.
+Set `PORT` to bind a specific port instead of a kernel-chosen one. You can also run it in Docker:
+
+```sh
+docker build -t github-core-forge .
+docker run --rm -p 3000:3000 github-core-forge
+```
 
 ## MCP tools
 
-`POST /mcp` speaks JSON-RPC 2.0 over streamable HTTP (modern `server/discover` and legacy `initialize` handshakes) with 14 tools operating directly on the shared store:
+`POST /mcp` speaks JSON-RPC 2.0 over streamable HTTP (modern `server/discover` and legacy `initialize` handshakes) with 14 tools operating directly on the shared store. Every repo-taking tool accepts either `owner` + `repo` or a combined `repo: "owner/name"`.
 
 - `create_repo` — create a repository owned by the authenticated user.
 - `get_repo` — get a repository by owner and name.
@@ -70,9 +75,37 @@ Set `PORT` to bind a specific port instead of a kernel-chosen one.
 - `merge_pull_request` — squash-merge a pull request into its base branch.
 - `add_comment` — add a comment to an issue or pull request by number.
 
-## Sandbox reset
+### Agent workflow example (MCP-only)
 
-Outside the GitHub-compatible API surface, `POST /__sandbox/reset` clears the in-memory store back to its fresh-process state (repos, issues, PRs, counters, and logical clock) without restarting the process. When `FORGE_SHOP_TOKEN` is set, the same `Authorization: Bearer <token>` guard applies.
+```sh
+# 1. Create a repo
+curl -s localhost:<port>/mcp -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_repo","arguments":{"name":"demo"}}}'
+# 2. Commit a file on main
+curl -s localhost:<port>/mcp -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"commit_file","arguments":{"repo":"viewer/demo","path":"README.md","content":"v1\n","message":"init"}}}'
+# 3. Branch, edit, open PR, and merge
+curl -s localhost:<port>/mcp -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_branch","arguments":{"repo":"viewer/demo","name":"feature"}}}'
+curl -s localhost:<port>/mcp -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"commit_file","arguments":{"repo":"viewer/demo","branch":"feature","path":"README.md","content":"v2\n","message":"update"}}}'
+curl -s localhost:<port>/mcp -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"create_pull_request","arguments":{"repo":"viewer/demo","title":"Update README","head":"feature","base":"main"}}}'
+curl -s localhost:<port>/mcp -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"merge_pull_request","arguments":{"repo":"viewer/demo","pull_number":1}}}'
+```
+
+## Sandbox controls
+
+Outside the GitHub-compatible API surface, two endpoints let a harness manage state without restarting the process. When `FORGE_SHOP_TOKEN` is set, both require `Authorization: Bearer <token>`.
+
+- `POST /__sandbox/reset` — clears the in-memory store back to its fresh-process state (repos, issues, PRs, counters, and logical clock).
+- `POST /__sandbox/seed` — validates the JSON world description, resets the store, and deterministically builds the specified repos, files, branches, and issues. Unknown fields return `400` without resetting existing state.
+
+```sh
+curl -s -X POST localhost:<port>/__sandbox/seed -H 'content-type: application/json' \
+  -d '{"repos":[{"name":"demo","description":"Seeded demo","files":[{"path":"README.md","content":"# demo\n"}],"branches":[{"name":"feature","files":[{"path":"notes.txt","content":"wip\n"}]}],"issues":[{"title":"First issue","body":"..."}]}]}'
+```
 
 ## How it's built
 

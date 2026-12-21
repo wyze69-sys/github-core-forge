@@ -325,6 +325,126 @@ describe('standalone server', () => {
     assert.equal(again.id, 5000);
     assert.ok(again.id <= first.id);
   });
+
+  it('POST /__sandbox/seed builds a deterministic world and rejects invalid input', async () => {
+    const seed = {
+      repos: [
+        {
+          name: 'demo',
+          description: 'Seeded demo',
+          files: [{ path: 'README.md', content: '# demo\n' }],
+          branches: [{ name: 'feature', files: [{ path: 'notes.txt', content: 'wip\n' }] }],
+          issues: [{ title: 'First issue', body: 'Hello from seed' }],
+        },
+      ],
+    };
+
+    const res1 = await fetch(`${server.baseUrl}/__sandbox/seed`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(seed),
+    });
+    assert.equal(res1.status, 200);
+    const body1 = await res1.text();
+    const summary1 = JSON.parse(body1);
+    assert.equal(summary1.ok, true);
+    assert.equal(summary1.repos[0].name, 'demo');
+    assert.equal(summary1.repos[0].id, 5000);
+    assert.deepEqual(summary1.repos[0].branches, ['feature', 'main']);
+    assert.deepEqual(summary1.repos[0].issues, [1]);
+    assert.match(summary1.repos[0].head_sha, /^[0-9a-f]{40}$/);
+
+    // Apply again: must be byte-identical (same SHAs, same ids).
+    const res2 = await fetch(`${server.baseUrl}/__sandbox/seed`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(seed),
+    });
+    assert.equal(res2.status, 200);
+    assert.equal(await res2.text(), body1);
+
+    // Unknown field is rejected without wiping the seeded repo.
+    const bad = await fetch(`${server.baseUrl}/__sandbox/seed`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ repos: [{ name: 'x', extra: true }] }),
+    });
+    assert.equal(bad.status, 400);
+    const badBody = await bad.json();
+    assert.match(badBody.message, /unknown field "extra"/);
+
+    // Duplicate repo name is rejected before resetting.
+    const dup = await fetch(`${server.baseUrl}/__sandbox/seed`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ repos: [{ name: 'a' }, { name: 'a' }] }),
+    });
+    assert.equal(dup.status, 400);
+    assert.match((await dup.json()).message, /duplicate repository name/);
+
+    // Store still contains the valid seeded repo.
+    const reposRes = await fetch(`${server.baseUrl}/api/v3/user/repos`);
+    const repos = await reposRes.json();
+    assert.deepEqual(repos.map((r) => r.name), ['demo']);
+  });
+
+  it('MCP accepts combined owner/repo and rejects conflicting owner', async () => {
+    const call = async (name, args) => {
+      const res = await fetch(`${server.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      });
+      return (await res.json()).result;
+    };
+
+    const ok = await call('get_repo', { repo: 'viewer/demo' });
+    assert.equal(ok.isError, false);
+    assert.equal(ok.structuredContent.name, 'demo');
+
+    const readme = await call('read_file', { repo: 'viewer/demo', path: 'README.md' });
+    assert.equal(readme.isError, false);
+    assert.equal(readme.structuredContent.content, '# demo\n');
+
+    const conflict = await call('get_repo', { owner: 'other', repo: 'viewer/demo' });
+    assert.equal(conflict.isError, true);
+    assert.match(conflict.content[0].text, /Conflicting owner/);
+  });
+});
+
+describe('bin shim', () => {
+  it('boots via bin/github-core-forge.js and serves /healthz', async () => {
+    const { spawn } = await import('node:child_process');
+    const root = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+    const child = spawn(process.execPath, [path.join(root, 'bin', 'github-core-forge.js')], {
+      cwd: root,
+      env: { ...process.env, PORT: '0', FORGE_ENV_URL: '', FORGE_SHOP_TOKEN: '' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      const port = await new Promise((resolve, reject) => {
+        let out = '';
+        const timer = setTimeout(() => reject(new Error('bin shim did not boot in 10s')), 10_000);
+        child.stdout.on('data', (d) => {
+          out += d.toString('utf8');
+          const m = /\[entry\] listening on port (\d+)/.exec(out);
+          if (m) {
+            clearTimeout(timer);
+            resolve(Number(m[1]));
+          }
+        });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`bin shim exited early (${code})`));
+        });
+      });
+      const res = await fetch(`http://127.0.0.1:${port}/healthz`);
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { ok: true });
+    } finally {
+      child.kill('SIGTERM');
+    }
+  });
 });
 
 describe('auth guard on reset', () => {
