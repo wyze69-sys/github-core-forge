@@ -553,13 +553,14 @@ process.stdout.on('error', (err: NodeJS.ErrnoException) => {
 
 try {
   const code = await run();
-  if (code !== 0) process.exit(code);
+  if (code !== 0) process.exitCode = code;
 } catch (err) {
   if (err instanceof UsageError) {
     process.stderr.write(`error: ${err.message}\n`);
-    process.exit(2);
+    process.exitCode = 2;
+  } else {
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`error: ${message}\n`);
+    process.exitCode = 1;
   }
-  const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`error: ${message}\n`);
-  process.exit(1);
 }
