@@ -1,0 +1,430 @@
+// CLI client for github-core-forge. Bare invocation (or `serve`) boots the
+// standalone server; all other subcommands talk HTTP to a running forge.
+// Exit codes: 0 success, 1 server/HTTP/IO error, 2 usage error.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const USAGE = `Usage: github-core-forge [command] [options]
+
+Server:
+  (no args)                                Boot standalone server
+  serve [--port N]                         Boot standalone server (explicit)
+
+Sandbox:
+  health                                   GET /healthz
+  reset                                    POST /__sandbox/reset
+  seed <file.json | ->                     POST /__sandbox/seed from file or stdin
+  snapshot export [file]                   GET /__sandbox/snapshot to file or stdout
+  snapshot import <file | ->               POST /__sandbox/snapshot from file or stdin
+
+Forge:
+  repos                                    List repositories
+  issues <owner/repo> [--state S]          List issues (S: open|closed|all)
+  issue create <owner/repo> --title "..." [--body "..."]
+  prs <owner/repo> [--state S]             List pull requests (S: open|closed|all)
+  checks <owner/repo> [ref]                Combined status + runs (default: default branch)
+  tools                                    List MCP tools
+
+Global options:
+  --url <url>                              Forge URL (or FORGE_URL, default http://localhost:3000)
+  --json                                   Machine-readable JSON output
+  --help, -h                               Show this help
+  --version, -v                            Show package version
+`;
+
+class UsageError extends Error {}
+
+function readPackageVersion(): string {
+  const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+  return pkg.version ?? '0.0.0';
+}
+
+interface ParsedArgs {
+  positionals: string[];
+  url: string;
+  json: boolean;
+  help: boolean;
+  version: boolean;
+  port?: number;
+  state?: string;
+  title?: string;
+  body?: string;
+}
+
+function takeValue(argv: string[], i: number, flag: string): string {
+  const value = argv[i + 1];
+  if (value === undefined) throw new UsageError(`missing value for ${flag}`);
+  return value;
+}
+
+function parseArgs(argv: string[], allowedFlags: Set<string>): ParsedArgs {
+  const out: ParsedArgs = {
+    positionals: [],
+    url: (process.env.FORGE_URL ?? 'http://localhost:3000').replace(/\/+$/, ''),
+    json: false,
+    help: false,
+    version: false,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] as string;
+    if (arg === '--') {
+      out.positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg === '--help' || arg === '-h') {
+      out.help = true;
+      continue;
+    }
+    if (arg === '--version' || arg === '-v') {
+      out.version = true;
+      continue;
+    }
+    if (arg === '--json') {
+      out.json = true;
+      continue;
+    }
+    if (arg === '--url') {
+      out.url = takeValue(argv, i, '--url').replace(/\/+$/, '');
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--')) {
+      if (!allowedFlags.has(arg)) throw new UsageError(`unknown flag: ${arg}`);
+      if (arg === '--port') {
+        const raw = takeValue(argv, i, '--port');
+        const num = Number(raw);
+        if (!Number.isInteger(num) || num < 0 || num > 65535) throw new UsageError(`invalid --port: ${raw}`);
+        out.port = num;
+        i += 1;
+        continue;
+      }
+      if (arg === '--state') {
+        const raw = takeValue(argv, i, '--state');
+        if (raw !== 'open' && raw !== 'closed' && raw !== 'all') {
+          throw new UsageError(`invalid --state: ${raw} (expected open, closed, or all)`);
+        }
+        out.state = raw;
+        i += 1;
+        continue;
+      }
+      if (arg === '--title') {
+        out.title = takeValue(argv, i, '--title');
+        i += 1;
+        continue;
+      }
+      if (arg === '--body') {
+        out.body = takeValue(argv, i, '--body');
+        i += 1;
+        continue;
+      }
+    }
+    if (arg.startsWith('-') && arg !== '-') {
+      throw new UsageError(`unknown flag: ${arg}`);
+    }
+    out.positionals.push(arg);
+  }
+  return out;
+}
+
+function splitOwnerRepo(spec: string | undefined): [string, string] {
+  if (!spec) throw new UsageError('missing <owner/repo> argument');
+  const slash = spec.indexOf('/');
+  if (slash <= 0 || slash === spec.length - 1 || spec.indexOf('/', slash + 1) !== -1) {
+    throw new UsageError(`invalid repository "${spec}" (expected owner/repo)`);
+  }
+  return [spec.slice(0, slash), spec.slice(slash + 1)];
+}
+
+async function readInput(file: string): Promise<string> {
+  if (file === '-') {
+    const chunks: Buffer[] = [];
+    for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+    return Buffer.concat(chunks).toString('utf8');
+  }
+  return fs.readFileSync(file, 'utf8');
+}
+
+function authHeaders(hasBody: boolean): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (hasBody) headers['content-type'] = 'application/json';
+  const token = process.env.FORGE_SHOP_TOKEN ?? '';
+  if (token !== '') headers.authorization = `Bearer ${token}`;
+  return headers;
+}
+
+async function request(baseUrl: string, method: string, reqPath: string, rawBody?: string): Promise<unknown> {
+  const res = await fetch(`${baseUrl}${reqPath}`, {
+    method,
+    headers: authHeaders(rawBody !== undefined),
+    body: rawBody,
+  });
+  const text = await res.text();
+  let data: unknown = text;
+  if (text.trim() !== '') {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = text;
+    }
+  }
+  if (!res.ok) {
+    const msg = typeof data === 'object' && data !== null && 'message' in data
+      ? String((data as { message: unknown }).message)
+      : text.trim() || res.statusText;
+    throw new Error(`HTTP ${res.status}: ${msg}`);
+  }
+  return data;
+}
+
+function printJson(value: unknown): void {
+  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+async function run(): Promise<number> {
+  const argv = process.argv.slice(2);
+  if (argv.length === 0) {
+    await import('./main.ts');
+    return 0;
+  }
+
+  const first = argv[0] as string;
+  if (first === '--help' || first === '-h') {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  if (first === '--version' || first === '-v') {
+    process.stdout.write(`${readPackageVersion()}\n`);
+    return 0;
+  }
+
+  if (first === 'serve') {
+    const parsed = parseArgs(argv.slice(1), new Set(['--port']));
+    if (parsed.help) {
+      process.stdout.write(USAGE);
+      return 0;
+    }
+    if (parsed.positionals.length > 0) {
+      throw new UsageError(`unexpected argument: ${parsed.positionals[0]}`);
+    }
+    if (parsed.port !== undefined) process.env.PORT = String(parsed.port);
+    await import('./main.ts');
+    return 0;
+  }
+
+  if (first === 'health') {
+    const parsed = parseArgs(argv.slice(1), new Set());
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument: ${parsed.positionals[0]}`);
+    const data = await request(parsed.url, 'GET', '/healthz');
+    if (parsed.json) printJson(data);
+    else process.stdout.write('ok\n');
+    return 0;
+  }
+
+  if (first === 'reset') {
+    const parsed = parseArgs(argv.slice(1), new Set());
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument: ${parsed.positionals[0]}`);
+    const data = await request(parsed.url, 'POST', '/__sandbox/reset');
+    if (parsed.json) printJson(data);
+    else process.stdout.write('reset ok\n');
+    return 0;
+  }
+
+  if (first === 'seed') {
+    const parsed = parseArgs(argv.slice(1), new Set());
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    const file = parsed.positionals[0];
+    if (!file) throw new UsageError('missing <file.json> argument (use - for stdin)');
+    if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
+    const raw = await readInput(file);
+    const data = await request(parsed.url, 'POST', '/__sandbox/seed', raw) as {
+      ok: boolean;
+      repos: { name: string; branches: string[]; issues: number[]; head_sha: string | null }[];
+    };
+    if (parsed.json) printJson(data);
+    else {
+      for (const r of data.repos) {
+        process.stdout.write(`${r.name}  branches=[${r.branches.join(',')}]  issues=${r.issues.length}  head=${r.head_sha?.slice(0, 7) ?? 'empty'}\n`);
+      }
+    }
+    return 0;
+  }
+
+  if (first === 'snapshot') {
+    const sub = argv[1];
+    if (sub === 'export') {
+      const parsed = parseArgs(argv.slice(2), new Set());
+      if (parsed.help) { process.stdout.write(USAGE); return 0; }
+      if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
+      const outFile = parsed.positionals[0];
+      const data = await request(parsed.url, 'GET', '/__sandbox/snapshot');
+      const text = `${JSON.stringify(data)}\n`;
+      if (outFile !== undefined) {
+        fs.writeFileSync(outFile, text, 'utf8');
+        if (parsed.json) printJson({ ok: true, file: outFile });
+        else process.stdout.write(`exported snapshot to ${outFile}\n`);
+      } else {
+        process.stdout.write(text);
+      }
+      return 0;
+    }
+    if (sub === 'import') {
+      const parsed = parseArgs(argv.slice(2), new Set());
+      if (parsed.help) { process.stdout.write(USAGE); return 0; }
+      const file = parsed.positionals[0];
+      if (!file) throw new UsageError('missing <file> argument (use - for stdin)');
+      if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
+      const raw = await readInput(file);
+      const data = await request(parsed.url, 'POST', '/__sandbox/snapshot', raw) as { ok: boolean; repos: number };
+      if (parsed.json) printJson(data);
+      else process.stdout.write(`imported ${data.repos} repo(s)\n`);
+      return 0;
+    }
+    throw new UsageError(`unknown snapshot subcommand: ${sub ?? '(missing)'} (expected export or import)`);
+  }
+
+  if (first === 'repos') {
+    const parsed = parseArgs(argv.slice(1), new Set());
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument: ${parsed.positionals[0]}`);
+    const repos = await request(parsed.url, 'GET', '/api/v3/user/repos') as { full_name: string; default_branch: string }[];
+    if (parsed.json) printJson(repos);
+    else if (repos.length === 0) process.stdout.write('(no repositories)\n');
+    else {
+      for (const r of repos) process.stdout.write(`${r.full_name}  (${r.default_branch})\n`);
+    }
+    return 0;
+  }
+
+  if (first === 'issues') {
+    const parsed = parseArgs(argv.slice(1), new Set(['--state']));
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
+    const [owner, repo] = splitOwnerRepo(parsed.positionals[0]);
+    const state = parsed.state ?? 'open';
+    const items = await request(
+      parsed.url,
+      'GET',
+      `/api/v3/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues?state=${encodeURIComponent(state)}`,
+    ) as { number: number; state: string; title: string }[];
+    if (parsed.json) printJson(items);
+    else if (items.length === 0) process.stdout.write('(no issues)\n');
+    else {
+      for (const item of items) process.stdout.write(`#${item.number}  [${item.state}]  ${item.title}\n`);
+    }
+    return 0;
+  }
+
+  if (first === 'issue') {
+    const sub = argv[1];
+    if (sub !== 'create') throw new UsageError(`unknown issue subcommand: ${sub ?? '(missing)'} (expected create)`);
+    const parsed = parseArgs(argv.slice(2), new Set(['--title', '--body']));
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
+    const [owner, repo] = splitOwnerRepo(parsed.positionals[0]);
+    if (!parsed.title) throw new UsageError('missing required flag: --title');
+    const created = await request(
+      parsed.url,
+      'POST',
+      `/api/v3/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues`,
+      JSON.stringify({ title: parsed.title, body: parsed.body ?? '' }),
+    ) as { number: number; title: string };
+    if (parsed.json) printJson(created);
+    else process.stdout.write(`#${created.number}  ${created.title}\n`);
+    return 0;
+  }
+
+  if (first === 'prs') {
+    const parsed = parseArgs(argv.slice(1), new Set(['--state']));
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
+    const [owner, repo] = splitOwnerRepo(parsed.positionals[0]);
+    const state = parsed.state ?? 'open';
+    const items = await request(
+      parsed.url,
+      'GET',
+      `/api/v3/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls?state=${encodeURIComponent(state)}`,
+    ) as { number: number; state: string; title: string; head?: { ref?: string }; base?: { ref?: string } }[];
+    if (parsed.json) printJson(items);
+    else if (items.length === 0) process.stdout.write('(no pull requests)\n');
+    else {
+      for (const item of items) {
+        const refs = item.head?.ref && item.base?.ref ? `  (${item.head.ref} -> ${item.base.ref})` : '';
+        process.stdout.write(`#${item.number}  [${item.state}]  ${item.title}${refs}\n`);
+      }
+    }
+    return 0;
+  }
+
+  if (first === 'checks') {
+    const parsed = parseArgs(argv.slice(1), new Set());
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    if (parsed.positionals.length > 2) throw new UsageError(`unexpected argument: ${parsed.positionals[2]}`);
+    const [owner, repo] = splitOwnerRepo(parsed.positionals[0]);
+    let ref = parsed.positionals[1];
+    if (!ref) {
+      const repoData = await request(
+        parsed.url,
+        'GET',
+        `/api/v3/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+      ) as { default_branch: string };
+      ref = repoData.default_branch;
+    }
+    const encodedRef = ref.split('/').map(encodeURIComponent).join('/');
+    const status = await request(
+      parsed.url,
+      'GET',
+      `/api/v3/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodedRef}/status`,
+    ) as {
+      state: string;
+      sha: string;
+      statuses: { context: string; status: string; conclusion: string | null }[];
+    };
+    if (parsed.json) printJson(status);
+    else {
+      process.stdout.write(`${status.state}  (${ref} @ ${status.sha.slice(0, 7)})\n`);
+      for (const run of status.statuses) {
+        const outcome = run.conclusion ?? run.status;
+        process.stdout.write(`  ${run.context}: ${outcome}\n`);
+      }
+    }
+    return 0;
+  }
+
+  if (first === 'tools') {
+    const parsed = parseArgs(argv.slice(1), new Set());
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument: ${parsed.positionals[0]}`);
+    const body = await request(
+      parsed.url,
+      'POST',
+      '/mcp',
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    ) as { result?: { tools?: { name: string; description: string }[] } };
+    const tools = body.result?.tools ?? [];
+    if (parsed.json) printJson(tools);
+    else {
+      for (const t of tools) process.stdout.write(`${t.name} — ${t.description}\n`);
+    }
+    return 0;
+  }
+
+  throw new UsageError(`unknown command: ${first}`);
+}
+
+try {
+  const code = await run();
+  if (code !== 0) process.exit(code);
+} catch (err) {
+  if (err instanceof UsageError) {
+    process.stderr.write(`error: ${err.message}\n`);
+    process.exit(2);
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`error: ${message}\n`);
+  process.exit(1);
+}
