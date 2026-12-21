@@ -67,6 +67,7 @@ The same `github-core-forge` bin boots the server when called with no arguments,
 | `github-core-forge health` | `GET /healthz` |
 | `github-core-forge reset` | `POST /__sandbox/reset` |
 | `github-core-forge seed <file.json \| ->` | `POST /__sandbox/seed` from file or stdin |
+| `github-core-forge events [--since N] [--type T]` | `GET /__sandbox/events` (filtered event log) |
 | `github-core-forge snapshot export [file]` | `GET /__sandbox/snapshot` to file or stdout |
 | `github-core-forge snapshot import <file \| ->` | `POST /__sandbox/snapshot` from file or stdin |
 | `github-core-forge repos` | List repositories |
@@ -137,10 +138,11 @@ curl -s localhost:<port>/mcp -H 'content-type: application/json' \
 
 Outside the GitHub-compatible API surface, these endpoints let a harness manage state without restarting the process. When `FORGE_SHOP_TOKEN` is set, all of them require `Authorization: Bearer <token>`.
 
-- `POST /__sandbox/reset` — clears the in-memory store back to its fresh-process state (repos, issues, PRs, check runs, counters, and logical clock).
-- `POST /__sandbox/seed` — validates the JSON world description, resets the store, and deterministically builds the specified repos, files, branches, and issues. Unknown fields return `400` without resetting existing state.
-- `GET /__sandbox/snapshot` — exports the entire store (viewer login, counters, and every repo's objects as base64, refs, labels, issues, pulls, and check runs) in canonical sorted JSON (`version: 1`). Snapshots contain full repository contents — treat them like the code itself.
-- `POST /__sandbox/snapshot` — strictly validates a snapshot (version, fields, base64, and ref integrity) before replacing the store wholesale. Returns `400` without altering existing state on any validation error.
+- `POST /__sandbox/reset` — clears the in-memory store back to its fresh-process state (repos, issues, PRs, check runs, events, counters, and logical clock).
+- `POST /__sandbox/seed` — validates the JSON world description, resets the store, and deterministically builds the specified repos, files, branches, and issues (emitting the implied events from a clean log). Unknown fields return `400` without resetting existing state.
+- `GET /__sandbox/events` — returns the deterministic, inspect-only domain event log in monotonic `seq` order (`repository.created`, `create.branch`, `push.pushed`, `issues.opened|closed`, `issue_comment.created`, `pull_request.opened|merged`, `check_run.created|completed`). Supports `?since=<seq>` and `?type=<type>`. No outbound webhooks are ever sent.
+- `GET /__sandbox/snapshot` — exports the entire store (viewer login, counters, every repo's objects as base64, refs, labels, issues, pulls, check runs, and events) in canonical sorted JSON (`version: 2`). Snapshots contain full repository contents — treat them like the code itself.
+- `POST /__sandbox/snapshot` — strictly validates a snapshot (`version: 1` or `2`, fields, base64, and ref integrity) before replacing the store wholesale. Returns `400` without altering existing state on any validation error. Importing a `version: 1` snapshot initializes an empty event log.
 
 ```sh
 curl -s -X POST localhost:<port>/__sandbox/seed -H 'content-type: application/json' \
@@ -167,6 +169,7 @@ Design notes:
 - **No git binary, no database.** Objects, refs, and metadata live in the process's own store; packfiles are built and parsed in code.
 - **Deterministic by construction.** A logical clock replaces wall time, so identical request sequences produce identical state — runs are reproducible and testable.
 - **One store, four views.** A push over git HTTP is immediately visible through REST, GraphQL, and MCP, because there is only one source of truth.
+- **Concurrency semantics.** Request bodies are read asynchronously, and every store mutation runs synchronously afterward inside the single-threaded Node.js event loop with no intermediate `await` points. Concurrent writes (e.g. 20 simultaneous `commit_file` or `create_issue` calls) are therefore atomic and strictly serialized: every write lands with a linear commit chain, unique issue numbers, and monotonic event `seq` values. Multi-agent stress tests cover concurrent commits, issues, and mixed bursts.
 
 ## Status
 

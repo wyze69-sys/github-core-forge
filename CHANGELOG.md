@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- Deterministic inspect-only events log recorded across REST, MCP, GraphQL, git push, and seed (`repository.created`, `create.branch`, `push.pushed`, `issues.opened|closed`, `issue_comment.created`, `pull_request.opened|merged`, `check_run.created|completed`).
+- `GET /__sandbox/events` endpoint (with `?since=<seq>` and `?type=<type>` filters, behind `FORGE_SHOP_TOKEN`) and `github-core-forge events [--since N] [--type T]` CLI command.
+- Snapshot format bumped to `version: 2` to include `events` and `counters.eventSeq`; importing `version: 1` snapshots remains supported (initializes an empty event log).
+- Concurrency stress tests covering 20 concurrent `commit_file` calls, 20 concurrent `create_issue` calls, and a mixed burst (commits + PR + check runs).
+
 ## [0.2.1] - 2026-12-21
 
 ### Fixed
