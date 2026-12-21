@@ -18,9 +18,18 @@ All notable changes to this project are documented here. The format follows [Kee
 - Rate-limit handling stops cleanly on HTTP 403/429 with the reset time from headers, suggests `GITHUB_TOKEN`, and reports exact counts imported before the limit while keeping the already-landed repository.
 - Recorded GitHub API contract fixtures in `test/fixtures/` covering provenance footers, label reuse, missing-branch PRs, `--issues=open`, rate-limit errors, `--branch` + `--depth`, gzip snapshots, and tarball fallback.
 - `PATCH /api/v3/repos/{owner}/{repo}/pulls/{n}` for updating PR title, body, and open/closed state (syncing shadow issue state and recording `pull_request.closed` / `pull_request.reopened` events).
+- Expected-SHA merge guard on `performSquashMerge` across REST (`sha`, returning `409` on mismatch), MCP (`expected_head_sha`), and GraphQL (`expectedHeadOid`), leaving refs, PR state, and events unchanged when the head has moved.
+- `FORGE_EVALUATOR_TOKEN` separation: when set, `/__sandbox/*` requires the evaluator token (`FORGE_SHOP_TOKEN` receives `403` on sandbox routes while keeping REST/MCP/GraphQL/git access). CLI sends `FORGE_EVALUATOR_TOKEN` automatically for sandbox commands and `import`.
+- `COMPATIBILITY.md` claims matrix documenting supported, partial, and unsupported workflows across all surfaces.
 
 ### Fixed
 
+- REST `GET /pulls/{n}/files` and `pullJson` (`additions`, `deletions`, `changed_files`) now use a shared three-dot `mergeBase(base, head) -> head` diff matching GraphQL.
+- `git.ts` `generations()` now propagates from parents to children (longest path to a root) so `mergeBase()` selects the newest common ancestor instead of the root commit.
+- Squash merge now honors REST `commit_title`/`commit_message` and GraphQL `commitHeadline`/`commitBody`.
+- `DELETE /contents/{path}` now returns `409` when `sha` is supplied and does not match the current blob.
+- `PATCH /issues/{n}` and `PATCH /pulls/{n}` now return `422` for invalid `state` values instead of ignoring them.
+- GraphQL `addComment` now accepts `PullRequest` global node IDs in addition to `Issue` node IDs.
 - `readPack` delta resolution now loops by pass until convergence instead of capping retries at `pending.length * 2 + 4`, fixing deep out-of-order delta chains when pushing real repositories.
 - CLI top-level error exit now sets `process.exitCode` instead of calling `process.exit()`, avoiding a Node 24 Windows crash (`0xC0000409`) when exiting after an HTTP request.
 - `git-receive-pack` now skips leading `shallow <oid>` lines and parses capabilities from the first command line, fixing shallow (`--depth`) pushes into the forge.

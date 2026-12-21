@@ -17,7 +17,7 @@ Built as an **agent-native sandbox**: AI agents and GitHub-shaped tooling get a 
 
 **State lives in memory only — restarting the process clears everything.** That is the point: every run starts from a clean, reproducible forge. Status: experimental.
 
-Four protocol surfaces read and write one shared in-memory store, and a logical clock keeps every run deterministic:
+Four protocol surfaces read and write one shared in-memory store, and a logical clock keeps every run deterministic (see [COMPATIBILITY.md](COMPATIBILITY.md) for the full supported/partial/unsupported matrix):
 
 | Surface | What it speaks |
 |---|---|
@@ -144,7 +144,7 @@ github-core-forge snapshot import world.json.gz --url http://localhost:3000
 - `create_pull_request` — open a pull request from a head branch onto a base branch.
 - `list_pull_requests` — list pull requests for a repository, filtered by state.
 - `get_pull_request` — get a pull request by number, including mergeable state.
-- `merge_pull_request` — squash-merge a pull request into its base branch.
+- `merge_pull_request` — squash-merge a pull request into its base branch (optional `expected_head_sha` guard rejects stale merges without mutating state).
 - `add_comment` — add a comment to an issue or pull request by number.
 - `create_check_run` — create or update a check run for a commit sha.
 - `list_check_runs` — list check runs for the commit a branch, ref, or sha resolves to.
@@ -179,7 +179,9 @@ curl -s localhost:<port>/mcp -H 'content-type: application/json' \
 
 ## Sandbox controls
 
-Outside the GitHub-compatible API surface, these endpoints let a harness manage state without restarting the process. When `FORGE_SHOP_TOKEN` is set, all of them require `Authorization: Bearer <token>`.
+Outside the GitHub-compatible API surface, these endpoints let a harness manage state without restarting the process.
+
+- **Evaluator / agent access separation**: set `FORGE_EVALUATOR_TOKEN` to lock `/__sandbox/*` to the evaluator harness only. When set, an agent holding `FORGE_SHOP_TOKEN` receives `403` on `/__sandbox/*` while keeping full access to REST, GraphQL, MCP, and git HTTP. When `FORGE_EVALUATOR_TOKEN` is unset, `FORGE_SHOP_TOKEN` guards everything (single-token local use). The CLI automatically sends `FORGE_EVALUATOR_TOKEN` for `reset`, `seed`, `events`, `snapshot`, and `import`.
 
 - `POST /__sandbox/reset` — clears the in-memory store back to its fresh-process state (repos, issues, PRs, check runs, events, counters, and logical clock).
 - `POST /__sandbox/seed` — validates the JSON world description, resets the store, and deterministically builds the specified repos, files, branches, and issues (emitting the implied events from a clean log). Unknown fields return `400` without resetting existing state.
