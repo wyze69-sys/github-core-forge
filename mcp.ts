@@ -29,22 +29,22 @@ const TOOLS: ToolDef[] = [
   }, ['name']),
   tool('get_repo', 'Get a repository by owner and name.', {
     owner: { type: 'string', description: 'The repository owner login.' },
-    repo: { type: 'string', description: 'The repository name.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
   }, ['owner', 'repo']),
   tool('create_issue', 'Create an issue in a repository.', {
     owner: { type: 'string', description: 'The repository owner login.' },
-    repo: { type: 'string', description: 'The repository name.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     title: { type: 'string', description: 'The issue title.' },
     body: { type: 'string', description: 'The issue body.' },
   }, ['owner', 'repo', 'title']),
   tool('list_issues', 'List the issues of a repository, optionally filtered by state.', {
     owner: { type: 'string', description: 'The repository owner login.' },
-    repo: { type: 'string', description: 'The repository name.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     state: { type: 'string', description: 'open, closed or all (default open).' },
   }, ['owner', 'repo']),
   tool('create_pull_request', 'Open a pull request from a head branch onto a base branch.', {
     owner: { type: 'string', description: 'The repository owner login.' },
-    repo: { type: 'string', description: 'The repository name.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     title: { type: 'string', description: 'The pull request title.' },
     body: { type: 'string', description: 'The pull request body.' },
     head: { type: 'string', description: 'The head branch name.' },
@@ -52,13 +52,13 @@ const TOOLS: ToolDef[] = [
   }, ['owner', 'repo', 'title', 'head', 'base']),
   tool('merge_pull_request', 'Squash-merge a pull request into its base branch.', {
     owner: { type: 'string', description: 'The repository owner login.' },
-    repo: { type: 'string', description: 'The repository name.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     pull_number: { type: 'number', description: 'The pull request number.' },
   }, ['owner', 'repo', 'pull_number']),
   tool('list_repos', 'List every repository in the store.', {}, []),
   tool('commit_file', 'Create or update a UTF-8 file on a branch and commit it.', {
     owner: { type: 'string', description: 'The repository owner login.' },
-    repo: { type: 'string', description: 'The repository name.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     path: { type: 'string', description: 'The repository-relative file path.' },
     content: { type: 'string', description: 'The UTF-8 file content.' },
     message: { type: 'string', description: 'The commit message.' },
@@ -66,34 +66,34 @@ const TOOLS: ToolDef[] = [
   }, ['repo', 'path', 'content', 'message']),
   tool('read_file', 'Read a UTF-8 file at a branch, ref, or commit sha.', {
     owner: { type: 'string', description: 'The repository owner login.' },
-    repo: { type: 'string', description: 'The repository name.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     path: { type: 'string', description: 'The repository-relative file path.' },
     ref: { type: 'string', description: 'Branch, ref, or commit sha (default: repo default branch).' },
   }, ['repo', 'path']),
   tool('list_files', 'List all file paths in the tree at a branch, ref, or commit sha.', {
     owner: { type: 'string', description: 'The repository owner login.' },
-    repo: { type: 'string', description: 'The repository name.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     ref: { type: 'string', description: 'Branch, ref, or commit sha (default: repo default branch).' },
   }, ['repo']),
   tool('create_branch', 'Create a new branch from an existing branch, ref, or commit sha.', {
     owner: { type: 'string', description: 'The repository owner login.' },
-    repo: { type: 'string', description: 'The repository name.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     name: { type: 'string', description: 'The new branch name.' },
     from: { type: 'string', description: 'Source branch, ref, or commit sha (default: repo default branch).' },
   }, ['repo', 'name']),
   tool('list_pull_requests', 'List pull requests for a repository, optionally filtered by state.', {
     owner: { type: 'string', description: 'The repository owner login.' },
-    repo: { type: 'string', description: 'The repository name.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     state: { type: 'string', description: 'open, closed or all (default open).' },
   }, ['repo']),
   tool('get_pull_request', 'Get a pull request by number, including mergeable state.', {
     owner: { type: 'string', description: 'The repository owner login.' },
-    repo: { type: 'string', description: 'The repository name.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     pull_number: { type: 'number', description: 'The pull request number.' },
   }, ['repo', 'pull_number']),
   tool('add_comment', 'Add a comment to an issue or pull request by number.', {
     owner: { type: 'string', description: 'The repository owner login.' },
-    repo: { type: 'string', description: 'The repository name.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     number: { type: 'number', description: 'The issue or pull request number.' },
     body: { type: 'string', description: 'The comment body.' },
   }, ['repo', 'number', 'body']),
@@ -140,17 +140,34 @@ function strArg(args: Record<string, unknown>, ...names: string[]): string {
   return '';
 }
 
-function repoArg(store: Store, args: Record<string, unknown>): RepoRec | null {
+function repoArg(store: Store, args: Record<string, unknown>): { repo: RepoRec } | { error: string } {
   const fullName = strArg(args, 'full_name', 'fullName');
   let owner = strArg(args, 'owner');
   let repoName = strArg(args, 'repo', 'repository', 'name');
-  if (fullName.includes('/')) {
+  if (repoName.includes('/')) {
+    const slash = repoName.indexOf('/');
+    const slashOwner = repoName.slice(0, slash);
+    const slashRepo = repoName.slice(slash + 1);
+    if (slashOwner === '' || slashRepo === '' || slashRepo.includes('/')) {
+      return { error: `Invalid repository name: ${repoName}` };
+    }
+    if (owner !== '' && owner !== slashOwner) {
+      return { error: `Conflicting owner: owner="${owner}" does not match repo="${repoName}"` };
+    }
+    owner = slashOwner;
+    repoName = slashRepo;
+  } else if (fullName.includes('/')) {
     const [o, r] = fullName.split('/', 2);
+    if (owner !== '' && o !== undefined && owner !== o) {
+      return { error: `Conflicting owner: owner="${owner}" does not match full_name="${fullName}"` };
+    }
     if (owner === '') owner = o ?? '';
     if (repoName === '' || args.repo === undefined) repoName = r ?? repoName;
   }
-  if (repoName === '') return null;
-  return store.getRepo(owner === '' ? store.login() : owner, repoName);
+  if (repoName === '') return { error: 'Repository not found' };
+  const repo = store.getRepo(owner === '' ? store.login() : owner, repoName);
+  if (repo === null) return { error: 'Repository not found' };
+  return { repo };
 }
 
 
@@ -166,14 +183,16 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       return toolOk(repoJson(store, repo, origin));
     }
     case 'get_repo': {
-      const repo = repoArg(store, args);
-      if (repo === null) return toolErr('Repository not found');
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
       return toolOk(repoJson(store, repo, origin));
     }
     case 'create_issue': {
-      const repo = repoArg(store, args);
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
       const title = strArg(args, 'title');
-      if (repo === null) return toolErr('Repository not found');
       if (title === '') return null;
       const number = repo.nextNumber;
       repo.nextNumber += 1;
@@ -191,8 +210,9 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       return toolOk(issueJson(store, repo, issue, origin));
     }
     case 'list_issues': {
-      const repo = repoArg(store, args);
-      if (repo === null) return toolErr('Repository not found');
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
       const state = strArg(args, 'state') || 'open';
       let items = [...repo.issues.values()].filter((i) => !i.isPull);
       if (state === 'open') items = items.filter((i) => i.state === 'open');
@@ -201,12 +221,13 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       return toolOk(items.map((issue) => issueJson(store, repo, issue, origin)));
     }
     case 'create_pull_request': {
-      const repo = repoArg(store, args);
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
       const title = strArg(args, 'title');
       const headRaw = strArg(args, 'head');
       const headRef = headRaw.includes(':') ? (headRaw.split(':').pop() as string) : headRaw;
-      const baseRef = strArg(args, 'base') || repo?.defaultBranch || 'main';
-      if (repo === null) return toolErr('Repository not found');
+      const baseRef = strArg(args, 'base') || repo.defaultBranch;
       if (title === '' || headRef === '') return null;
       const headSha = repo.refs.get(branchRef(headRef));
       const baseSha = repo.refs.get(branchRef(baseRef));
@@ -235,8 +256,9 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       return toolOk(pullJson(store, repo, pull, origin));
     }
     case 'merge_pull_request': {
-      const repo = repoArg(store, args);
-      if (repo === null) return toolErr('Repository not found');
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
       const rawNumber = args.pull_number ?? args.pullNumber ?? args.number;
       const number = typeof rawNumber === 'number' ? rawNumber : Number(rawNumber);
       const pull = Number.isInteger(number) ? repo.pulls.get(number) : undefined;
@@ -249,8 +271,9 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       return toolOk(store.listRepos().map((repo) => repoJson(store, repo, origin)));
     }
     case 'commit_file': {
-      const repo = repoArg(store, args);
-      if (repo === null) return toolErr('Repository not found');
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
       const filePath = strArg(args, 'path');
       const message = strArg(args, 'message');
       if (filePath === '' || message === '' || typeof args.content !== 'string') return null;
@@ -263,8 +286,9 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       return toolOk({ sha: commitSha, commit_sha: commitSha, blob_sha: blobSha, path: filePath, branch, message });
     }
     case 'read_file': {
-      const repo = repoArg(store, args);
-      if (repo === null) return toolErr('Repository not found');
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
       const filePath = strArg(args, 'path');
       if (filePath === '') return null;
       const ref = strArg(args, 'ref') || repo.defaultBranch;
@@ -277,8 +301,9 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       return toolOk({ path: filePath, ref, sha: blobSha, content: obj.data.toString('utf8') });
     }
     case 'list_files': {
-      const repo = repoArg(store, args);
-      if (repo === null) return toolErr('Repository not found');
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
       const ref = strArg(args, 'ref') || repo.defaultBranch;
       const treeSha = tipTree(repo, branchRef(ref)) ?? tipTree(repo, ref);
       if (treeSha === null) return toolErr(`Ref not found: ${ref}`);
@@ -286,8 +311,9 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       return toolOk({ ref, files });
     }
     case 'create_branch': {
-      const repo = repoArg(store, args);
-      if (repo === null) return toolErr('Repository not found');
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
       const name = strArg(args, 'name', 'branch');
       if (name === '') return null;
       const targetRef = branchRef(name);
@@ -299,8 +325,9 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       return toolOk({ name, ref: targetRef, sha });
     }
     case 'list_pull_requests': {
-      const repo = repoArg(store, args);
-      if (repo === null) return toolErr('Repository not found');
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
       const state = strArg(args, 'state') || 'open';
       let items = [...repo.pulls.values()];
       if (state === 'open') items = items.filter((p) => p.state === 'open');
@@ -309,8 +336,9 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       return toolOk(items.map((pull) => pullJson(store, repo, pull, origin)));
     }
     case 'get_pull_request': {
-      const repo = repoArg(store, args);
-      if (repo === null) return toolErr('Repository not found');
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
       const rawNumber = args.pull_number ?? args.pullNumber ?? args.number;
       const number = typeof rawNumber === 'number' ? rawNumber : Number(rawNumber);
       const pull = Number.isInteger(number) ? repo.pulls.get(number) : undefined;
@@ -318,8 +346,9 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       return toolOk(pullJson(store, repo, pull, origin));
     }
     case 'add_comment': {
-      const repo = repoArg(store, args);
-      if (repo === null) return toolErr('Repository not found');
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
       const rawNumber = args.number ?? args.issue_number ?? args.pull_number ?? args.issueNumber ?? args.pullNumber;
       const number = typeof rawNumber === 'number' ? rawNumber : Number(rawNumber);
       if (!Number.isInteger(number) || typeof args.body !== 'string') return null;
