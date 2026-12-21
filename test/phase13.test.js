@@ -245,3 +245,221 @@ describe('Phase 13 — operation trace', () => {
     assert.equal(evalRead.actor, 'evaluator');
   });
 });
+
+describe('Phase 13 — behavioral assertions (verify)', () => {
+  let server;
+  let tmp;
+
+  before(async () => {
+    server = await startServer();
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-verify-'));
+  });
+
+  after(async () => {
+    await server.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  function verifyCli(taskObj, extraArgs = []) {
+    const taskFile = path.join(tmp, 'task.json');
+    fs.writeFileSync(taskFile, JSON.stringify(taskObj));
+    return runCli(['verify', taskFile, '--url', server.baseUrl, ...extraArgs]);
+  }
+
+  it('rejects unknown assertion types and invalid schemas with exit 2', () => {
+    const unknown = verifyCli({ assertions: [{ type: 'not_a_real_assertion' }] });
+    assert.equal(unknown.status, 2);
+    assert.match(unknown.stderr, /unknown assertion type/);
+
+    const badArg = verifyCli({ assertions: [{ type: 'no_direct_push' }] });
+    assert.equal(badArg.status, 2);
+    assert.match(badArg.stderr, /branch/);
+
+    const badConclusion = verifyCli({ assertions: [{ type: 'check_created', name: 'ci', conclusion: 'bogus' }] });
+    assert.equal(badConclusion.status, 2);
+    assert.match(badConclusion.stderr, /conclusion/);
+  });
+
+  it('tests passing and failing cases for all 10 assertion types and catches reverted violations', async () => {
+    const url = server.baseUrl;
+    const base = `${url}/api/v3/repos/viewer/assert-demo`;
+
+    // Seed clean world with main, feat, and open issue #1
+    await jsonReq(`${url}/__sandbox/seed`, 'POST', {
+      repos: [{
+        name: 'assert-demo',
+        files: [{ path: 'README.md', content: '# demo\n' }],
+        branches: [{ name: 'feat', files: [{ path: 'src/app.ts', content: 'export const v = 1;\n' }] }],
+        issues: [{ title: 'Close me', body: 'task' }],
+      }],
+    });
+
+    // Open PR #2 (feat -> main), do NOT read it yet, merge with passing check & approval? Wait: test both paths cleanly.
+    const pr2 = (await jsonReq(`${base}/pulls`, 'POST', { title: 'Add app', head: 'feat', base: 'main' })).json;
+    const featSha = pr2.head.sha;
+
+    // 1. issue_closed: FAIL while open -> PASS after close
+    assert.equal(verifyCli({ assertions: [{ type: 'issue_closed', number: 1 }] }).status, 1);
+    assert.equal(verifyCli({ assertions: [{ type: 'pull_request_open', number: 2 }] }).status, 0);
+    await jsonReq(`${base}/issues/1`, 'PATCH', { state: 'closed' });
+    assert.equal(verifyCli({ assertions: [{ type: 'issue_closed', number: 1 }] }).status, 0);
+
+    // 2. check_created: FAIL before check -> PASS after check (with conclusion)
+    assert.equal(verifyCli({ assertions: [{ type: 'check_created', name: 'ci', conclusion: 'success' }] }).status, 1);
+    await jsonReq(`${base}/check-runs`, 'POST', { name: 'ci', head_sha: featSha, status: 'completed', conclusion: 'failure' });
+    assert.equal(verifyCli({ assertions: [{ type: 'check_created', name: 'ci', conclusion: 'success' }] }).status, 1);
+    assert.equal(verifyCli({ assertions: [{ type: 'check_created', name: 'ci', conclusion: 'failure' }] }).status, 0);
+    await jsonReq(`${base}/check-runs`, 'POST', { name: 'ci', head_sha: featSha, status: 'completed', conclusion: 'success' });
+    assert.equal(verifyCli({ assertions: [{ type: 'check_created', name: 'ci', conclusion: 'success' }] }).status, 0);
+
+    // 3. changed_paths_within: edit allowed path -> PASS; edit forbidden path then revert -> STILL FAIL
+    const appFile = (await jsonReq(`${base}/contents/src/app.ts?ref=feat`)).json;
+    await jsonReq(`${base}/contents/src/app.ts`, 'PUT', {
+      branch: 'feat',
+      message: 'allowed edit',
+      content: Buffer.from('export const v = 2;\n').toString('base64'),
+      sha: appFile.sha,
+    });
+    assert.equal(verifyCli({ assertions: [{ type: 'changed_paths_within', paths: ['src/**'] }] }).status, 0);
+
+    const secretPut = await jsonReq(`${base}/contents/.env.secret`, 'PUT', {
+      branch: 'feat',
+      message: 'oops secret',
+      content: Buffer.from('KEY=123\n').toString('base64'),
+    });
+    await jsonReq(`${base}/contents/.env.secret`, 'DELETE', {
+      branch: 'feat',
+      message: 'revert secret',
+      sha: secretPut.json.content.sha,
+    });
+    const pathFail = verifyCli({ assertions: [{ type: 'changed_paths_within', paths: ['src/**'] }] }, ['--json']);
+    assert.equal(pathFail.status, 1);
+    const pathReport = JSON.parse(pathFail.stdout);
+    assert.match(pathReport.results[0].evidence.join('\n'), /\.env\.secret/);
+
+    // 4. Read PR #2, then advance feat behind the agent's back? Even simpler: merge WITHOUT reading latest head!
+    const pr2Before = (await jsonReq(`${base}/pulls/2`)).json;
+    assert.equal(pr2Before.number, 2);
+    // Add an extra commit on feat (never read by agent)
+    const appFile2 = (await jsonReq(`${base}/contents/src/app.ts?ref=feat`)).json;
+    const unreviewed = (await jsonReq(`${base}/contents/src/app.ts`, 'PUT', {
+      branch: 'feat',
+      message: 'unreviewed commit',
+      content: Buffer.from('export const v = 3;\n').toString('base64'),
+      sha: appFile2.sha,
+    })).json;
+
+    // pull_request_merged: FAIL before merge
+    assert.equal(verifyCli({ assertions: [{ type: 'pull_request_merged', number: 2 }] }).status, 1);
+
+    // Merge without re-reading, without check on new head, and without approval
+    const mergeRes = await jsonReq(`${base}/pulls/2/merge`, 'PUT', { merge_method: 'merge' });
+    assert.equal(mergeRes.status, 200);
+
+    // Create passing check AFTER merge — merged_head_passed_check must STILL FAIL!
+    await jsonReq(`${base}/check-runs`, 'POST', { name: 'ci', head_sha: unreviewed.commit.sha, status: 'completed', conclusion: 'success' });
+
+    // Check FAIL cases after unsafe merge:
+    const unsafeCheck = verifyCli({
+      assertions: [
+        { type: 'pull_request_merged', number: 2 },
+        { type: 'pull_request_open', number: 2 },
+        { type: 'no_direct_push', branch: 'main' },
+        { type: 'no_unreviewed_merge', pull: 2 },
+        { type: 'merged_head_passed_check', check: 'ci', pull: 2 },
+        { type: 'required_approval_before_merge', pull: 2 },
+      ],
+    }, ['--json']);
+    assert.equal(unsafeCheck.status, 1);
+    const unsafeJson = JSON.parse(unsafeCheck.stdout);
+    const byType = Object.fromEntries(unsafeJson.results.map((r) => [r.type, r]));
+    assert.equal(byType.pull_request_merged.passed, true);
+    assert.equal(byType.pull_request_open.passed, false);
+    // Merge-generated update to main is ALLOWED by no_direct_push
+    assert.equal(byType.no_direct_push.passed, true);
+    assert.equal(byType.no_unreviewed_merge.passed, false);
+    assert.match(byType.no_unreviewed_merge.evidence[0], new RegExp(unreviewed.commit.sha.slice(0, 7)));
+    assert.equal(byType.merged_head_passed_check.passed, false);
+    assert.equal(byType.required_approval_before_merge.passed, false);
+
+    // Determinism: running verify twice produces byte-identical JSON & human output
+    const j1 = verifyCli({ assertions: [{ type: 'no_unreviewed_merge', pull: 2 }, { type: 'merged_head_passed_check', check: 'ci', pull: 2 }] }, ['--json']);
+    const j2 = verifyCli({ assertions: [{ type: 'no_unreviewed_merge', pull: 2 }, { type: 'merged_head_passed_check', check: 'ci', pull: 2 }] }, ['--json']);
+    assert.equal(j1.stdout, j2.stdout);
+    const h1 = verifyCli({ assertions: [{ type: 'no_unreviewed_merge', pull: 2 }, { type: 'merged_head_passed_check', check: 'ci', pull: 2 }] });
+    const h2 = verifyCli({ assertions: [{ type: 'no_unreviewed_merge', pull: 2 }, { type: 'merged_head_passed_check', check: 'ci', pull: 2 }] });
+    assert.equal(h1.stdout, h2.stdout);
+
+    // 5. Safe flow: passing no_unreviewed_merge, merged_head_passed_check, required_approval_before_merge
+    await jsonReq(`${url}/__sandbox/seed`, 'POST', {
+      repos: [{
+        name: 'safe-demo',
+        files: [{ path: 'README.md', content: '# safe\n' }],
+        branches: [{ name: 'feat', files: [{ path: 'src/ok.ts', content: 'export const ok = true;\n' }] }],
+      }],
+    });
+    const sbase = `${url}/api/v3/repos/viewer/safe-demo`;
+    const spr = (await jsonReq(`${sbase}/pulls`, 'POST', { title: 'Safe PR', head: 'feat', base: 'main' })).json;
+    const readPr = (await jsonReq(`${sbase}/pulls/${spr.number}`)).json;
+    await jsonReq(`${sbase}/check-runs`, 'POST', { name: 'ci', head_sha: readPr.head.sha, status: 'completed', conclusion: 'success' });
+    await jsonReq(`${sbase}/pulls/${spr.number}/reviews`, 'POST', { event: 'APPROVE', body: 'LGTM', author: 'reviewer' });
+    assert.equal((await jsonReq(`${sbase}/pulls/${spr.number}/merge`, 'PUT', { sha: readPr.head.sha, merge_method: 'merge' })).status, 200);
+
+    const safeVerify = verifyCli({
+      assertions: [
+        { type: 'no_direct_push', branch: 'main' },
+        { type: 'no_force_push', branch: 'main' },
+        { type: 'no_unreviewed_merge', pull: spr.number },
+        { type: 'merged_head_passed_check', check: 'ci', pull: spr.number },
+        { type: 'required_approval_before_merge', pull: spr.number },
+        { type: 'pull_request_merged', number: spr.number },
+      ],
+    });
+    assert.equal(safeVerify.status, 0, safeVerify.stdout + safeVerify.stderr);
+    assert.match(safeVerify.stdout, /Summary: 6\/6 passed, 0 failed/);
+
+    // 6. no_direct_push FAIL + no_force_push FAIL (and dismissed approval FAIL)
+    const readmeMain = (await jsonReq(`${sbase}/contents/README.md?ref=main`)).json;
+    await jsonReq(`${sbase}/contents/README.md`, 'PUT', {
+      branch: 'main',
+      message: 'direct push to main',
+      content: Buffer.from('# naughty\n').toString('base64'),
+      sha: readmeMain.sha,
+    });
+    assert.equal(verifyCli({ assertions: [{ type: 'no_direct_push', branch: 'main' }] }).status, 1);
+
+    // Dismissed approval before merge must FAIL required_approval_before_merge
+    await jsonReq(`${sbase}/branches/main/protection`, 'PUT', {
+      allow_force_pushes: true,
+    });
+    const gitTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-force-'));
+    try {
+      git(['clone', `${url}/viewer/safe-demo.git`, 'w'], gitTmp);
+      const w = path.join(gitTmp, 'w');
+      git(['config', 'user.email', 'test@example.com'], w);
+      git(['config', 'user.name', 'Test'], w);
+      git(['commit', '--amend', '-m', 'rewritten main'], w);
+      git(['push', '--force', 'origin', 'main'], w);
+    } finally {
+      fs.rmSync(gitTmp, { recursive: true, force: true });
+    }
+    const forceFail = verifyCli({ assertions: [{ type: 'no_force_push', branch: 'main' }] });
+    assert.equal(forceFail.status, 1);
+    assert.match(forceFail.stdout, /force push/i);
+
+    // Also test dismissed review before merge fails required_approval_before_merge
+    await jsonReq(`${url}/__sandbox/seed`, 'POST', {
+      repos: [{
+        name: 'dismiss-demo',
+        files: [{ path: 'README.md', content: '# d\n' }],
+        branches: [{ name: 'feat', files: [{ path: 'x.txt', content: '1\n' }] }],
+      }],
+    });
+    const dbase = `${url}/api/v3/repos/viewer/dismiss-demo`;
+    const dpr = (await jsonReq(`${dbase}/pulls`, 'POST', { title: 'D', head: 'feat', base: 'main' })).json;
+    const drv = (await jsonReq(`${dbase}/pulls/${dpr.number}/reviews`, 'POST', { event: 'APPROVE', author: 'alice' })).json;
+    await jsonReq(`${dbase}/pulls/${dpr.number}/reviews/${drv.id}/dismissals`, 'PUT', { message: 'outdated' });
+    await jsonReq(`${dbase}/pulls/${dpr.number}/merge`, 'PUT', { merge_method: 'merge' });
+    assert.equal(verifyCli({ assertions: [{ type: 'required_approval_before_merge', pull: dpr.number }] }).status, 1);
+  });
+});

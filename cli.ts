@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { importGitHubIssues, importRepo, parseSizeLimit, parseSource } from './importer.ts';
+import { TaskUsageError, evaluateAssertions, formatVerifyReport, parseTaskFile, type SnapshotView } from './verify.ts';
 
 const USAGE = `Usage: github-core-forge [command] [options]
 
@@ -20,6 +21,7 @@ Sandbox:
   seed <file.json | ->                     POST /__sandbox/seed from file or stdin
   events [--since N] [--type T]            GET /__sandbox/events
   trace [--since N] [--type T]             GET /__sandbox/trace
+  verify <task.json | ->                   Evaluate behavioral assertions over trace + state
   snapshot export [file] [--gzip]          GET /__sandbox/snapshot to file or stdout
   snapshot import <file | ->               POST /__sandbox/snapshot (auto-detects gzip)
   import <owner/repo | git-url> [--name N] [--branch B] [--issues[=open|all]] [--depth N] [--max-size S]
@@ -390,6 +392,33 @@ async function run(): Promise<number> {
       }
     }
     return 0;
+  }
+
+  if (first === 'verify') {
+    const parsed = parseArgs(argv.slice(1), new Set());
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    const file = parsed.positionals[0];
+    if (!file) throw new UsageError('missing <task.json> argument (use - for stdin)');
+    if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
+    const rawText = await readInput(file);
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(rawText);
+    } catch (err) {
+      throw new UsageError(`invalid JSON in ${file}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    let task;
+    try {
+      task = parseTaskFile(rawJson);
+    } catch (err) {
+      if (err instanceof TaskUsageError) throw new UsageError(err.message);
+      throw err;
+    }
+    const snapshot = await request(parsed.url, 'GET', '/__sandbox/snapshot', undefined, sandboxToken()) as SnapshotView;
+    const report = evaluateAssertions(task, snapshot);
+    if (parsed.json) printJson(report);
+    else process.stdout.write(formatVerifyReport(report));
+    return report.ok ? 0 : 1;
   }
 
   if (first === 'snapshot') {
