@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
 ### Added
 
 - Checks API: `POST /api/v3/repos/{owner}/{repo}/check-runs`, `GET .../commits/{ref}/check-runs`, and `GET .../commits/{ref}/status` with re-run semantics and strict status/conclusion validation.
