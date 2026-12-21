@@ -25,7 +25,7 @@ export function pktLine(payload: Buffer | string): Buffer {
 export const PKT_FLUSH = Buffer.from('0000', 'ascii');
 export const PKT_DELIM = Buffer.from('0001', 'ascii');
 
-export interface Packet {
+interface Packet {
   kind: 'data' | 'flush' | 'delim' | 'end';
   payload: Buffer;
 }
@@ -179,7 +179,7 @@ function inflateAt(buf: Buffer, offset: number): { data: Buffer; next: number } 
 }
 
 /** Apply a git delta stream to a base object's bytes. */
-export function applyDelta(base: Buffer, delta: Buffer): Buffer {
+function applyDelta(base: Buffer, delta: Buffer): Buffer {
   let offset = 0;
   const readSize = (): number => {
     let value = 0;
@@ -301,7 +301,7 @@ export function readPack(pack: Buffer, resolveExternal?: (sha: string) => GitObj
 // ---------------------------------------------------------------- closures
 
 /** Add a tree and everything under it (subtrees and blobs) to the set. */
-export function addTreeClosure(repo: RepoRec, treeSha: string, into: Set<string>): void {
+function addTreeClosure(repo: RepoRec, treeSha: string, into: Set<string>): void {
   if (into.has(treeSha)) return;
   const obj = readObject(repo, treeSha);
   if (obj === null || obj.type !== 'tree') return;
@@ -319,7 +319,7 @@ export function addTreeClosure(repo: RepoRec, treeSha: string, into: Set<string>
   }
 }
 
-export interface Closure {
+interface Closure {
   objects: Set<string>;
   commits: Set<string>;
   /** Included commits with at least one parent left outside the walk. */

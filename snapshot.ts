@@ -2,24 +2,11 @@
 // strictly validated restoration. Maps are always emitted in sorted key order
 // so export -> reset -> import -> export is byte-identical.
 
-import type { CheckConclusion, CheckRunRec, CheckStatus, GitObject, IssueCommentRec, IssueRec, LabelRec, PullRec, RepoRec, Store } from './store.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, checkKeys, isRecord, type CheckConclusion, type CheckRunRec, type CheckStatus, type GitObject, type IssueCommentRec, type IssueRec, type LabelRec, type PullRec, type RepoRec, type Store } from './store.ts';
 
 const OBJECT_TYPES = new Set<string>(['blob', 'tree', 'commit', 'tag']);
 const ISSUE_STATES = new Set<string>(['open', 'closed']);
-const CHECK_STATUSES = new Set<string>(['queued', 'in_progress', 'completed']);
-const CHECK_CONCLUSIONS = new Set<string>(['success', 'failure', 'neutral', 'cancelled', 'skipped']);
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-
-function checkKeys(obj: Record<string, unknown>, allowed: string[], label: string): string | null {
-  for (const key of Object.keys(obj)) {
-    if (!allowed.includes(key)) return `unknown field "${key}" in ${label}`;
-  }
-  return null;
-}
 
 function isNonNegInt(v: unknown): v is number {
   return typeof v === 'number' && Number.isInteger(v) && v >= 0;

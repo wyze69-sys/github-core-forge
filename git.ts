@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import type { GitObject, RepoRec } from './store.ts';
 
-export type ObjectType = GitObject['type'];
+type ObjectType = GitObject['type'];
 
 /** The git object id: sha1 of "<type> <len>\0" followed by the payload. */
 export function hashObject(type: ObjectType, data: Buffer): string {
@@ -24,7 +24,7 @@ export function readObject(repo: RepoRec, sha: string): GitObject | null {
   return repo.objects.get(sha) ?? null;
 }
 
-export interface TreeEntry {
+interface TreeEntry {
   mode: string;
   name: string;
   sha: string;
@@ -47,7 +47,7 @@ export function parseTree(data: Buffer): TreeEntry[] {
 }
 
 /** Serialize tree entries in git's canonical order (names sorted, dirs as "name/"). */
-export function buildTree(entries: TreeEntry[]): Buffer {
+function buildTree(entries: TreeEntry[]): Buffer {
   const sorted = [...entries].sort((a, b) => {
     const ka = a.mode === '40000' ? `${a.name}/` : a.name;
     const kb = b.mode === '40000' ? `${b.name}/` : b.name;
@@ -61,7 +61,7 @@ export function buildTree(entries: TreeEntry[]): Buffer {
   return Buffer.concat(parts);
 }
 
-export function writeTree(repo: RepoRec, entries: TreeEntry[]): string {
+function writeTree(repo: RepoRec, entries: TreeEntry[]): string {
   return writeObject(repo, 'tree', buildTree(entries));
 }
 
@@ -70,7 +70,7 @@ export function emptyTreeSha(repo: RepoRec): string {
   return writeObject(repo, 'tree', Buffer.alloc(0));
 }
 
-export interface CommitRec {
+interface CommitRec {
   tree: string;
   parents: string[];
   author: string;
@@ -96,14 +96,14 @@ export function parseCommit(data: Buffer): CommitRec {
   return { tree, parents, author, committer, message };
 }
 
-export function buildCommit(rec: CommitRec): Buffer {
+function buildCommit(rec: CommitRec): Buffer {
   const lines = [`tree ${rec.tree}`];
   for (const parent of rec.parents) lines.push(`parent ${parent}`);
   lines.push(`author ${rec.author}`, `committer ${rec.committer}`, '', rec.message);
   return Buffer.from(lines.join('\n'), 'utf8');
 }
 
-export function writeCommit(repo: RepoRec, rec: CommitRec): string {
+function writeCommit(repo: RepoRec, rec: CommitRec): string {
   return writeObject(repo, 'commit', buildCommit(rec));
 }
 
@@ -114,10 +114,6 @@ export function ident(name: string, email: string, tsSeconds: number): string {
 
 export function branchRef(branch: string): string {
   return `refs/heads/${branch}`;
-}
-
-export function tagRef(tag: string): string {
-  return `refs/tags/${tag}`;
 }
 
 /** Resolve a ref name or sha to a commit sha, peeling tags; null when unknown. */
@@ -333,7 +329,7 @@ export function mergeBase(repo: RepoRec, aSha: string, bSha: string): string | n
   return best;
 }
 
-export interface ThreeWayResult {
+interface ThreeWayResult {
   files: Map<string, { sha: string; mode: string }>;
   conflicts: string[];
 }

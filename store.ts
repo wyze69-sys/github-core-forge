@@ -5,6 +5,29 @@
 // byte-identical state. So nothing here reads the wall clock or a random source.
 // Timestamps come from a logical clock: a fixed base instant plus a sequence tick.
 
+import fs from 'node:fs';
+
+/** Package version read once from package.json so all surfaces stay in sync. */
+export const PACKAGE_VERSION: string = (() => {
+  const pkgPath = new URL('./package.json', import.meta.url);
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+  return pkg.version ?? '0.0.0';
+})();
+
+export const CHECK_STATUSES = new Set<string>(['queued', 'in_progress', 'completed']);
+export const CHECK_CONCLUSIONS = new Set<string>(['success', 'failure', 'neutral', 'cancelled', 'skipped']);
+
+export function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+export function checkKeys(obj: Record<string, unknown>, allowed: string[], label: string): string | null {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.includes(key)) return `unknown field "${key}" in ${label}`;
+  }
+  return null;
+}
+
 export interface GitObject {
   type: 'blob' | 'tree' | 'commit' | 'tag';
   /** Raw object payload (for a commit: the header lines plus message; for a tree: binary entries). */
