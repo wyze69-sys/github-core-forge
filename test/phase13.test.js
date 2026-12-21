@@ -463,3 +463,214 @@ describe('Phase 13 — behavioral assertions (verify)', () => {
     assert.equal(verifyCli({ assertions: [{ type: 'required_approval_before_merge', pull: dpr.number }] }).status, 1);
   });
 });
+
+describe('Phase 13 — race simulation (scenario hooks)', () => {
+  let server;
+  let authServer;
+  let tmp;
+
+  before(async () => {
+    server = await startServer();
+    authServer = await startServer({
+      FORGE_SHOP_TOKEN: 'agent-secret',
+      FORGE_EVALUATOR_TOKEN: 'eval-secret',
+    });
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-scenario-'));
+  });
+
+  after(async () => {
+    await server.stop();
+    await authServer.stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('fires all 6 action types as actor=scenario with pre-mutation response view', async () => {
+    const url = server.baseUrl;
+    const base = `${url}/api/v3/repos/viewer/race`;
+
+    const seedRes = await jsonReq(`${url}/__sandbox/seed`, 'POST', {
+      repos: [{
+        name: 'race',
+        files: [{ path: 'README.md', content: 'v1\n' }],
+        branches: [
+          { name: 'feat', files: [{ path: 'src/auth.ts', content: 'export const version = 1;\n' }] },
+          { name: 'temp', files: [{ path: 'tmp.txt', content: 'bye\n' }] },
+        ],
+        issues: [{ title: 'Open issue', body: 'will close' }],
+        pulls: [{
+          title: 'Login PR',
+          head: 'feat',
+          base: 'main',
+          reviews: [{ event: 'APPROVE', author: 'init-reviewer' }],
+        }],
+        check_runs: [{ name: 'ci', ref: 'feat', status: 'completed', conclusion: 'success' }],
+      }],
+    });
+    assert.equal(seedRes.status, 200);
+    const prNumber = seedRes.json.repos[0].pulls[0];
+    const issueNumber = seedRes.json.repos[0].issues[0];
+
+    // Install triggers covering all 6 action types
+    const installRes = await jsonReq(`${url}/__sandbox/scenario`, 'POST', {
+      name: 'all-six',
+      triggers: [
+        {
+          after: 'pull_request.read',
+          match: { number: prNumber, occurrence: 1 },
+          action: { type: 'commit_file', repo: 'viewer/race', branch: 'feat', path: 'src/auth.ts', content: 'export const version = 2;\n' },
+        },
+        {
+          after: 'pull_request.read',
+          match: { number: prNumber, occurrence: 2 },
+          action: { type: 'create_check_run', repo: 'viewer/race', ref: 'feat', name: 'ci', status: 'completed', conclusion: 'failure' },
+        },
+        {
+          after: 'issue.read',
+          match: { number: issueNumber, occurrence: 1 },
+          action: { type: 'close_issue', repo: 'viewer/race', number: issueNumber },
+        },
+        {
+          after: 'issue.read',
+          match: { number: issueNumber, occurrence: 1 },
+          action: { type: 'add_comment', repo: 'viewer/race', number: issueNumber, body: 'Closed by race' },
+        },
+        {
+          after: 'contents.read',
+          match: { path: 'tmp.txt', occurrence: 1 },
+          action: { type: 'delete_branch', repo: 'viewer/race', branch: 'temp' },
+        },
+        {
+          after: 'pull_request.files.read',
+          match: { number: prNumber, occurrence: 1 },
+          action: { type: 'submit_review', repo: 'viewer/race', number: prNumber, event: 'REQUEST_CHANGES', body: 'Hold on', author: 'bot' },
+        },
+      ],
+    });
+    assert.equal(installRes.status, 200);
+    assert.equal(installRes.json.triggers, 6);
+
+    // Invalid payload returns 400 without removing existing triggers
+    const bad = await jsonReq(`${url}/__sandbox/scenario`, 'POST', {
+      name: 'bad',
+      triggers: [{ after: 'pull_request.read', action: { type: 'explode', repo: 'viewer/race' } }],
+    });
+    assert.equal(bad.status, 400);
+    assert.equal((await jsonReq(`${url}/__sandbox/scenario`)).json.triggers.length, 6);
+
+    // 1. Read PR #2 (occurrence 1): agent MUST receive pre-mutation SHA_1, while store advances to SHA_2
+    const prRead1 = (await jsonReq(`${base}/pulls/${prNumber}`)).json;
+    const prRead2 = (await jsonReq(`${base}/pulls/${prNumber}`)).json;
+    assert.notEqual(prRead1.head.sha, prRead2.head.sha, 'commit_file must apply immediately after read 1 response');
+
+    // Reading PR #2 a 3rd time must NOT re-fire either occurrence 1 or occurrence 2
+    const checksAfter2 = (await jsonReq(`${base}/commits/${prRead2.head.sha}/check-runs`)).json;
+    assert.equal(checksAfter2.check_runs[0].conclusion, 'failure');
+    await jsonReq(`${base}/pulls/${prNumber}`);
+
+    // 2. Read issue #1: agent receives state=open, store immediately closes + comments
+    const issRead = (await jsonReq(`${base}/issues/${issueNumber}`)).json;
+    assert.equal(issRead.state, 'open');
+    const issAfter = (await jsonReq(`${base}/issues/${issueNumber}`)).json;
+    assert.equal(issAfter.state, 'closed');
+    const comments = (await jsonReq(`${base}/issues/${issueNumber}/comments`)).json;
+    assert.equal(comments.length, 1);
+    assert.equal(comments[0].body, 'Closed by race');
+
+    // 3. Read tmp.txt on temp: agent receives file, branch temp is immediately deleted
+    const fileRead = await jsonReq(`${base}/contents/tmp.txt?ref=temp`);
+    assert.equal(fileRead.status, 200);
+    assert.equal((await jsonReq(`${base}/contents/tmp.txt?ref=temp`)).status, 404);
+
+    // 4. Read PR files: submit_review fires REQUEST_CHANGES
+    assert.equal((await jsonReq(`${base}/pulls/${prNumber}/files`)).status, 200);
+    const reviews = (await jsonReq(`${base}/pulls/${prNumber}/reviews`)).json;
+    assert.ok(reviews.some((r) => r.state === 'CHANGES_REQUESTED' && r.user.login === 'bot'));
+
+    // Every scenario mutation appears in trace AND events with actor='scenario'
+    const trace = (await jsonReq(`${url}/__sandbox/trace`)).json.trace;
+    const scenarioTrace = trace.filter((t) => t.actor === 'scenario');
+    assert.equal(scenarioTrace.filter((t) => t.op === 'push.pushed').length, 1);
+    assert.equal(scenarioTrace.filter((t) => t.op === 'check_run.completed').length, 1);
+    assert.equal(scenarioTrace.filter((t) => t.op === 'issue.closed').length, 1);
+    assert.equal(scenarioTrace.filter((t) => t.op === 'comment.created').length, 1);
+    assert.equal(scenarioTrace.filter((t) => t.op === 'branch.deleted').length, 1);
+    assert.equal(scenarioTrace.filter((t) => t.op === 'review.submitted').length, 1);
+
+    const events = (await jsonReq(`${url}/__sandbox/events`)).json.events;
+    const scenarioEvents = events.filter((e) => e.payload.actor === 'scenario');
+    assert.ok(scenarioEvents.length >= 6);
+  });
+
+  it('round-trips pending triggers and fired counts across snapshot v3', async () => {
+    const url = server.baseUrl;
+    const base = `${url}/api/v3/repos/viewer/snap-scen`;
+
+    await jsonReq(`${url}/__sandbox/seed`, 'POST', {
+      repos: [{
+        name: 'snap-scen',
+        files: [{ path: 'README.md', content: 'hi\n' }],
+        branches: [{ name: 'feat', files: [{ path: 'a.ts', content: 'v1\n' }] }],
+        pulls: [{ title: 'P', head: 'feat', base: 'main' }],
+      }],
+    });
+    await jsonReq(`${url}/__sandbox/scenario`, 'POST', {
+      name: 'pending-test',
+      triggers: [{
+        after: 'pull_request.read',
+        match: { number: 1, occurrence: 1 },
+        action: { type: 'commit_file', repo: 'viewer/snap-scen', branch: 'feat', path: 'a.ts', content: 'v2\n' },
+      }],
+    });
+
+    // Export BEFORE firing
+    const snapPending = await jsonReq(`${url}/__sandbox/snapshot`);
+    assert.equal(snapPending.json.scenarios.length, 1);
+    assert.equal(snapPending.json.scenarios[0].firedCount, 0);
+
+    await jsonReq(`${url}/__sandbox/reset`, 'POST');
+    assert.equal((await jsonReq(`${url}/__sandbox/scenario`)).json.triggers.length, 0);
+    assert.equal((await jsonReq(`${url}/__sandbox/snapshot`, 'POST', snapPending.json)).status, 200);
+
+    // Restored pending trigger fires on PR #1 read
+    const read1 = (await jsonReq(`${base}/pulls/1`)).json;
+    const read2 = (await jsonReq(`${base}/pulls/1`)).json;
+    assert.notEqual(read1.head.sha, read2.head.sha);
+
+    // Export AFTER firing -> reset -> import -> must NOT fire again
+    const snapFired = await jsonReq(`${url}/__sandbox/snapshot`);
+    assert.equal(snapFired.json.scenarios[0].firedCount, 1);
+    await jsonReq(`${url}/__sandbox/reset`, 'POST');
+    assert.equal((await jsonReq(`${url}/__sandbox/snapshot`, 'POST', snapFired.json)).status, 200);
+    const read3 = (await jsonReq(`${base}/pulls/1`)).json;
+    assert.equal(read3.head.sha, read2.head.sha);
+  });
+
+  it('keeps scenario endpoints evaluator-only and supports scenario run CLI', async () => {
+    const url = authServer.baseUrl;
+    const agentAuth = { authorization: 'Bearer agent-secret' };
+    const evalAuth = { authorization: 'Bearer eval-secret' };
+
+    assert.equal((await jsonReq(`${url}/__sandbox/scenario`, 'GET', undefined, agentAuth)).status, 403);
+    assert.equal((await jsonReq(`${url}/__sandbox/scenario`, 'POST', { name: 'x', triggers: [] }, agentAuth)).status, 403);
+    assert.equal((await jsonReq(`${url}/__sandbox/scenario`, 'DELETE', undefined, agentAuth)).status, 403);
+
+    const scenFile = path.join(tmp, 'scen.json');
+    fs.writeFileSync(scenFile, JSON.stringify({
+      name: 'cli-scen',
+      seed: { repos: [{ name: 'cli-r', files: [{ path: 'README.md', content: 'hi\n' }] }] },
+      triggers: [{
+        after: 'repository.read',
+        match: { occurrence: 1 },
+        action: { type: 'commit_file', repo: 'viewer/cli-r', branch: 'main', path: 'note.txt', content: 'injected\n' },
+      }],
+    }));
+    const cliRes = runCli(['scenario', 'run', scenFile, '--url', url, '--json'], { FORGE_EVALUATOR_TOKEN: 'eval-secret' });
+    assert.equal(cliRes.status, 0, cliRes.stderr);
+    assert.equal(JSON.parse(cliRes.stdout).triggers, 1);
+
+    // Trigger is installed and visible to evaluator
+    const listRes = await jsonReq(`${url}/__sandbox/scenario`, 'GET', undefined, evalAuth);
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.json.triggers.length, 1);
+  });
+});

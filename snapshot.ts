@@ -2,7 +2,8 @@
 // strictly validated restoration. Maps are always emitted in sorted key order
 // so export -> reset -> import -> export is byte-identical.
 
-import { CHECK_CONCLUSIONS, CHECK_STATUSES, checkKeys, isRecord, type BranchProtectionRec, type CheckConclusion, type CheckRunRec, type CheckStatus, type EventType, type ForgeEvent, type GitObject, type IssueCommentRec, type IssueRec, type LabelRec, type MutationOrigin, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState, type Store, type TraceActor, type TraceEntry, type TraceSurface } from './store.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, checkKeys, isRecord, type BranchProtectionRec, type CheckConclusion, type CheckRunRec, type CheckStatus, type EventType, type ForgeEvent, type GitObject, type IssueCommentRec, type IssueRec, type LabelRec, type MutationOrigin, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState, type ScenarioActionSpec, type ScenarioMatchSpec, type ScenarioTriggerRec, type Store, type TraceActor, type TraceEntry, type TraceSurface } from './store.ts';
+import { parseScenarioAction, parseScenarioMatch } from './scenarios.ts';
 
 const OBJECT_TYPES = new Set<string>(['blob', 'tree', 'commit', 'tag']);
 const ISSUE_STATES = new Set<string>(['open', 'closed']);
@@ -33,10 +34,11 @@ function decodeBase64Strict(raw: unknown, label: string): Buffer | string {
 interface ParsedSnapshot {
   version: 1 | 2 | 3;
   viewerLogin: string | null;
-  counters: { repoIdSeq: number; tickSeq: number; eventSeq: number; traceSeq: number };
+  counters: { repoIdSeq: number; tickSeq: number; eventSeq: number; traceSeq: number; scenarioTriggerSeq: number };
   repos: RepoRec[];
   events: ForgeEvent[];
   trace: TraceEntry[];
+  scenarios: ScenarioTriggerRec[];
 }
 
 export function exportSnapshot(store: Store): Record<string, unknown> {
@@ -178,6 +180,16 @@ export function exportSnapshot(store: Store): Record<string, unknown> {
       origin: t.origin,
       details: t.details,
     })),
+    scenarios: store.scenarios.map((s) => ({
+      id: s.id,
+      scenario: s.scenario,
+      after: s.after,
+      match: s.match,
+      action: s.action,
+      matchCount: s.matchCount,
+      firedCount: s.firedCount,
+      maxFires: s.maxFires,
+    })),
   };
 }
 
@@ -187,7 +199,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
   }
   const version = raw.version;
   const rootAllowed = version === 3
-    ? ['version', 'viewerLogin', 'counters', 'repos', 'events', 'trace']
+    ? ['version', 'viewerLogin', 'counters', 'repos', 'events', 'trace', 'scenarios']
     : (version === 2
       ? ['version', 'viewerLogin', 'counters', 'repos', 'events']
       : ['version', 'viewerLogin', 'counters', 'repos']);
@@ -196,7 +208,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
   if (raw.viewerLogin !== null && typeof raw.viewerLogin !== 'string') return 'snapshot.viewerLogin must be a string or null';
   if (!isRecord(raw.counters)) return 'snapshot.counters must be an object';
   const counterAllowed = version === 3
-    ? ['repoIdSeq', 'tickSeq', 'eventSeq', 'traceSeq']
+    ? ['repoIdSeq', 'tickSeq', 'eventSeq', 'traceSeq', 'scenarioTriggerSeq']
     : (version === 2 ? ['repoIdSeq', 'tickSeq', 'eventSeq'] : ['repoIdSeq', 'tickSeq']);
   const cErr = checkKeys(raw.counters, counterAllowed, 'snapshot.counters');
   if (cErr !== null) return cErr;
@@ -206,6 +218,8 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
   if (!isNonNegInt(eventSeq)) return 'snapshot.counters.eventSeq must be a non-negative integer';
   const traceSeq = version === 3 ? raw.counters.traceSeq : 0;
   if (!isNonNegInt(traceSeq)) return 'snapshot.counters.traceSeq must be a non-negative integer';
+  const scenarioTriggerSeq = version === 3 ? raw.counters.scenarioTriggerSeq : 0;
+  if (!isNonNegInt(scenarioTriggerSeq)) return 'snapshot.counters.scenarioTriggerSeq must be a non-negative integer';
   if (!Array.isArray(raw.repos)) return 'snapshot.repos must be an array';
 
   const repos: RepoRec[] = [];
@@ -606,13 +620,46 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
     }
   }
 
+  const scenarios: ScenarioTriggerRec[] = [];
+  if (version === 3) {
+    if (!Array.isArray(raw.scenarios)) return 'snapshot.scenarios must be an array';
+    for (let i = 0; i < raw.scenarios.length; i += 1) {
+      const sc = raw.scenarios[i];
+      const sLabel = `snapshot.scenarios[${i}]`;
+      if (!isRecord(sc)) return `${sLabel} must be an object`;
+      const sErr = checkKeys(sc, ['id', 'scenario', 'after', 'match', 'action', 'matchCount', 'firedCount', 'maxFires'], sLabel);
+      if (sErr !== null) return sErr;
+      if (!isNonNegInt(sc.id) || sc.id < 1) return `${sLabel}.id must be a positive integer`;
+      if (typeof sc.scenario !== 'string' || sc.scenario === '') return `${sLabel}.scenario must be a non-empty string`;
+      if (typeof sc.after !== 'string' || sc.after === '') return `${sLabel}.after must be a non-empty string`;
+      const match = parseScenarioMatch(sc.match, `${sLabel}.match`);
+      if (typeof match === 'string') return match;
+      const action = parseScenarioAction(sc.action, `${sLabel}.action`);
+      if (typeof action === 'string') return action;
+      if (!isNonNegInt(sc.matchCount)) return `${sLabel}.matchCount must be a non-negative integer`;
+      if (!isNonNegInt(sc.firedCount)) return `${sLabel}.firedCount must be a non-negative integer`;
+      if (!isNonNegInt(sc.maxFires) || sc.maxFires < 1) return `${sLabel}.maxFires must be a positive integer`;
+      scenarios.push({
+        id: sc.id,
+        scenario: sc.scenario,
+        after: sc.after,
+        match: match as ScenarioMatchSpec,
+        action: action as ScenarioActionSpec,
+        matchCount: sc.matchCount,
+        firedCount: sc.firedCount,
+        maxFires: sc.maxFires,
+      });
+    }
+  }
+
   return {
     version,
     viewerLogin: raw.viewerLogin,
-    counters: { repoIdSeq: raw.counters.repoIdSeq, tickSeq: raw.counters.tickSeq, eventSeq, traceSeq },
+    counters: { repoIdSeq: raw.counters.repoIdSeq, tickSeq: raw.counters.tickSeq, eventSeq, traceSeq, scenarioTriggerSeq },
     repos,
     events,
     trace,
+    scenarios,
   };
 }
 
@@ -625,4 +672,5 @@ export function applySnapshot(store: Store, snap: ParsedSnapshot): void {
   }
   store.events = snap.events;
   store.trace = snap.trace;
+  store.scenarios = snap.scenarios;
 }

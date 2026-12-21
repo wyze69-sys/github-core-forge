@@ -22,6 +22,7 @@ Sandbox:
   events [--since N] [--type T]            GET /__sandbox/events
   trace [--since N] [--type T]             GET /__sandbox/trace
   verify <task.json | ->                   Evaluate behavioral assertions over trace + state
+  scenario run <file.json | ->             Seed (if present) and install scenario triggers
   snapshot export [file] [--gzip]          GET /__sandbox/snapshot to file or stdout
   snapshot import <file | ->               POST /__sandbox/snapshot (auto-detects gzip)
   import <owner/repo | git-url> [--name N] [--branch B] [--issues[=open|all]] [--depth N] [--max-size S]
@@ -419,6 +420,47 @@ async function run(): Promise<number> {
     if (parsed.json) printJson(report);
     else process.stdout.write(formatVerifyReport(report));
     return report.ok ? 0 : 1;
+  }
+
+  if (first === 'scenario') {
+    const sub = argv[1];
+    if (sub !== 'run') throw new UsageError(`unknown scenario subcommand: ${sub ?? '(missing)'} (expected run)`);
+    const parsed = parseArgs(argv.slice(2), new Set());
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    const file = parsed.positionals[0];
+    if (!file) throw new UsageError('missing <file.json> argument (use - for stdin)');
+    if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
+    const rawText = await readInput(file);
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(rawText);
+    } catch (err) {
+      throw new UsageError(`invalid JSON in ${file}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (rawJson === null || typeof rawJson !== 'object' || Array.isArray(rawJson)) {
+      throw new UsageError('scenario file must be a JSON object');
+    }
+    const spec = rawJson as { name?: unknown; seed?: unknown; triggers?: unknown };
+    if (typeof spec.name !== 'string' || spec.name === '') {
+      throw new UsageError('scenario.name must be a non-empty string');
+    }
+    if (!Array.isArray(spec.triggers)) {
+      throw new UsageError('scenario.triggers must be an array');
+    }
+    let seeded: unknown = null;
+    if (spec.seed !== undefined) {
+      seeded = await request(parsed.url, 'POST', '/__sandbox/seed', JSON.stringify(spec.seed), sandboxToken());
+    }
+    const installed = await request(
+      parsed.url,
+      'POST',
+      '/__sandbox/scenario',
+      JSON.stringify({ name: spec.name, triggers: spec.triggers }),
+      sandboxToken(),
+    ) as { ok: boolean; name: string; triggers: number };
+    if (parsed.json) printJson({ ok: true, name: installed.name, triggers: installed.triggers, ...(seeded !== null ? { seed: seeded } : {}) });
+    else process.stdout.write(`installed scenario "${installed.name}" (${installed.triggers} trigger(s))\n`);
+    return 0;
   }
 
   if (first === 'snapshot') {

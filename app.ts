@@ -3,18 +3,22 @@
 // the request surface.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { PACKAGE_VERSION, Store, checkKeys, isRecord, type BranchProtectionRec, type TraceActor } from './store.ts';
-import { routeRest, sendJson, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, parseBranchProtectionPayload, resetRequestSeq, JSON_TYPE } from './rest.ts';
-import { branchRef, commitTree, emptyTreeSha, setBlobAtPath, tipTree, writeObject } from './git.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, PACKAGE_VERSION, Store, checkKeys, isRecord, type BranchProtectionRec, type CheckConclusion, type CheckStatus, type TraceActor } from './store.ts';
+import { routeRest, sendJson, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, parseBranchProtectionPayload, resetRequestSeq, submitPullReview, upsertCheckRun, JSON_TYPE } from './rest.ts';
+import { branchRef, commitTree, emptyTreeSha, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 import { routeMcp } from './mcp.ts';
 import { routeGit } from './gitserver.ts';
 import { routeGraphql } from './graphql.ts';
 import { applySnapshot, exportSnapshot, parseSnapshot } from './snapshot.ts';
+import { installScenario, parseScenarioPayload, runScenarioTriggers } from './scenarios.ts';
 
 interface SeedFile { path: string; content: string }
 interface SeedBranch { name: string; files: SeedFile[] }
 interface SeedIssue { title: string; body: string }
-interface SeedRepo { name: string; description: string; files: SeedFile[]; branches: SeedBranch[]; issues: SeedIssue[]; protections: BranchProtectionRec[] }
+interface SeedReview { event: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'; body?: string; author?: string }
+interface SeedPull { title: string; body: string; head: string; base?: string; draft: boolean; labels: string[]; reviews: SeedReview[] }
+interface SeedCheckRun { name: string; ref?: string; headSha?: string; status: CheckStatus; conclusion?: CheckConclusion }
+interface SeedRepo { name: string; description: string; files: SeedFile[]; branches: SeedBranch[]; issues: SeedIssue[]; pulls: SeedPull[]; checkRuns: SeedCheckRun[]; protections: BranchProtectionRec[] }
 
 function parseSeedFiles(raw: unknown, label: string): SeedFile[] | string {
   if (raw === undefined) return [];
@@ -41,7 +45,7 @@ function parseSeed(raw: Record<string, unknown>): SeedRepo[] | string {
     const item = raw.repos[i];
     const label = `seed.repos[${i}]`;
     if (!isRecord(item)) return `${label} must be an object`;
-    const err = checkKeys(item, ['name', 'description', 'files', 'branches', 'issues', 'protections'], label);
+    const err = checkKeys(item, ['name', 'description', 'files', 'branches', 'issues', 'pulls', 'check_runs', 'protections'], label);
     if (err !== null) return err;
     if (typeof item.name !== 'string' || item.name === '') return `${label}.name must be a non-empty string`;
     if (repos.some((r) => r.name === item.name)) return `duplicate repository name "${item.name}"`;
@@ -77,6 +81,78 @@ function parseSeed(raw: Record<string, unknown>): SeedRepo[] | string {
         issues.push({ title: iss.title, body: iss.body ?? '' });
       }
     }
+    const pulls: SeedPull[] = [];
+    if (item.pulls !== undefined) {
+      if (!Array.isArray(item.pulls)) return `${label}.pulls must be an array`;
+      for (let j = 0; j < item.pulls.length; j += 1) {
+        const p = item.pulls[j];
+        const pLabel = `${label}.pulls[${j}]`;
+        if (!isRecord(p)) return `${pLabel} must be an object`;
+        const pErr = checkKeys(p, ['title', 'body', 'head', 'base', 'draft', 'labels', 'reviews'], pLabel);
+        if (pErr !== null) return pErr;
+        if (typeof p.title !== 'string' || p.title === '') return `${pLabel}.title must be a non-empty string`;
+        if (p.body !== undefined && typeof p.body !== 'string') return `${pLabel}.body must be a string`;
+        if (typeof p.head !== 'string' || p.head === '') return `${pLabel}.head must be a non-empty string`;
+        if (p.base !== undefined && (typeof p.base !== 'string' || p.base === '')) return `${pLabel}.base must be a non-empty string`;
+        if (p.draft !== undefined && typeof p.draft !== 'boolean') return `${pLabel}.draft must be a boolean`;
+        if (p.labels !== undefined && (!Array.isArray(p.labels) || !p.labels.every((l) => typeof l === 'string' && l !== ''))) {
+          return `${pLabel}.labels must be an array of non-empty strings`;
+        }
+        const reviews: SeedReview[] = [];
+        if (p.reviews !== undefined) {
+          if (!Array.isArray(p.reviews)) return `${pLabel}.reviews must be an array`;
+          for (let k = 0; k < p.reviews.length; k += 1) {
+            const rv = p.reviews[k];
+            const rvLabel = `${pLabel}.reviews[${k}]`;
+            if (!isRecord(rv)) return `${rvLabel} must be an object`;
+            const rvErr = checkKeys(rv, ['event', 'body', 'author'], rvLabel);
+            if (rvErr !== null) return rvErr;
+            if (rv.event !== 'APPROVE' && rv.event !== 'REQUEST_CHANGES' && rv.event !== 'COMMENT') {
+              return `${rvLabel}.event must be APPROVE, REQUEST_CHANGES, or COMMENT`;
+            }
+            if (rv.body !== undefined && typeof rv.body !== 'string') return `${rvLabel}.body must be a string`;
+            if (rv.author !== undefined && (typeof rv.author !== 'string' || rv.author === '')) return `${rvLabel}.author must be a non-empty string`;
+            reviews.push({ event: rv.event, body: rv.body, author: rv.author });
+          }
+        }
+        pulls.push({
+          title: p.title,
+          body: p.body ?? '',
+          head: p.head,
+          ...(p.base !== undefined ? { base: p.base } : {}),
+          draft: p.draft === true,
+          labels: p.labels !== undefined ? [...(p.labels as string[])] : [],
+          reviews,
+        });
+      }
+    }
+    const checkRuns: SeedCheckRun[] = [];
+    if (item.check_runs !== undefined) {
+      if (!Array.isArray(item.check_runs)) return `${label}.check_runs must be an array`;
+      for (let j = 0; j < item.check_runs.length; j += 1) {
+        const cr = item.check_runs[j];
+        const crLabel = `${label}.check_runs[${j}]`;
+        if (!isRecord(cr)) return `${crLabel} must be an object`;
+        const crErr = checkKeys(cr, ['name', 'ref', 'head_sha', 'status', 'conclusion'], crLabel);
+        if (crErr !== null) return crErr;
+        if (typeof cr.name !== 'string' || cr.name === '') return `${crLabel}.name must be a non-empty string`;
+        if (cr.ref !== undefined && (typeof cr.ref !== 'string' || cr.ref === '')) return `${crLabel}.ref must be a non-empty string`;
+        if (cr.head_sha !== undefined && (typeof cr.head_sha !== 'string' || cr.head_sha === '')) return `${crLabel}.head_sha must be a non-empty string`;
+        if (cr.ref === undefined && cr.head_sha === undefined) return `${crLabel} requires ref or head_sha`;
+        if (typeof cr.status !== 'string' || !CHECK_STATUSES.has(cr.status)) return `${crLabel}.status is invalid`;
+        if (cr.conclusion !== undefined && (typeof cr.conclusion !== 'string' || !CHECK_CONCLUSIONS.has(cr.conclusion))) {
+          return `${crLabel}.conclusion is invalid`;
+        }
+        if (cr.status === 'completed' && cr.conclusion === undefined) return `${crLabel}.conclusion is required when status is completed`;
+        checkRuns.push({
+          name: cr.name,
+          ...(cr.ref !== undefined ? { ref: cr.ref } : {}),
+          ...(cr.head_sha !== undefined ? { headSha: cr.head_sha } : {}),
+          status: cr.status as CheckStatus,
+          ...(cr.conclusion !== undefined ? { conclusion: cr.conclusion as CheckConclusion } : {}),
+        });
+      }
+    }
     const protections: BranchProtectionRec[] = [];
     if (item.protections !== undefined) {
       if (!Array.isArray(item.protections)) return `${label}.protections must be an array`;
@@ -90,7 +166,7 @@ function parseSeed(raw: Record<string, unknown>): SeedRepo[] | string {
         protections.push(parsed);
       }
     }
-    repos.push({ name: item.name, description: item.description ?? '', files, branches, issues, protections });
+    repos.push({ name: item.name, description: item.description ?? '', files, branches, issues, pulls, checkRuns, protections });
   }
   return repos;
 }
@@ -173,6 +249,93 @@ function applySeed(store: Store, repos: SeedRepo[]): Record<string, unknown> {
       });
       issueNumbers.push(number);
     }
+    const pullNumbers: number[] = [];
+    for (const p of spec.pulls) {
+      const baseRef = p.base ?? repo.defaultBranch;
+      const headSha = repo.refs.get(branchRef(p.head));
+      const baseSha = repo.refs.get(branchRef(baseRef));
+      if (headSha === undefined || baseSha === undefined || p.head === baseRef) {
+        throw new Error(`invalid PR head/base in seed: ${p.head} -> ${baseRef}`);
+      }
+      const number = repo.nextNumber;
+      repo.nextNumber += 1;
+      const tick = store.nextTick();
+      const labels = [...new Set(p.labels)];
+      for (const lbl of labels) {
+        if (!repo.labels.has(lbl)) repo.labels.set(lbl, { name: lbl, color: 'ededed', description: '' });
+      }
+      const pull = {
+        number,
+        title: p.title,
+        body: p.body,
+        state: 'open' as const,
+        labels,
+        draft: p.draft,
+        merged: false,
+        mergeSha: null as string | null,
+        headRef: p.head,
+        baseRef,
+        headSha,
+        baseSha,
+        seq: number,
+        updatedSeq: tick,
+      };
+      repo.pulls.set(number, pull);
+      repo.issues.set(number, {
+        number, title: p.title, body: p.body, state: 'open', labels: [...labels], seq: number, updatedSeq: tick, isPull: true, comments: [],
+      });
+      store.recordEvent('pull_request', 'opened', repo.name, { number, head: p.head, base: baseRef });
+      store.recordTrace({
+        op: 'pull_request.opened',
+        surface: 'sandbox',
+        actor: 'evaluator',
+        repo: repo.name,
+        number,
+        branch: p.head,
+        headSha,
+        status: 201,
+        origin: 'seed',
+        details: { base: baseRef, draft: p.draft },
+      });
+      for (const rv of p.reviews) {
+        const out = submitPullReview(store, repo, pull, {
+          event: rv.event,
+          body: rv.body,
+          author: rv.author ?? 'reviewer',
+        });
+        if ('error' in out) throw new Error(`invalid review in seed: ${out.error}`);
+        store.recordTrace({
+          op: 'review.submitted',
+          surface: 'sandbox',
+          actor: 'evaluator',
+          repo: repo.name,
+          number,
+          branch: p.head,
+          headSha: out.review.commitId,
+          status: 200,
+          origin: 'seed',
+          details: { id: out.review.id, state: out.review.state, author: out.review.author },
+        });
+      }
+      pullNumbers.push(number);
+    }
+    for (const cr of spec.checkRuns) {
+      const headSha = cr.headSha ?? (cr.ref !== undefined ? (resolveCommit(repo, branchRef(cr.ref)) ?? resolveCommit(repo, cr.ref)) : null);
+      if (headSha === null) throw new Error(`check_run ref not found in seed: ${cr.ref ?? ''}`);
+      const out = upsertCheckRun(store, repo, { name: cr.name, headSha, status: cr.status, conclusion: cr.conclusion });
+      if ('error' in out) throw new Error(`invalid check_run in seed: ${out.error}`);
+      const rec = out.checkRun;
+      store.recordTrace({
+        op: rec.status === 'completed' ? 'check_run.completed' : 'check_run.created',
+        surface: 'sandbox',
+        actor: 'evaluator',
+        repo: repo.name,
+        headSha: rec.headSha,
+        status: out.created ? 201 : 200,
+        origin: 'seed',
+        details: { id: rec.id, name: rec.name, status: rec.status, conclusion: rec.conclusion },
+      });
+    }
     for (const protection of spec.protections) {
       repo.branchProtections.set(protection.branch, protection);
     }
@@ -186,6 +349,7 @@ function applySeed(store: Store, repos: SeedRepo[]): Record<string, unknown> {
       default_branch: repo.defaultBranch,
       branches,
       issues: issueNumbers,
+      ...(pullNumbers.length > 0 ? { pulls: pullNumbers } : {}),
       head_sha: repo.refs.get(branchRef(repo.defaultBranch)) ?? null,
     });
   }
@@ -209,6 +373,7 @@ function authorized(req: IncomingMessage, token: string): boolean {
 
 export function createApp(): Server {
   const store = new Store();
+  store.onTraceRecorded = (entry) => runScenarioTriggers(store, entry);
   const agentToken = process.env.FORGE_SHOP_TOKEN ?? '';
   const evaluatorToken = process.env.FORGE_EVALUATOR_TOKEN ?? '';
 
@@ -335,6 +500,30 @@ async function handle(
     }
     const typeParam = url.searchParams.get('type') ?? undefined;
     sendJson(res, 200, { trace: store.getTrace({ since, type: typeParam }) });
+    return;
+  }
+
+  if (method === 'GET' && path === '/__sandbox/scenario') {
+    sendJson(res, 200, { triggers: store.scenarios });
+    return;
+  }
+
+  if (method === 'POST' && path === '/__sandbox/scenario') {
+    const body = await jsonBody(req, res);
+    if (body === undefined) return;
+    const parsed = parseScenarioPayload(body);
+    if (typeof parsed === 'string') {
+      badRequest(res, parsed);
+      return;
+    }
+    const installed = installScenario(store, parsed);
+    sendJson(res, 200, { ok: true, name: parsed.name, triggers: installed.length });
+    return;
+  }
+
+  if (method === 'DELETE' && path === '/__sandbox/scenario') {
+    store.scenarios = [];
+    sendJson(res, 200, { ok: true });
     return;
   }
 

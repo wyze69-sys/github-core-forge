@@ -80,6 +80,35 @@ export interface TraceInput {
   details?: Record<string, unknown>;
 }
 
+export interface ScenarioMatchSpec {
+  repo?: string;
+  number?: number;
+  branch?: string;
+  path?: string;
+  actor?: TraceActor;
+  status?: number | string;
+  occurrence?: number;
+}
+
+export type ScenarioActionSpec =
+  | { type: 'commit_file'; repo: string; branch?: string; path: string; content: string; message?: string }
+  | { type: 'create_check_run'; repo: string; name: string; head_sha?: string; ref?: string; status: CheckStatus; conclusion?: CheckConclusion }
+  | { type: 'close_issue'; repo: string; number: number }
+  | { type: 'delete_branch'; repo: string; branch: string }
+  | { type: 'add_comment'; repo: string; number: number; body: string }
+  | { type: 'submit_review'; repo: string; number: number; event: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'; body?: string; author?: string; comments?: unknown[] };
+
+export interface ScenarioTriggerRec {
+  id: number;
+  scenario: string;
+  after: string;
+  match: ScenarioMatchSpec;
+  action: ScenarioActionSpec;
+  matchCount: number;
+  firedCount: number;
+  maxFires: number;
+}
+
 export interface GitObject {
   type: 'blob' | 'tree' | 'commit' | 'tag';
   /** Raw object payload (for a commit: the header lines plus message; for a tree: binary entries). */
@@ -224,8 +253,10 @@ export class Store {
   private tickSeq = 0;
   private eventSeq = 0;
   private traceSeq = 0;
+  private scenarioTriggerSeq = 0;
   events: ForgeEvent[] = [];
   trace: TraceEntry[] = [];
+  scenarios: ScenarioTriggerRec[] = [];
   traceEnabled = process.env.FORGE_TRACE !== '0';
   onTraceRecorded: ((entry: TraceEntry) => void) | null = null;
   private isoCacheTick = -1;
@@ -409,6 +440,12 @@ export class Store {
     return [...this.repos.values()].sort((a, b) => a.id - b.id);
   }
 
+  /** Advance and return the next deterministic scenario trigger id. */
+  nextScenarioTriggerId(): number {
+    this.scenarioTriggerSeq += 1;
+    return this.scenarioTriggerSeq;
+  }
+
   /** Restore the store to the exact empty state of a fresh process. */
   reset(): void {
     this.repos.clear();
@@ -417,23 +454,32 @@ export class Store {
     this.tickSeq = 0;
     this.eventSeq = 0;
     this.traceSeq = 0;
+    this.scenarioTriggerSeq = 0;
     this.events = [];
     this.trace = [];
+    this.scenarios = [];
     this.isoCacheTick = -1;
     this.isoCacheText = '';
   }
 
   /** Export internal deterministic counters for snapshot serialization. */
-  getCounters(): { repoIdSeq: number; tickSeq: number; eventSeq: number; traceSeq: number } {
-    return { repoIdSeq: this.repoIdSeq, tickSeq: this.tickSeq, eventSeq: this.eventSeq, traceSeq: this.traceSeq };
+  getCounters(): { repoIdSeq: number; tickSeq: number; eventSeq: number; traceSeq: number; scenarioTriggerSeq: number } {
+    return {
+      repoIdSeq: this.repoIdSeq,
+      tickSeq: this.tickSeq,
+      eventSeq: this.eventSeq,
+      traceSeq: this.traceSeq,
+      scenarioTriggerSeq: this.scenarioTriggerSeq,
+    };
   }
 
   /** Restore internal deterministic counters from a validated snapshot. */
-  setCounters(counters: { repoIdSeq: number; tickSeq: number; eventSeq?: number; traceSeq?: number }): void {
+  setCounters(counters: { repoIdSeq: number; tickSeq: number; eventSeq?: number; traceSeq?: number; scenarioTriggerSeq?: number }): void {
     this.repoIdSeq = counters.repoIdSeq;
     this.tickSeq = counters.tickSeq;
     this.eventSeq = counters.eventSeq ?? 0;
     this.traceSeq = counters.traceSeq ?? 0;
+    this.scenarioTriggerSeq = counters.scenarioTriggerSeq ?? 0;
     this.isoCacheTick = -1;
     this.isoCacheText = '';
   }
