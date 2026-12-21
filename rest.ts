@@ -1055,6 +1055,31 @@ async function routePulls(
     return true;
   }
 
+  // /pulls/{n} — update title, body, or open/closed state.
+  if (parts.length === 5 && method === 'PATCH') {
+    const body = await jsonBody(req, res);
+    if (body === undefined) return true;
+    if (typeof body.title === 'string') pull.title = body.title;
+    if (typeof body.body === 'string') pull.body = body.body;
+    const prevState = pull.state;
+    if (body.state === 'open' || body.state === 'closed') pull.state = body.state;
+    const shadow = repo.issues.get(pull.number);
+    if (shadow !== undefined) {
+      shadow.title = pull.title;
+      shadow.body = pull.body;
+      shadow.state = pull.state;
+    }
+    if (prevState !== pull.state) {
+      store.recordEvent('pull_request', pull.state === 'closed' ? 'closed' : 'reopened', repo.name, {
+        number: pull.number,
+        head: pull.headRef,
+        base: pull.baseRef,
+      });
+    }
+    sendJson(res, 200, pullJson(store, repo, pull, origin));
+    return true;
+  }
+
   // /pulls/{n}/files — the file-level diff between the base and head trees.
   if (parts.length === 6 && parts[5] === 'files' && method === 'GET') {
     const login = store.login();

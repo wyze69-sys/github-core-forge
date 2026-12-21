@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { importRepo, parseSizeLimit, parseSource } from './importer.ts';
+import { importGitHubIssues, importRepo, parseSizeLimit, parseSource } from './importer.ts';
 
 const USAGE = `Usage: github-core-forge [command] [options]
 
@@ -374,21 +374,45 @@ async function run(): Promise<number> {
     if (parsed.issues && src.kind !== 'github') {
       throw new UsageError('--issues is only supported for GitHub owner/repo sources');
     }
+    const forgeToken = process.env.FORGE_SHOP_TOKEN ?? '';
     const result = await importRepo({
       source,
       forgeUrl: parsed.url,
       name: parsed.name,
       depth: parsed.depth,
       maxSizeBytes,
-      forgeToken: process.env.FORGE_SHOP_TOKEN ?? '',
+      forgeToken,
     });
+    let issuesSummary: Awaited<ReturnType<typeof importGitHubIssues>> | undefined;
+    if (parsed.issues && src.github) {
+      const slash = result.repo.indexOf('/');
+      const forgeOwner = result.repo.slice(0, slash);
+      issuesSummary = await importGitHubIssues({
+        owner: src.github.owner,
+        repo: src.github.repo,
+        forgeUrl: parsed.url,
+        forgeOwner,
+        forgeRepo: result.name,
+        forgeBranches: new Set(result.branches),
+        githubToken: process.env.GITHUB_TOKEN ?? '',
+        forgeToken,
+      });
+      for (const w of issuesSummary.warnings) {
+        process.stderr.write(`warning: ${w}\n`);
+      }
+    }
     if (parsed.json) {
-      printJson(result);
+      printJson(issuesSummary ? { ...result, issues: issuesSummary } : result);
     } else {
       const mb = (result.mirror_bytes / (1024 * 1024)).toFixed(2);
       process.stdout.write(
         `${result.repo}  default=${result.default_branch}  branches=${result.branches.length}  tags=${result.tags.length}  size=${mb}MB\n`,
       );
+      if (issuesSummary) {
+        process.stdout.write(
+          `issues=${issuesSummary.imported}  prs=${issuesSummary.prs_imported}  prs_skipped=${issuesSummary.prs_skipped}  comments=${issuesSummary.comments_imported}  labels=${issuesSummary.labels_created}\n`,
+        );
+      }
     }
     return 0;
   }
