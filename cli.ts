@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { importGitHubIssues, importRepo, parseSizeLimit, parseSource } from './importer.ts';
 
 const USAGE = `Usage: github-core-forge [command] [options]
@@ -18,10 +19,10 @@ Sandbox:
   reset                                    POST /__sandbox/reset
   seed <file.json | ->                     POST /__sandbox/seed from file or stdin
   events [--since N] [--type T]            GET /__sandbox/events
-  snapshot export [file]                   GET /__sandbox/snapshot to file or stdout
-  snapshot import <file | ->               POST /__sandbox/snapshot from file or stdin
-  import <owner/repo | git-url> [--name N] [--issues] [--depth N] [--max-size S]
-                                           Import a real repo into the forge (uses local git)
+  snapshot export [file] [--gzip]          GET /__sandbox/snapshot to file or stdout
+  snapshot import <file | ->               POST /__sandbox/snapshot (auto-detects gzip)
+  import <owner/repo | git-url> [--name N] [--branch B] [--issues[=open|all]] [--depth N] [--max-size S]
+                                           Import a real repo into the forge (tarball fallback if git missing)
 
 Forge:
   repos                                    List repositories
@@ -59,9 +60,11 @@ interface ParsedArgs {
   since?: number;
   type?: string;
   name?: string;
+  branch?: string;
   issues?: boolean;
   depth?: number;
   maxSize?: string;
+  gzip?: boolean;
 }
 
 function takeValue(argv: string[], i: number, flag: string): string {
@@ -148,6 +151,15 @@ function parseArgs(argv: string[], allowedFlags: Set<string>): ParsedArgs {
         i += 1;
         continue;
       }
+      if (arg === '--branch') {
+        out.branch = takeValue(argv, i, '--branch');
+        i += 1;
+        continue;
+      }
+      if (arg === '--gzip') {
+        out.gzip = true;
+        continue;
+      }
       if (arg === '--issues') {
         out.issues = true;
         continue;
@@ -183,13 +195,32 @@ function splitOwnerRepo(spec: string | undefined): [string, string] {
   return [spec.slice(0, slash), spec.slice(slash + 1)];
 }
 
-async function readInput(file: string): Promise<string> {
+async function readInputBuffer(file: string): Promise<Buffer> {
   if (file === '-') {
     const chunks: Buffer[] = [];
     for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
-    return Buffer.concat(chunks).toString('utf8');
+    return Buffer.concat(chunks);
   }
-  return fs.readFileSync(file, 'utf8');
+  return fs.readFileSync(file);
+}
+
+async function readInput(file: string): Promise<string> {
+  return (await readInputBuffer(file)).toString('utf8');
+}
+
+function gzipDeterministic(buf: Buffer): Buffer {
+  const gz = gzipSync(buf, { level: 9 });
+  gz[3] = 0; // no FNAME / FEXTRA / FCOMMENT / FHCRC
+  gz[4] = 0;
+  gz[5] = 0;
+  gz[6] = 0;
+  gz[7] = 0; // zero MTIME
+  gz[9] = 0xff; // RFC 1952 unknown OS (platform-independent)
+  return gz;
+}
+
+function isGzipBuffer(buf: Buffer): boolean {
+  return buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
 }
 
 function authHeaders(hasBody: boolean): Record<string, string> {
@@ -323,12 +354,23 @@ async function run(): Promise<number> {
   if (first === 'snapshot') {
     const sub = argv[1];
     if (sub === 'export') {
-      const parsed = parseArgs(argv.slice(2), new Set());
+      const parsed = parseArgs(argv.slice(2), new Set(['--gzip']));
       if (parsed.help) { process.stdout.write(USAGE); return 0; }
       if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
       const outFile = parsed.positionals[0];
       const data = await request(parsed.url, 'GET', '/__sandbox/snapshot');
       const text = `${JSON.stringify(data)}\n`;
+      if (parsed.gzip) {
+        const gz = gzipDeterministic(Buffer.from(text, 'utf8'));
+        if (outFile !== undefined) {
+          fs.writeFileSync(outFile, gz);
+          if (parsed.json) printJson({ ok: true, file: outFile, gzip: true, bytes: gz.length });
+          else process.stdout.write(`exported gzipped snapshot to ${outFile} (${gz.length} bytes)\n`);
+        } else {
+          process.stdout.write(gz);
+        }
+        return 0;
+      }
       if (outFile !== undefined) {
         fs.writeFileSync(outFile, text, 'utf8');
         if (parsed.json) printJson({ ok: true, file: outFile });
@@ -344,7 +386,8 @@ async function run(): Promise<number> {
       const file = parsed.positionals[0];
       if (!file) throw new UsageError('missing <file> argument (use - for stdin)');
       if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
-      const raw = await readInput(file);
+      const buf = await readInputBuffer(file);
+      const raw = isGzipBuffer(buf) ? gunzipSync(buf).toString('utf8') : buf.toString('utf8');
       const data = await request(parsed.url, 'POST', '/__sandbox/snapshot', raw) as { ok: boolean; repos: number };
       if (parsed.json) printJson(data);
       else process.stdout.write(`imported ${data.repos} repo(s)\n`);
@@ -354,13 +397,16 @@ async function run(): Promise<number> {
   }
 
   if (first === 'import') {
-    const parsed = parseArgs(argv.slice(1), new Set(['--name', '--issues', '--depth', '--max-size']));
+    const parsed = parseArgs(argv.slice(1), new Set(['--name', '--branch', '--issues', '--depth', '--max-size']));
     if (parsed.help) { process.stdout.write(USAGE); return 0; }
     const source = parsed.positionals[0];
     if (!source) throw new UsageError('missing <owner/repo | git-url> argument');
     if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
     if (parsed.name !== undefined && (parsed.name === '' || parsed.name.includes('/') || parsed.name.includes('\\'))) {
       throw new UsageError(`invalid --name: ${parsed.name}`);
+    }
+    if (parsed.branch !== undefined && (parsed.branch === '' || /\s/.test(parsed.branch) || parsed.branch.includes('..'))) {
+      throw new UsageError(`invalid --branch: ${parsed.branch}`);
     }
     let maxSizeBytes: number | undefined;
     if (parsed.maxSize !== undefined) {
@@ -379,6 +425,7 @@ async function run(): Promise<number> {
       source,
       forgeUrl: parsed.url,
       name: parsed.name,
+      branch: parsed.branch,
       depth: parsed.depth,
       maxSizeBytes,
       forgeToken,

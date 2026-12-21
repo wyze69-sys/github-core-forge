@@ -19,6 +19,7 @@ export interface ImportRepoOptions {
   source: string;
   forgeUrl: string;
   name?: string;
+  branch?: string;
   depth?: number;
   maxSizeBytes?: number;
   forgeToken?: string;
@@ -199,7 +200,9 @@ export async function importRepo(opts: ImportRepoOptions): Promise<ImportRepoRes
   let repoCreated = false;
   try {
     // 1. Mirror clone source (never send FORGE_SHOP_TOKEN or GITHUB_TOKEN here).
-    const cloneArgs = ['clone', '--mirror'];
+    const cloneArgs = opts.branch
+      ? ['clone', '--bare', '--single-branch', '--branch', opts.branch]
+      : ['clone', '--mirror'];
     if (opts.depth !== undefined) cloneArgs.push('--depth', String(opts.depth));
     cloneArgs.push(parsed.cloneUrl, mirrorDir);
     runGit(cloneArgs);
@@ -214,7 +217,9 @@ export async function importRepo(opts: ImportRepoOptions): Promise<ImportRepoRes
 
     // 3. Read default branch and refs from the mirror.
     const sym = runGit(['-C', mirrorDir, 'symbolic-ref', '--short', 'HEAD'], { allowFail: true });
-    const defaultBranch = sym.status === 0 && sym.stdout.trim() !== '' ? sym.stdout.trim() : 'main';
+    const defaultBranch = sym.status === 0 && sym.stdout.trim() !== ''
+      ? sym.stdout.trim()
+      : (opts.branch ?? 'main');
 
     const showRef = runGit(['-C', mirrorDir, 'show-ref'], { allowFail: true });
     const mirrorRefs = new Map<string, string>();
