@@ -3,14 +3,16 @@
 // the request surface.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { CHECK_CONCLUSIONS, CHECK_STATUSES, PACKAGE_VERSION, Store, checkKeys, isRecord, type BranchProtectionRec, type CheckConclusion, type CheckStatus, type TraceActor } from './store.ts';
-import { routeRest, sendJson, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, parseBranchProtectionPayload, resetRequestSeq, submitPullReview, upsertCheckRun, JSON_TYPE } from './rest.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, PACKAGE_VERSION, Store, checkKeys, isRecord, type BranchProtectionRec, type CheckConclusion, type CheckStatus, type RecordedOpKind, type TraceActor } from './store.ts';
+import { routeRest, sendJson, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, getRecordedBody, parseBranchProtectionPayload, resetRequestSeq, submitPullReview, upsertCheckRun, JSON_TYPE } from './rest.ts';
 import { branchRef, commitTree, emptyTreeSha, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 import { routeMcp } from './mcp.ts';
 import { routeGit } from './gitserver.ts';
 import { routeGraphql } from './graphql.ts';
 import { applySnapshot, exportSnapshot, parseSnapshot } from './snapshot.ts';
 import { installScenario, parseScenarioPayload, runScenarioTriggers } from './scenarios.ts';
+import { BUNDLE_FORMAT_VERSION, buildBundleTar, sha256Hex } from './bundle.ts';
+import { TaskUsageError, evaluateAssertions, parseTaskFile, type SnapshotView, type TaskSpec } from './verify.ts';
 
 interface SeedFile { path: string; content: string }
 interface SeedBranch { name: string; files: SeedFile[] }
@@ -395,6 +397,64 @@ export function createApp(): Server {
   return server;
 }
 
+function captureRecordedOp(
+  store: Store,
+  kind: RecordedOpKind,
+  actor: TraceActor,
+  input: Record<string, unknown>,
+  status: number | string,
+  evBefore: number,
+  trBefore: number,
+): void {
+  const rec = store.recording;
+  if (rec === null || !rec.active) return;
+  const newEvents = store.events.slice(evBefore);
+  const newTrace = store.trace.slice(trBefore);
+  const scenarioTrace = newTrace.filter((t) => t.actor === 'scenario');
+  rec.opSeq += 1;
+  const parentSeq = rec.opSeq;
+  rec.operations.push({
+    seq: parentSeq,
+    kind,
+    actor,
+    input,
+    expected: { status, events: newEvents, trace: newTrace },
+  });
+  // Record scenario-triggered side effects explicitly so replay can audit and skip them.
+  for (const t of scenarioTrace) {
+    rec.opSeq += 1;
+    rec.operations.push({
+      seq: rec.opSeq,
+      kind: 'scenario_action',
+      actor: 'scenario',
+      input: {
+        triggered_by_op_seq: parentSeq,
+        op: t.op,
+        repo: t.repo,
+        branch: t.branch,
+        number: t.number,
+        trigger_id: t.details.trigger_id ?? null,
+        scenario: t.details.scenario ?? null,
+      },
+      expected: { status: t.status, events: [], trace: [t] },
+    });
+  }
+}
+
+function parseOptionalAssertions(body: Record<string, unknown>): TaskSpec | null | string {
+  const err = checkKeys(body, ['assertions', 'repo'], 'record');
+  if (err !== null) return err;
+  if (body.assertions === undefined) return null;
+  try {
+    return parseTaskFile({
+      assertions: body.assertions,
+      ...(body.repo !== undefined ? { repo: body.repo } : {}),
+    });
+  } catch (parseErr) {
+    return parseErr instanceof Error ? parseErr.message : String(parseErr);
+  }
+}
+
 async function handle(
   store: Store,
   agentToken: string,
@@ -516,7 +576,24 @@ async function handle(
       badRequest(res, parsed);
       return;
     }
+    const evBefore = store.events.length;
+    const trBefore = store.trace.length;
     const installed = installScenario(store, parsed);
+    const rec = store.recording;
+    if (rec !== null && rec.active) {
+      for (const tr of installed) {
+        rec.scenarios.push({
+          id: tr.id,
+          scenario: tr.scenario,
+          after: tr.after,
+          match: tr.match,
+          action: tr.action,
+          maxFires: tr.maxFires,
+          installed_at_start: false,
+        });
+      }
+      captureRecordedOp(store, 'scenario_install', 'evaluator', { payload: body }, 200, evBefore, trBefore);
+    }
     sendJson(res, 200, { ok: true, name: parsed.name, triggers: installed.length });
     return;
   }
@@ -524,6 +601,158 @@ async function handle(
   if (method === 'DELETE' && path === '/__sandbox/scenario') {
     store.scenarios = [];
     sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (method === 'POST' && path === '/__sandbox/verify') {
+    const body = await jsonBody(req, res);
+    if (body === undefined) return;
+    let task: TaskSpec;
+    try {
+      task = parseTaskFile(body);
+    } catch (err) {
+      badRequest(res, err instanceof TaskUsageError ? err.message : String(err));
+      return;
+    }
+    const snap = exportSnapshot(store) as unknown as SnapshotView;
+    sendJson(res, 200, evaluateAssertions(task, snap));
+    return;
+  }
+
+  if (method === 'POST' && path === '/__sandbox/record/start') {
+    const body = await jsonBody(req, res);
+    if (body === undefined) return;
+    const maybeAssertions = parseOptionalAssertions(body);
+    if (typeof maybeAssertions === 'string') {
+      badRequest(res, maybeAssertions);
+      return;
+    }
+    const counters = store.getCounters();
+    const startedAt = store.peekIso();
+    store.recording = {
+      active: true,
+      startedAt,
+      stoppedAt: null,
+      startEventSeq: counters.eventSeq,
+      startTraceSeq: counters.traceSeq,
+      initialSnapshotJson: JSON.stringify(exportSnapshot(store)),
+      scenarios: store.scenarios.map((s) => ({
+        id: s.id,
+        scenario: s.scenario,
+        after: s.after,
+        match: s.match,
+        action: s.action,
+        maxFires: s.maxFires,
+        installed_at_start: true,
+      })),
+      operations: [],
+      opSeq: 0,
+      assertions: maybeAssertions as unknown as Record<string, unknown> | null,
+      frozenFinalSnapshotJson: null,
+      frozenEvents: null,
+      frozenTrace: null,
+    };
+    sendJson(res, 200, { ok: true, recording: true, started_at: startedAt });
+    return;
+  }
+
+  if (method === 'POST' && path === '/__sandbox/record/assertions') {
+    const rec = store.recording;
+    if (rec === null) {
+      badRequest(res, 'no active recording; call POST /__sandbox/record/start first');
+      return;
+    }
+    const body = await jsonBody(req, res);
+    if (body === undefined) return;
+    let task: TaskSpec;
+    try {
+      task = parseTaskFile(body);
+    } catch (err) {
+      badRequest(res, err instanceof TaskUsageError ? err.message : String(err));
+      return;
+    }
+    rec.assertions = task as unknown as Record<string, unknown>;
+    sendJson(res, 200, { ok: true, assertions: task.assertions.length });
+    return;
+  }
+
+  if (method === 'POST' && path === '/__sandbox/record/stop') {
+    const rec = store.recording;
+    if (rec === null) {
+      badRequest(res, 'no active recording; call POST /__sandbox/record/start first');
+      return;
+    }
+    const body = await jsonBody(req, res);
+    if (body === undefined) return;
+    const maybeAssertions = parseOptionalAssertions(body);
+    if (typeof maybeAssertions === 'string') {
+      badRequest(res, maybeAssertions);
+      return;
+    }
+    if (maybeAssertions !== null) {
+      rec.assertions = maybeAssertions as unknown as Record<string, unknown>;
+    }
+    rec.active = false;
+    rec.stoppedAt = store.peekIso();
+    rec.frozenFinalSnapshotJson = JSON.stringify(exportSnapshot(store));
+    rec.frozenEvents = store.getEvents({ since: rec.startEventSeq }).map((e) => ({ ...e }));
+    rec.frozenTrace = store.getTrace({ since: rec.startTraceSeq }).map((t) => ({ ...t }));
+    sendJson(res, 200, {
+      ok: true,
+      recording: false,
+      operations: rec.operations.length,
+      events: rec.frozenEvents.length,
+    });
+    return;
+  }
+
+  if (method === 'GET' && path === '/__sandbox/record/export') {
+    const rec = store.recording;
+    if (rec === null) {
+      badRequest(res, 'no recording available; call POST /__sandbox/record/start first');
+      return;
+    }
+    const finalSnapJson = rec.frozenFinalSnapshotJson ?? JSON.stringify(exportSnapshot(store));
+    const expectedEvents = rec.frozenEvents ?? store.getEvents({ since: rec.startEventSeq });
+    const traceSinceStart = rec.frozenTrace ?? store.getTrace({ since: rec.startTraceSeq });
+    const assertions = rec.assertions as unknown as TaskSpec | null;
+    let assertionsOk: boolean | null = null;
+    let assertionsDigest: string | null = null;
+    if (assertions !== null) {
+      const report = evaluateAssertions(assertions, JSON.parse(finalSnapJson) as SnapshotView);
+      assertionsOk = report.ok;
+      assertionsDigest = sha256Hex(JSON.stringify(report));
+    }
+    const tarBuf = buildBundleTar({
+      manifest: {
+        format_version: BUNDLE_FORMAT_VERSION,
+        container: 'ustar',
+        forge_version: PACKAGE_VERSION,
+        created_at: rec.stoppedAt ?? rec.startedAt,
+        operations_count: rec.operations.length,
+        events_count: expectedEvents.length,
+        has_assertions: assertions !== null,
+      },
+      initialSnapshotJson: rec.initialSnapshotJson,
+      operations: rec.operations,
+      scenarios: rec.scenarios,
+      assertions,
+      expectedEvents,
+      finalStateDigest: {
+        algorithm: 'sha256',
+        snapshot_sha256: sha256Hex(finalSnapJson),
+        events_count: expectedEvents.length,
+        trace_count: traceSinceStart.length,
+        assertions_ok: assertionsOk,
+        assertions_digest: assertionsDigest,
+      },
+    });
+    res.writeHead(200, {
+      'content-type': 'application/x-tar',
+      'content-length': tarBuf.length,
+      'cache-control': 'no-cache',
+    });
+    res.end(tarBuf);
     return;
   }
 
@@ -578,23 +807,90 @@ async function handle(
 
   if (path === '/api/v3' || path.startsWith('/api/v3/')) {
     const parts = path.slice('/api/v3'.length).split('/').filter((p) => p !== '');
-    if (await routeRest(store, req, res, url, parts, actor)) return;
+    const evBefore = store.events.length;
+    const trBefore = store.trace.length;
+    if (await routeRest(store, req, res, url, parts, actor)) {
+      if (store.recording?.active) {
+        const rawBody = getRecordedBody(req);
+        captureRecordedOp(
+          store,
+          'rest',
+          actor,
+          { method, path, query: url.search, body_utf8: rawBody && rawBody.length > 0 ? rawBody.toString('utf8') : null },
+          res.statusCode,
+          evBefore,
+          trBefore,
+        );
+      }
+      return;
+    }
     notFound(res);
     return;
   }
 
   // The MCP endpoint: JSON-RPC over streamable HTTP.
   if (method === 'POST' && path === '/mcp') {
+    const evBefore = store.events.length;
+    const trBefore = store.trace.length;
     await routeMcp(store, req, res, actor);
+    if (store.recording?.active) {
+      const rawBody = getRecordedBody(req);
+      captureRecordedOp(
+        store,
+        'mcp',
+        actor,
+        { body_utf8: rawBody ? rawBody.toString('utf8') : '' },
+        res.statusCode,
+        evBefore,
+        trBefore,
+      );
+    }
     return;
   }
 
   // Git smart HTTP at /{owner}/{repo}.git/...
-  if (await routeGit(store, req, res, url, actor)) return;
+  const gitEvBefore = store.events.length;
+  const gitTrBefore = store.trace.length;
+  if (await routeGit(store, req, res, url, actor)) {
+    if (store.recording?.active) {
+      const rawBody = getRecordedBody(req);
+      const gitProtocol = req.headers['git-protocol'];
+      captureRecordedOp(
+        store,
+        'git',
+        actor,
+        {
+          method,
+          path,
+          query: url.search,
+          body_base64: rawBody && rawBody.length > 0 ? rawBody.toString('base64') : null,
+          ...(typeof gitProtocol === 'string' && gitProtocol.includes('version=2') ? { git_protocol: gitProtocol } : {}),
+        },
+        res.statusCode,
+        gitEvBefore,
+        gitTrBefore,
+      );
+    }
+    return;
+  }
 
   // GraphQL at /api/graphql (POST only).
   if (url.pathname === '/api/graphql' && (req.method ?? 'GET') === 'POST') {
+    const evBefore = store.events.length;
+    const trBefore = store.trace.length;
     await routeGraphql(store, req, res, actor);
+    if (store.recording?.active) {
+      const rawBody = getRecordedBody(req);
+      captureRecordedOp(
+        store,
+        'graphql',
+        actor,
+        { body_utf8: rawBody ? rawBody.toString('utf8') : '' },
+        res.statusCode,
+        evBefore,
+        trBefore,
+      );
+    }
     return;
   }
 

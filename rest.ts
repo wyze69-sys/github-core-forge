@@ -58,8 +58,17 @@ function validationFailed(res: ServerResponse, resource: string, field: string, 
   });
 }
 
+const recordedBodies = new WeakMap<IncomingMessage, Buffer>();
+
+/** Return the cached request body buffer captured by readBody (used by recording). */
+export function getRecordedBody(req: IncomingMessage): Buffer | undefined {
+  return recordedBodies.get(req);
+}
+
 /** Read a whole request body (packfiles and contents can be sizeable) with a hard cap. */
 export function readBody(req: IncomingMessage, cap = 256 * 1024 * 1024): Promise<Buffer> {
+  const cached = recordedBodies.get(req);
+  if (cached !== undefined) return Promise.resolve(cached);
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -72,7 +81,11 @@ export function readBody(req: IncomingMessage, cap = 256 * 1024 * 1024): Promise
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('end', () => {
+      const buf = Buffer.concat(chunks);
+      recordedBodies.set(req, buf);
+      resolve(buf);
+    });
     req.on('error', reject);
   });
 }

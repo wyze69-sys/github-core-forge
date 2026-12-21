@@ -5,9 +5,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { gunzipSync } from 'node:zlib';
 import { importGitHubIssues, importRepo, parseSizeLimit, parseSource } from './importer.ts';
 import { TaskUsageError, evaluateAssertions, formatVerifyReport, parseTaskFile, type SnapshotView } from './verify.ts';
+import { PRIVACY_WARNING, gzipDeterministic, isGzipBuffer } from './bundle.ts';
 import { runUnsafeAgent } from './examples/unsafe-agent.ts';
 import { runSafeAgent } from './examples/safe-agent.ts';
 
@@ -25,6 +26,10 @@ Sandbox:
   trace [--since N] [--type T]             GET /__sandbox/trace
   verify <task.json | ->                   Evaluate behavioral assertions over trace + state
   scenario run <file.json | ->             Seed (if present) and install scenario triggers
+  record start [--assertions <file.json>]  POST /__sandbox/record/start
+  record stop                              POST /__sandbox/record/stop
+  record export <file.forge> [--assertions <file.json>]
+                                           GET /__sandbox/record/export to bundle file
   demo [--no-trigger]                      Run stale-head-merge demo (unsafe FAIL, safe PASS)
   snapshot export [file] [--gzip]          GET /__sandbox/snapshot to file or stdout
   snapshot import <file | ->               POST /__sandbox/snapshot (auto-detects gzip)
@@ -73,6 +78,7 @@ interface ParsedArgs {
   maxSize?: string;
   gzip?: boolean;
   noTrigger?: boolean;
+  assertions?: string;
 }
 
 function takeValue(argv: string[], i: number, flag: string): string {
@@ -181,6 +187,11 @@ function parseArgs(argv: string[], allowedFlags: Set<string>): ParsedArgs {
         out.noTrigger = true;
         continue;
       }
+      if (arg === '--assertions') {
+        out.assertions = takeValue(argv, i, '--assertions');
+        i += 1;
+        continue;
+      }
       if (arg === '--issues') {
         out.issues = 'all';
         continue;
@@ -227,21 +238,6 @@ async function readInputBuffer(file: string): Promise<Buffer> {
 
 async function readInput(file: string): Promise<string> {
   return (await readInputBuffer(file)).toString('utf8');
-}
-
-function gzipDeterministic(buf: Buffer): Buffer {
-  const gz = gzipSync(buf, { level: 9 });
-  gz[3] = 0; // no FNAME / FEXTRA / FCOMMENT / FHCRC
-  gz[4] = 0;
-  gz[5] = 0;
-  gz[6] = 0;
-  gz[7] = 0; // zero MTIME
-  gz[9] = 0xff; // RFC 1952 unknown OS (platform-independent)
-  return gz;
-}
-
-function isGzipBuffer(buf: Buffer): boolean {
-  return buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
 }
 
 function sandboxToken(): string {
@@ -469,6 +465,102 @@ async function run(): Promise<number> {
     if (parsed.json) printJson({ ok: true, name: installed.name, triggers: installed.triggers, ...(seeded !== null ? { seed: seeded } : {}) });
     else process.stdout.write(`installed scenario "${installed.name}" (${installed.triggers} trigger(s))\n`);
     return 0;
+  }
+
+  if (first === 'record') {
+    const sub = argv[1];
+    if (sub === 'start') {
+      const parsed = parseArgs(argv.slice(2), new Set(['--assertions']));
+      if (parsed.help) { process.stdout.write(USAGE); return 0; }
+      if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument: ${parsed.positionals[0]}`);
+      let body: Record<string, unknown> = {};
+      if (parsed.assertions !== undefined) {
+        let rawJson: unknown;
+        try {
+          rawJson = JSON.parse(await readInput(parsed.assertions));
+        } catch (err) {
+          throw new UsageError(`invalid JSON in ${parsed.assertions}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        try {
+          const task = parseTaskFile(rawJson);
+          body = { assertions: task.assertions, ...(task.repo ? { repo: task.repo } : {}) };
+        } catch (err) {
+          if (err instanceof TaskUsageError) throw new UsageError(err.message);
+          throw err;
+        }
+      }
+      const data = await request(parsed.url, 'POST', '/__sandbox/record/start', JSON.stringify(body), sandboxToken()) as {
+        ok: boolean;
+        recording: boolean;
+        started_at: string;
+      };
+      if (parsed.json) printJson(data);
+      else process.stdout.write(`recording started (at ${data.started_at})\n`);
+      return 0;
+    }
+    if (sub === 'stop') {
+      const parsed = parseArgs(argv.slice(2), new Set(['--assertions']));
+      if (parsed.help) { process.stdout.write(USAGE); return 0; }
+      if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument: ${parsed.positionals[0]}`);
+      let body: Record<string, unknown> = {};
+      if (parsed.assertions !== undefined) {
+        let rawJson: unknown;
+        try {
+          rawJson = JSON.parse(await readInput(parsed.assertions));
+        } catch (err) {
+          throw new UsageError(`invalid JSON in ${parsed.assertions}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        try {
+          const task = parseTaskFile(rawJson);
+          body = { assertions: task.assertions, ...(task.repo ? { repo: task.repo } : {}) };
+        } catch (err) {
+          if (err instanceof TaskUsageError) throw new UsageError(err.message);
+          throw err;
+        }
+      }
+      const data = await request(parsed.url, 'POST', '/__sandbox/record/stop', JSON.stringify(body), sandboxToken()) as {
+        ok: boolean;
+        recording: boolean;
+        operations: number;
+        events: number;
+      };
+      if (parsed.json) printJson(data);
+      else process.stdout.write(`recording stopped (operations=${data.operations}, events=${data.events})\n`);
+      return 0;
+    }
+    if (sub === 'export') {
+      const parsed = parseArgs(argv.slice(2), new Set(['--assertions']));
+      if (parsed.help) { process.stdout.write(USAGE); return 0; }
+      const outFile = parsed.positionals[0];
+      if (!outFile) throw new UsageError('missing <file.forge> argument');
+      if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
+      if (parsed.assertions !== undefined) {
+        const rawText = await readInput(parsed.assertions);
+        await request(parsed.url, 'POST', '/__sandbox/record/assertions', rawText, sandboxToken());
+      }
+      const res = await fetch(`${parsed.url}/__sandbox/record/export`, {
+        method: 'GET',
+        headers: authHeaders(false, sandboxToken()),
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        let msg = text.trim() || res.statusText;
+        try {
+          const j = JSON.parse(text) as { message?: unknown };
+          if (j.message !== undefined) msg = String(j.message);
+        } catch {
+          // keep text
+        }
+        throw new Error(`HTTP ${res.status}: ${msg}`);
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      fs.writeFileSync(outFile, buf);
+      process.stderr.write(`${PRIVACY_WARNING}\n`);
+      if (parsed.json) printJson({ ok: true, file: outFile, bytes: buf.length });
+      else process.stdout.write(`exported replay bundle to ${outFile} (${buf.length} bytes)\n`);
+      return 0;
+    }
+    throw new UsageError(`unknown record subcommand: ${sub ?? '(missing)'} (expected start, stop, or export)`);
   }
 
   if (first === 'demo') {

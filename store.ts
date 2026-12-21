@@ -109,6 +109,46 @@ export interface ScenarioTriggerRec {
   maxFires: number;
 }
 
+export interface ScenarioBundleEntry {
+  id: number;
+  scenario: string;
+  after: string;
+  match: ScenarioMatchSpec;
+  action: ScenarioActionSpec;
+  maxFires: number;
+  installed_at_start: boolean;
+}
+
+export type RecordedOpKind = 'rest' | 'graphql' | 'mcp' | 'git' | 'scenario_install' | 'scenario_action';
+
+export interface RecordedOperation {
+  seq: number;
+  kind: RecordedOpKind;
+  actor: TraceActor;
+  input: Record<string, unknown>;
+  expected: {
+    status: number | string;
+    events: ForgeEvent[];
+    trace: TraceEntry[];
+  };
+}
+
+export interface RecordingState {
+  active: boolean;
+  startedAt: string;
+  stoppedAt: string | null;
+  startEventSeq: number;
+  startTraceSeq: number;
+  initialSnapshotJson: string;
+  scenarios: ScenarioBundleEntry[];
+  operations: RecordedOperation[];
+  opSeq: number;
+  assertions: Record<string, unknown> | null;
+  frozenFinalSnapshotJson: string | null;
+  frozenEvents: ForgeEvent[] | null;
+  frozenTrace: TraceEntry[] | null;
+}
+
 export interface GitObject {
   type: 'blob' | 'tree' | 'commit' | 'tag';
   /** Raw object payload (for a commit: the header lines plus message; for a tree: binary entries). */
@@ -257,6 +297,7 @@ export class Store {
   events: ForgeEvent[] = [];
   trace: TraceEntry[] = [];
   scenarios: ScenarioTriggerRec[] = [];
+  recording: RecordingState | null = null;
   traceEnabled = process.env.FORGE_TRACE !== '0';
   onTraceRecorded: ((entry: TraceEntry) => void) | null = null;
   private isoCacheTick = -1;
@@ -458,6 +499,7 @@ export class Store {
     this.events = [];
     this.trace = [];
     this.scenarios = [];
+    this.recording = null;
     this.isoCacheTick = -1;
     this.isoCacheText = '';
   }
