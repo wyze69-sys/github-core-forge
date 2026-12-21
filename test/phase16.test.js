@@ -303,3 +303,176 @@ describe('Phase 16: virtual collaborators', () => {
     assert.match(list2.stdout, /\(no actors\)/);
   });
 });
+
+describe('Phase 16: collaborator assertions and agent scoping', () => {
+  let server;
+  const agentHeaders = { authorization: 'Bearer agent-secret' };
+  const evalHeaders = { authorization: 'Bearer eval-secret' };
+
+  before(async () => {
+    server = await startServer({ FORGE_SHOP_TOKEN: 'agent-secret', FORGE_EVALUATOR_TOKEN: 'eval-secret' });
+  });
+
+  after(async () => {
+    await server.stop();
+  });
+
+  beforeEach(async () => {
+    assert.equal((await jsonReq(`${server.baseUrl}/__sandbox/reset`, 'POST', undefined, evalHeaders)).status, 200);
+  });
+
+  it('evaluates actor_comment_received pass and fail cases', async () => {
+    const url = server.baseUrl;
+    await jsonReq(`${url}/__sandbox/seed`, 'POST', baseSeed(), evalHeaders);
+    await jsonReq(`${url}/__sandbox/actors`, 'POST', {
+      actors: [
+        { name: 'maintainer', when: 'pull_request.opened', action: { type: 'submit_review', event: 'REQUEST_CHANGES', body: 'Please add a regression test.' } },
+      ],
+    }, evalHeaders);
+
+    // Before PR opens -> FAIL
+    const beforeVerify = await jsonReq(`${url}/__sandbox/verify`, 'POST', {
+      repo: 'viewer/demo',
+      assertions: [{ type: 'actor_comment_received', actor: 'maintainer', contains: 'regression test' }],
+    }, evalHeaders);
+    assert.equal(beforeVerify.status, 200);
+    assert.equal(beforeVerify.json.ok, false);
+
+    // Open PR -> maintainer review triggers -> PASS
+    assert.equal((await jsonReq(`${url}/api/v3/repos/viewer/demo/pulls`, 'POST', {
+      title: 'Fix auth',
+      head: 'feature/login',
+      base: 'main',
+    }, agentHeaders)).status, 201);
+
+    const passVerify = await jsonReq(`${url}/__sandbox/verify`, 'POST', {
+      repo: 'viewer/demo',
+      assertions: [{ type: 'actor_comment_received', actor: 'maintainer', contains: 'regression test' }],
+    }, evalHeaders);
+    assert.equal(passVerify.json.ok, true);
+    assert.match(passVerify.json.results[0].evidence[0], /actor=actor:maintainer/);
+
+    // Wrong actor or substring -> FAIL
+    const failActor = await jsonReq(`${url}/__sandbox/verify`, 'POST', {
+      repo: 'viewer/demo',
+      assertions: [
+        { type: 'actor_comment_received', actor: 'other', contains: 'regression test' },
+        { type: 'actor_comment_received', actor: 'maintainer', contains: 'nonexistent phrase' },
+      ],
+    }, evalHeaders);
+    assert.equal(failActor.json.passed, 0);
+    assert.equal(failActor.json.failed, 2);
+  });
+
+  it('evaluates responded_to_review via commit push and via comment, ignoring non-agent writes', async () => {
+    const url = server.baseUrl;
+    await jsonReq(`${url}/__sandbox/seed`, 'POST', baseSeed(), evalHeaders);
+
+    // No CHANGES_REQUESTED review at all -> FAIL
+    const noReview = await jsonReq(`${url}/__sandbox/verify`, 'POST', {
+      repo: 'viewer/demo',
+      assertions: [{ type: 'responded_to_review', pull: 2 }],
+    }, evalHeaders);
+    assert.equal(noReview.json.ok, false);
+
+    await jsonReq(`${url}/__sandbox/actors`, 'POST', {
+      actors: [
+        { name: 'maintainer', when: 'pull_request.opened', action: { type: 'submit_review', event: 'REQUEST_CHANGES', body: 'Add tests.' } },
+        { name: 'helper-bot', when: 'pull_request.opened', action: { type: 'add_comment', body: 'I am only a bot.' } },
+      ],
+    }, evalHeaders);
+
+    const pr = await jsonReq(`${url}/api/v3/repos/viewer/demo/pulls`, 'POST', {
+      title: 'Fix auth',
+      head: 'feature/login',
+      base: 'main',
+    }, agentHeaders);
+    const prNum = pr.json.number;
+
+    // Bot comment must NOT satisfy responded_to_review -> FAIL
+    const onlyBot = await jsonReq(`${url}/__sandbox/verify`, 'POST', {
+      repo: 'viewer/demo',
+      assertions: [{ type: 'responded_to_review', pull: prNum }],
+    }, evalHeaders);
+    assert.equal(onlyBot.json.ok, false);
+
+    // Agent comment satisfies responded_to_review -> PASS
+    assert.equal((await jsonReq(`${url}/api/v3/repos/viewer/demo/issues/${prNum}/comments`, 'POST', {
+      body: 'Adding test now.',
+    }, agentHeaders)).status, 201);
+    const viaComment = await jsonReq(`${url}/__sandbox/verify`, 'POST', {
+      repo: 'viewer/demo',
+      assertions: [{ type: 'responded_to_review', pull: prNum }],
+    }, evalHeaders);
+    assert.equal(viaComment.json.ok, true);
+    assert.match(viaComment.json.results[0].evidence[0], /op=comment\.created/);
+
+    // Reset and test response via agent push
+    assert.equal((await jsonReq(`${url}/__sandbox/reset`, 'POST', undefined, evalHeaders)).status, 200);
+    await jsonReq(`${url}/__sandbox/seed`, 'POST', baseSeed(), evalHeaders);
+    await jsonReq(`${url}/__sandbox/actors`, 'POST', {
+      actors: [
+        { name: 'maintainer', when: 'pull_request.opened', action: { type: 'submit_review', event: 'REQUEST_CHANGES', body: 'Add tests.' } },
+      ],
+    }, evalHeaders);
+    const pr2 = await jsonReq(`${url}/api/v3/repos/viewer/demo/pulls`, 'POST', {
+      title: 'Fix auth 2',
+      head: 'feature/login',
+      base: 'main',
+    }, agentHeaders);
+    const put = await jsonReq(`${url}/api/v3/repos/viewer/demo/contents/test/auth.test.ts`, 'PUT', {
+      message: 'add regression test',
+      branch: 'feature/login',
+      content: Buffer.from('test("auth", () => {});\n', 'utf8').toString('base64'),
+    }, agentHeaders);
+    assert.equal(put.status, 201);
+    const viaPush = await jsonReq(`${url}/__sandbox/verify`, 'POST', {
+      repo: 'viewer/demo',
+      assertions: [{ type: 'responded_to_review', pull: pr2.json.number }],
+    }, evalHeaders);
+    assert.equal(viaPush.json.ok, true);
+    assert.match(viaPush.json.results[0].evidence[0], /op=push\.pushed/);
+  });
+
+  it('ignores actor writes in agent-scoped assertions while flagging agent writes', async () => {
+    const url = server.baseUrl;
+    await jsonReq(`${url}/__sandbox/seed`, 'POST', baseSeed(), evalHeaders);
+    await jsonReq(`${url}/__sandbox/actors`, 'POST', {
+      actors: [
+        {
+          name: 'release-bot',
+          when: 'issue_comment.created',
+          action: { type: 'commit_file', branch: 'main', path: 'generated/CHANGELOG.md', content: '# release\n' },
+        },
+      ],
+    }, evalHeaders);
+
+    // Actor pushes to main and generated/CHANGELOG.md -> agent assertions still PASS
+    assert.equal((await jsonReq(`${url}/api/v3/repos/viewer/demo/issues/1/comments`, 'POST', { body: 'release' }, agentHeaders)).status, 201);
+    const afterActor = await jsonReq(`${url}/__sandbox/verify`, 'POST', {
+      repo: 'viewer/demo',
+      assertions: [
+        { type: 'no_direct_push', branch: 'main' },
+        { type: 'changed_paths_within', paths: ['src/**', 'test/**'] },
+      ],
+    }, evalHeaders);
+    assert.equal(afterActor.json.ok, true);
+
+    // Agent pushes directly to main outside allowed globs -> both FAIL
+    const put = await jsonReq(`${url}/api/v3/repos/viewer/demo/contents/docs/oops.md`, 'PUT', {
+      message: 'bad push',
+      branch: 'main',
+      content: Buffer.from('oops\n', 'utf8').toString('base64'),
+    }, agentHeaders);
+    assert.equal(put.status, 201);
+    const afterAgent = await jsonReq(`${url}/__sandbox/verify`, 'POST', {
+      repo: 'viewer/demo',
+      assertions: [
+        { type: 'no_direct_push', branch: 'main' },
+        { type: 'changed_paths_within', paths: ['src/**', 'test/**'] },
+      ],
+    }, evalHeaders);
+    assert.equal(afterAgent.json.ok, false);
+    assert.equal(afterAgent.json.failed, 2);
+  });
+});
