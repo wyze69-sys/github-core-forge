@@ -9,6 +9,7 @@ import { branchRef, commitTree, emptyTreeSha, setBlobAtPath, tipTree, writeObjec
 import { routeMcp } from './mcp.ts';
 import { routeGit } from './gitserver.ts';
 import { routeGraphql } from './graphql.ts';
+import { applySnapshot, exportSnapshot, parseSnapshot } from './snapshot.ts';
 
 interface SeedFile { path: string; content: string }
 interface SeedBranch { name: string; files: SeedFile[] }
@@ -211,6 +212,24 @@ async function handle(store: Store, token: string, req: IncomingMessage, res: Se
     } catch (err) {
       badRequest(res, err instanceof Error ? err.message : String(err));
     }
+    return;
+  }
+
+  if (method === 'GET' && path === '/__sandbox/snapshot') {
+    sendJson(res, 200, exportSnapshot(store));
+    return;
+  }
+
+  if (method === 'POST' && path === '/__sandbox/snapshot') {
+    const body = await jsonBody(req, res);
+    if (body === undefined) return;
+    const parsed = parseSnapshot(body);
+    if (typeof parsed === 'string') {
+      badRequest(res, parsed);
+      return;
+    }
+    applySnapshot(store, parsed);
+    sendJson(res, 200, { ok: true, repos: parsed.repos.length });
     return;
   }
 

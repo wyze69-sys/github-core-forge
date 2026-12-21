@@ -1,0 +1,333 @@
+// Snapshot export/import: deterministic full-store JSON serialization and
+// strictly validated restoration. Maps are always emitted in sorted key order
+// so export -> reset -> import -> export is byte-identical.
+
+import type { CheckConclusion, CheckRunRec, CheckStatus, GitObject, IssueCommentRec, IssueRec, LabelRec, PullRec, RepoRec, Store } from './store.ts';
+
+const OBJECT_TYPES = new Set<string>(['blob', 'tree', 'commit', 'tag']);
+const ISSUE_STATES = new Set<string>(['open', 'closed']);
+const CHECK_STATUSES = new Set<string>(['queued', 'in_progress', 'completed']);
+const CHECK_CONCLUSIONS = new Set<string>(['success', 'failure', 'neutral', 'cancelled', 'skipped']);
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function checkKeys(obj: Record<string, unknown>, allowed: string[], label: string): string | null {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.includes(key)) return `unknown field "${key}" in ${label}`;
+  }
+  return null;
+}
+
+function isNonNegInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0;
+}
+
+function cmpStr(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function decodeBase64Strict(raw: unknown, label: string): Buffer | string {
+  if (typeof raw !== 'string') return `${label} must be a base64 string`;
+  if (!BASE64_RE.test(raw)) return `${label} is not valid base64`;
+  const buf = Buffer.from(raw, 'base64');
+  if (buf.toString('base64') !== raw) return `${label} is not canonical base64`;
+  return buf;
+}
+
+interface ParsedSnapshot {
+  version: 1;
+  viewerLogin: string | null;
+  counters: { repoIdSeq: number; tickSeq: number };
+  repos: RepoRec[];
+}
+
+export function exportSnapshot(store: Store): Record<string, unknown> {
+  const repos = store.listRepos().map((repo) => ({
+    id: repo.id,
+    name: repo.name,
+    description: repo.description,
+    isPrivate: repo.isPrivate,
+    defaultBranch: repo.defaultBranch,
+    seq: repo.seq,
+    nextNumber: repo.nextNumber,
+    nextCheckRunId: repo.nextCheckRunId,
+    objects: [...repo.objects.entries()]
+      .sort(([a], [b]) => cmpStr(a, b))
+      .map(([sha, obj]) => ({ sha, type: obj.type, data: obj.data.toString('base64') })),
+    refs: [...repo.refs.entries()]
+      .sort(([a], [b]) => cmpStr(a, b))
+      .map(([name, sha]) => ({ name, sha })),
+    labels: [...repo.labels.values()]
+      .sort((a, b) => cmpStr(a.name, b.name))
+      .map((l) => ({ name: l.name, color: l.color, description: l.description })),
+    issues: [...repo.issues.values()]
+      .sort((a, b) => a.number - b.number)
+      .map((i) => ({
+        number: i.number,
+        title: i.title,
+        body: i.body,
+        state: i.state,
+        labels: [...i.labels],
+        seq: i.seq,
+        isPull: i.isPull,
+        comments: i.comments.map((c) => ({ id: c.id, body: c.body, seq: c.seq })),
+      })),
+    pulls: [...repo.pulls.values()]
+      .sort((a, b) => a.number - b.number)
+      .map((p) => ({
+        number: p.number,
+        title: p.title,
+        body: p.body,
+        state: p.state,
+        merged: p.merged,
+        mergeSha: p.mergeSha,
+        headRef: p.headRef,
+        baseRef: p.baseRef,
+        headSha: p.headSha,
+        baseSha: p.baseSha,
+        seq: p.seq,
+      })),
+    checkRuns: [...repo.checkRuns.entries()]
+      .sort(([a], [b]) => cmpStr(a, b))
+      .map(([, c]) => ({
+        id: c.id,
+        name: c.name,
+        headSha: c.headSha,
+        status: c.status,
+        conclusion: c.conclusion,
+        startedAt: c.startedAt,
+        completedAt: c.completedAt,
+        seq: c.seq,
+      })),
+  }));
+
+  return {
+    version: 1,
+    viewerLogin: store.viewerLogin,
+    counters: store.getCounters(),
+    repos,
+  };
+}
+
+export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | string {
+  const rootErr = checkKeys(raw, ['version', 'viewerLogin', 'counters', 'repos'], 'snapshot');
+  if (rootErr !== null) return rootErr;
+  if (raw.version !== 1) return `unsupported snapshot version: ${String(raw.version)} (expected 1)`;
+  if (raw.viewerLogin !== null && typeof raw.viewerLogin !== 'string') return 'snapshot.viewerLogin must be a string or null';
+  if (!isRecord(raw.counters)) return 'snapshot.counters must be an object';
+  const cErr = checkKeys(raw.counters, ['repoIdSeq', 'tickSeq'], 'snapshot.counters');
+  if (cErr !== null) return cErr;
+  if (!isNonNegInt(raw.counters.repoIdSeq)) return 'snapshot.counters.repoIdSeq must be a non-negative integer';
+  if (!isNonNegInt(raw.counters.tickSeq)) return 'snapshot.counters.tickSeq must be a non-negative integer';
+  if (!Array.isArray(raw.repos)) return 'snapshot.repos must be an array';
+
+  const repos: RepoRec[] = [];
+  const seenNames = new Set<string>();
+  const seenIds = new Set<number>();
+
+  for (let i = 0; i < raw.repos.length; i += 1) {
+    const r = raw.repos[i];
+    const label = `snapshot.repos[${i}]`;
+    if (!isRecord(r)) return `${label} must be an object`;
+    const rErr = checkKeys(r, [
+      'id', 'name', 'description', 'isPrivate', 'defaultBranch', 'seq', 'nextNumber', 'nextCheckRunId',
+      'objects', 'refs', 'labels', 'issues', 'pulls', 'checkRuns',
+    ], label);
+    if (rErr !== null) return rErr;
+
+    if (!isNonNegInt(r.id)) return `${label}.id must be a non-negative integer`;
+    if (typeof r.name !== 'string' || r.name === '') return `${label}.name must be a non-empty string`;
+    if (seenNames.has(r.name)) return `duplicate repository name "${r.name}"`;
+    if (seenIds.has(r.id)) return `duplicate repository id ${r.id}`;
+    seenNames.add(r.name);
+    seenIds.add(r.id);
+
+    if (typeof r.description !== 'string') return `${label}.description must be a string`;
+    if (typeof r.isPrivate !== 'boolean') return `${label}.isPrivate must be a boolean`;
+    if (typeof r.defaultBranch !== 'string' || r.defaultBranch === '') return `${label}.defaultBranch must be a non-empty string`;
+    if (!isNonNegInt(r.seq)) return `${label}.seq must be a non-negative integer`;
+    if (!isNonNegInt(r.nextNumber) || r.nextNumber < 1) return `${label}.nextNumber must be a positive integer`;
+    if (!isNonNegInt(r.nextCheckRunId) || r.nextCheckRunId < 1) return `${label}.nextCheckRunId must be a positive integer`;
+
+    if (!Array.isArray(r.objects)) return `${label}.objects must be an array`;
+    const objects = new Map<string, GitObject>();
+    for (let j = 0; j < r.objects.length; j += 1) {
+      const o = r.objects[j];
+      const oLabel = `${label}.objects[${j}]`;
+      if (!isRecord(o)) return `${oLabel} must be an object`;
+      const oErr = checkKeys(o, ['sha', 'type', 'data'], oLabel);
+      if (oErr !== null) return oErr;
+      if (typeof o.sha !== 'string' || !/^[0-9a-f]{40}$/.test(o.sha)) return `${oLabel}.sha must be a 40-char hex sha`;
+      if (typeof o.type !== 'string' || !OBJECT_TYPES.has(o.type)) return `${oLabel}.type must be blob, tree, commit, or tag`;
+      const decoded = decodeBase64Strict(o.data, `${oLabel}.data`);
+      if (typeof decoded === 'string') return decoded;
+      objects.set(o.sha, { type: o.type as GitObject['type'], data: decoded });
+    }
+
+    if (!Array.isArray(r.refs)) return `${label}.refs must be an array`;
+    const refs = new Map<string, string>();
+    for (let j = 0; j < r.refs.length; j += 1) {
+      const rf = r.refs[j];
+      const rfLabel = `${label}.refs[${j}]`;
+      if (!isRecord(rf)) return `${rfLabel} must be an object`;
+      const rfErr = checkKeys(rf, ['name', 'sha'], rfLabel);
+      if (rfErr !== null) return rfErr;
+      if (typeof rf.name !== 'string' || rf.name === '') return `${rfLabel}.name must be a non-empty string`;
+      if (typeof rf.sha !== 'string' || !/^[0-9a-f]{40}$/.test(rf.sha)) return `${rfLabel}.sha must be a 40-char hex sha`;
+      if (!objects.has(rf.sha)) return `${rfLabel}.sha references missing object ${rf.sha}`;
+      refs.set(rf.name, rf.sha);
+    }
+
+    if (!Array.isArray(r.labels)) return `${label}.labels must be an array`;
+    const labels = new Map<string, LabelRec>();
+    for (let j = 0; j < r.labels.length; j += 1) {
+      const l = r.labels[j];
+      const lLabel = `${label}.labels[${j}]`;
+      if (!isRecord(l)) return `${lLabel} must be an object`;
+      const lErr = checkKeys(l, ['name', 'color', 'description'], lLabel);
+      if (lErr !== null) return lErr;
+      if (typeof l.name !== 'string' || l.name === '') return `${lLabel}.name must be a non-empty string`;
+      if (typeof l.color !== 'string') return `${lLabel}.color must be a string`;
+      if (typeof l.description !== 'string') return `${lLabel}.description must be a string`;
+      labels.set(l.name, { name: l.name, color: l.color, description: l.description });
+    }
+
+    if (!Array.isArray(r.issues)) return `${label}.issues must be an array`;
+    const issues = new Map<number, IssueRec>();
+    for (let j = 0; j < r.issues.length; j += 1) {
+      const iss = r.issues[j];
+      const iLabel = `${label}.issues[${j}]`;
+      if (!isRecord(iss)) return `${iLabel} must be an object`;
+      const iErr = checkKeys(iss, ['number', 'title', 'body', 'state', 'labels', 'seq', 'isPull', 'comments'], iLabel);
+      if (iErr !== null) return iErr;
+      if (!isNonNegInt(iss.number) || iss.number < 1) return `${iLabel}.number must be a positive integer`;
+      if (typeof iss.title !== 'string') return `${iLabel}.title must be a string`;
+      if (typeof iss.body !== 'string') return `${iLabel}.body must be a string`;
+      if (typeof iss.state !== 'string' || !ISSUE_STATES.has(iss.state)) return `${iLabel}.state must be open or closed`;
+      if (!Array.isArray(iss.labels) || !iss.labels.every((x) => typeof x === 'string')) return `${iLabel}.labels must be a string array`;
+      if (!isNonNegInt(iss.seq)) return `${iLabel}.seq must be a non-negative integer`;
+      if (typeof iss.isPull !== 'boolean') return `${iLabel}.isPull must be a boolean`;
+      if (!Array.isArray(iss.comments)) return `${iLabel}.comments must be an array`;
+      const comments: IssueCommentRec[] = [];
+      for (let k = 0; k < iss.comments.length; k += 1) {
+        const cm = iss.comments[k];
+        const cmLabel = `${iLabel}.comments[${k}]`;
+        if (!isRecord(cm)) return `${cmLabel} must be an object`;
+        const cmErr = checkKeys(cm, ['id', 'body', 'seq'], cmLabel);
+        if (cmErr !== null) return cmErr;
+        if (!isNonNegInt(cm.id)) return `${cmLabel}.id must be a non-negative integer`;
+        if (typeof cm.body !== 'string') return `${cmLabel}.body must be a string`;
+        if (!isNonNegInt(cm.seq)) return `${cmLabel}.seq must be a non-negative integer`;
+        comments.push({ id: cm.id, body: cm.body, seq: cm.seq });
+      }
+      issues.set(iss.number, {
+        number: iss.number,
+        title: iss.title,
+        body: iss.body,
+        state: iss.state as 'open' | 'closed',
+        labels: [...iss.labels],
+        seq: iss.seq,
+        isPull: iss.isPull,
+        comments,
+      });
+    }
+
+    if (!Array.isArray(r.pulls)) return `${label}.pulls must be an array`;
+    const pulls = new Map<number, PullRec>();
+    for (let j = 0; j < r.pulls.length; j += 1) {
+      const p = r.pulls[j];
+      const pLabel = `${label}.pulls[${j}]`;
+      if (!isRecord(p)) return `${pLabel} must be an object`;
+      const pErr = checkKeys(p, ['number', 'title', 'body', 'state', 'merged', 'mergeSha', 'headRef', 'baseRef', 'headSha', 'baseSha', 'seq'], pLabel);
+      if (pErr !== null) return pErr;
+      if (!isNonNegInt(p.number) || p.number < 1) return `${pLabel}.number must be a positive integer`;
+      if (typeof p.title !== 'string') return `${pLabel}.title must be a string`;
+      if (typeof p.body !== 'string') return `${pLabel}.body must be a string`;
+      if (typeof p.state !== 'string' || !ISSUE_STATES.has(p.state)) return `${pLabel}.state must be open or closed`;
+      if (typeof p.merged !== 'boolean') return `${pLabel}.merged must be a boolean`;
+      if (p.mergeSha !== null && typeof p.mergeSha !== 'string') return `${pLabel}.mergeSha must be a string or null`;
+      if (typeof p.headRef !== 'string' || typeof p.baseRef !== 'string') return `${pLabel}.headRef and baseRef must be strings`;
+      if (typeof p.headSha !== 'string' || typeof p.baseSha !== 'string') return `${pLabel}.headSha and baseSha must be strings`;
+      if (!isNonNegInt(p.seq)) return `${pLabel}.seq must be a non-negative integer`;
+      pulls.set(p.number, {
+        number: p.number,
+        title: p.title,
+        body: p.body,
+        state: p.state as 'open' | 'closed',
+        merged: p.merged,
+        mergeSha: p.mergeSha,
+        headRef: p.headRef,
+        baseRef: p.baseRef,
+        headSha: p.headSha,
+        baseSha: p.baseSha,
+        seq: p.seq,
+      });
+    }
+
+    if (!Array.isArray(r.checkRuns)) return `${label}.checkRuns must be an array`;
+    const checkRuns = new Map<string, CheckRunRec>();
+    for (let j = 0; j < r.checkRuns.length; j += 1) {
+      const cr = r.checkRuns[j];
+      const crLabel = `${label}.checkRuns[${j}]`;
+      if (!isRecord(cr)) return `${crLabel} must be an object`;
+      const crErr = checkKeys(cr, ['id', 'name', 'headSha', 'status', 'conclusion', 'startedAt', 'completedAt', 'seq'], crLabel);
+      if (crErr !== null) return crErr;
+      if (!isNonNegInt(cr.id) || cr.id < 1) return `${crLabel}.id must be a positive integer`;
+      if (typeof cr.name !== 'string' || cr.name === '') return `${crLabel}.name must be a non-empty string`;
+      if (typeof cr.headSha !== 'string' || cr.headSha === '') return `${crLabel}.headSha must be a non-empty string`;
+      if (typeof cr.status !== 'string' || !CHECK_STATUSES.has(cr.status)) return `${crLabel}.status is invalid`;
+      if (cr.conclusion !== null && (typeof cr.conclusion !== 'string' || !CHECK_CONCLUSIONS.has(cr.conclusion))) {
+        return `${crLabel}.conclusion is invalid`;
+      }
+      if (typeof cr.startedAt !== 'string') return `${crLabel}.startedAt must be a string`;
+      if (cr.completedAt !== null && typeof cr.completedAt !== 'string') return `${crLabel}.completedAt must be a string or null`;
+      if (!isNonNegInt(cr.seq)) return `${crLabel}.seq must be a non-negative integer`;
+      checkRuns.set(`${cr.headSha}\n${cr.name}`, {
+        id: cr.id,
+        name: cr.name,
+        headSha: cr.headSha,
+        status: cr.status as CheckStatus,
+        conclusion: cr.conclusion as CheckConclusion | null,
+        startedAt: cr.startedAt,
+        completedAt: cr.completedAt,
+        seq: cr.seq,
+      });
+    }
+
+    repos.push({
+      id: r.id,
+      name: r.name,
+      description: r.description,
+      isPrivate: r.isPrivate,
+      defaultBranch: r.defaultBranch,
+      seq: r.seq,
+      objects,
+      refs,
+      labels,
+      issues,
+      pulls,
+      nextNumber: r.nextNumber,
+      checkRuns,
+      nextCheckRunId: r.nextCheckRunId,
+    });
+  }
+
+  return {
+    version: 1,
+    viewerLogin: raw.viewerLogin,
+    counters: { repoIdSeq: raw.counters.repoIdSeq, tickSeq: raw.counters.tickSeq },
+    repos,
+  };
+}
+
+export function applySnapshot(store: Store, snap: ParsedSnapshot): void {
+  store.reset();
+  store.viewerLogin = snap.viewerLogin;
+  store.setCounters(snap.counters);
+  for (const repo of snap.repos) {
+    store.repos.set(repo.name, repo);
+  }
+}
