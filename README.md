@@ -51,6 +51,29 @@ git push origin HEAD:main
 
 Set `PORT` to bind a specific port instead of a kernel-chosen one.
 
+## MCP tools
+
+`POST /mcp` speaks JSON-RPC 2.0 over streamable HTTP (modern `server/discover` and legacy `initialize` handshakes) with 14 tools operating directly on the shared store:
+
+- `create_repo` — create a repository owned by the authenticated user.
+- `get_repo` — get a repository by owner and name.
+- `list_repos` — list every repository in the store.
+- `commit_file` — create or update a UTF-8 file on a branch and commit it.
+- `read_file` — read a UTF-8 file at a branch, ref, or commit sha.
+- `list_files` — list all file paths in the tree at a branch, ref, or commit sha.
+- `create_branch` — create a new branch from an existing branch, ref, or commit sha.
+- `create_issue` — create an issue in a repository.
+- `list_issues` — list issues for a repository, filtered by state.
+- `create_pull_request` — open a pull request from a head branch onto a base branch.
+- `list_pull_requests` — list pull requests for a repository, filtered by state.
+- `get_pull_request` — get a pull request by number, including mergeable state.
+- `merge_pull_request` — squash-merge a pull request into its base branch.
+- `add_comment` — add a comment to an issue or pull request by number.
+
+## Sandbox reset
+
+Outside the GitHub-compatible API surface, `POST /__sandbox/reset` clears the in-memory store back to its fresh-process state (repos, issues, PRs, counters, and logical clock) without restarting the process. When `FORGE_SHOP_TOKEN` is set, the same `Authorization: Bearer <token>` guard applies.
+
 ## How it's built
 
 One process, nine TypeScript modules, each owning one layer:
