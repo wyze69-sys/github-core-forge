@@ -6,7 +6,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { nodeId, type IssueRec, type PullRec, type RepoRec, type Store } from './store.ts';
-import { computePullFileDiffs, performSquashMerge, pullMergeable, readBody, sendJson } from './rest.ts';
+import { computePullFileDiffs, performPullMerge, pullMergeable, readBody, sendJson, type MergeMethod } from './rest.ts';
 
 // ---------------------------------------------------------------- lexer
 
@@ -652,10 +652,18 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
     case 'mergePullRequest': {
       const found = findPullByGlobalId(store, String(input.pullRequestId ?? ''));
       if (found === null) throw new FieldError('pull request not found for mergePullRequest');
+      const rawMethod = input.mergeMethod;
+      let method: MergeMethod = 'merge';
+      if (rawMethod !== undefined && rawMethod !== null) {
+        if (rawMethod === 'MERGE') method = 'merge';
+        else if (rawMethod === 'SQUASH') method = 'squash';
+        else if (rawMethod === 'REBASE') method = 'rebase';
+        else throw new FieldError('Invalid mergeMethod: expected MERGE, SQUASH, or REBASE');
+      }
       const expectedHeadOid = typeof input.expectedHeadOid === 'string' && input.expectedHeadOid !== '' ? input.expectedHeadOid : undefined;
       const commitTitle = typeof input.commitHeadline === 'string' ? input.commitHeadline : undefined;
       const commitMessage = typeof input.commitBody === 'string' ? input.commitBody : undefined;
-      const result = performSquashMerge(store, found.repo, found.pull, { expectedHeadSha: expectedHeadOid, commitTitle, commitMessage });
+      const result = performPullMerge(store, found.repo, found.pull, { method, expectedHeadSha: expectedHeadOid, commitTitle, commitMessage });
       if (result.status === 'head-mismatch') {
         throw new FieldError(`Head branch was modified (expected ${expectedHeadOid}, actual ${result.actualSha})`);
       }

@@ -5,9 +5,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { CHECK_CONCLUSIONS, CHECK_STATUSES, Store, nodeId, type CheckConclusion, type CheckRunRec, type CheckStatus, type RepoRec } from './store.ts';
 import {
-  blobAtPath, branchRef, buildTreeFromFiles, commitTree, emptyTreeSha, listFiles, mergeBase,
-  parseCommit, parseTree, readObject, reachableCommits, removeAtPath, resolveCommit,
-  setBlobAtPath, threeWayMerge, tipTree, writeObject,
+  blobAtPath, branchRef, buildTreeFromFiles, commitTree, commitsExclusive, emptyTreeSha, ident,
+  isAncestor, listFiles, mergeBase, parseCommit, parseTree, readObject, reachableCommits,
+  removeAtPath, resolveCommit, setBlobAtPath, threeWayMerge, tipTree, writeCommit, writeObject,
+  type CommitRec,
 } from './git.ts';
 
 export const JSON_TYPE = 'application/json; charset=utf-8';
@@ -1156,14 +1157,22 @@ async function routePulls(
     return true;
   }
 
-  // /pulls/{n}/merge — squash the head branch onto the base branch as one commit.
+  // /pulls/{n}/merge — merge the head branch onto the base branch (merge, squash, or rebase).
   if (parts.length === 6 && parts[5] === 'merge' && method === 'PUT') {
     const body = await jsonBody(req, res);
     if (body === undefined) return true;
+    let mergeMethod: MergeMethod = 'merge';
+    if (body.merge_method !== undefined) {
+      if (typeof body.merge_method !== 'string' || !MERGE_METHODS.has(body.merge_method)) {
+        validationFailed(res, 'PullRequest', 'merge_method', 'invalid', 'merge_method must be one of: merge, squash, rebase');
+        return true;
+      }
+      mergeMethod = body.merge_method as MergeMethod;
+    }
     const expectedHeadSha = typeof body.sha === 'string' && body.sha !== '' ? body.sha : undefined;
     const commitTitle = typeof body.commit_title === 'string' ? body.commit_title : undefined;
     const commitMessage = typeof body.commit_message === 'string' ? body.commit_message : undefined;
-    const outcome = performSquashMerge(store, repo, pull, { expectedHeadSha, commitTitle, commitMessage });
+    const outcome = performPullMerge(store, repo, pull, { method: mergeMethod, expectedHeadSha, commitTitle, commitMessage });
     if (outcome.status === 'merged') {
       sendJson(res, 200, { sha: outcome.sha, merged: true, message: 'Pull Request successfully merged' });
       return true;
@@ -1183,7 +1192,11 @@ async function routePulls(
   return false;
 }
 
-export interface SquashMergeOptions {
+export type MergeMethod = 'merge' | 'squash' | 'rebase';
+export const MERGE_METHODS = new Set<string>(['merge', 'squash', 'rebase']);
+
+export interface MergePullOptions {
+  method?: MergeMethod;
   expectedHeadSha?: string;
   commitTitle?: string;
   commitMessage?: string;
@@ -1314,13 +1327,14 @@ function combinedStatusJson(
   };
 }
 
-/** Squash-merge a pull request onto its base branch; shared by REST, MCP, and GraphQL. */
-export function performSquashMerge(
+/** Merge a pull request onto its base branch (merge, squash, or rebase); shared by REST, MCP, and GraphQL. */
+export function performPullMerge(
   store: Store,
   repo: RepoRec,
   pull: PullShape & { state: 'open' | 'closed'; merged: boolean; mergeSha: string | null },
-  opts: SquashMergeOptions = {},
+  opts: MergePullOptions = {},
 ): MergeOutcome {
+  const method: MergeMethod = opts.method ?? 'merge';
   if (pull.state !== 'open') return { status: 'not-open' };
   const headTip = repo.refs.get(branchRef(pull.headRef));
   const baseTip = repo.refs.get(branchRef(pull.baseRef));
@@ -1328,17 +1342,74 @@ export function performSquashMerge(
     return { status: 'head-mismatch', actualSha: headTip ?? '' };
   }
   if (headTip === undefined || baseTip === undefined) return { status: 'conflict' };
-  const base = mergeBase(repo, baseTip, headTip);
-  const baseFiles = base === null ? new Map() : listFiles(repo, tipTree(repo, base) ?? '');
-  const headFiles = listFiles(repo, tipTree(repo, headTip) ?? '');
-  const targetFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
-  const merged = threeWayMerge(baseFiles, headFiles, targetFiles);
-  if (merged.conflicts.length > 0) return { status: 'conflict' };
-  const mergedTree = buildTreeFromFiles(repo, merged.files);
-  const title = opts.commitTitle !== undefined && opts.commitTitle !== '' ? opts.commitTitle : `${pull.title} (#${pull.number})`;
-  const detail = opts.commitMessage !== undefined ? opts.commitMessage : pull.body;
-  const message = detail !== '' ? `${title}\n\n${detail}` : title;
-  const mergeSha = commitTree(repo, pull.baseRef, mergedTree, message, forgeAuthor(store));
+
+  let mergeSha: string;
+  if (method === 'squash') {
+    const base = mergeBase(repo, baseTip, headTip);
+    const baseFiles = base === null ? new Map() : listFiles(repo, tipTree(repo, base) ?? '');
+    const headFiles = listFiles(repo, tipTree(repo, headTip) ?? '');
+    const targetFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
+    const merged = threeWayMerge(baseFiles, headFiles, targetFiles);
+    if (merged.conflicts.length > 0) return { status: 'conflict' };
+    const mergedTree = buildTreeFromFiles(repo, merged.files);
+    const title = opts.commitTitle !== undefined && opts.commitTitle !== '' ? opts.commitTitle : `${pull.title} (#${pull.number})`;
+    const detail = opts.commitMessage !== undefined ? opts.commitMessage : pull.body;
+    const message = detail !== '' ? `${title}\n\n${detail}` : title;
+    mergeSha = commitTree(repo, pull.baseRef, mergedTree, message, forgeAuthor(store));
+  } else if (method === 'merge') {
+    const base = mergeBase(repo, baseTip, headTip);
+    const baseFiles = base === null ? new Map() : listFiles(repo, tipTree(repo, base) ?? '');
+    const headFiles = listFiles(repo, tipTree(repo, headTip) ?? '');
+    const targetFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
+    const merged = threeWayMerge(baseFiles, headFiles, targetFiles);
+    if (merged.conflicts.length > 0) return { status: 'conflict' };
+    const mergedTree = buildTreeFromFiles(repo, merged.files);
+    const title = opts.commitTitle !== undefined && opts.commitTitle !== ''
+      ? opts.commitTitle
+      : `Merge pull request #${pull.number} from ${store.login()}/${pull.headRef}`;
+    const detail = opts.commitMessage !== undefined ? opts.commitMessage : pull.title;
+    const message = detail !== '' ? `${title}\n\n${detail}` : title;
+    const extraParents = headTip !== baseTip ? [headTip] : [];
+    mergeSha = commitTree(repo, pull.baseRef, mergedTree, message, forgeAuthor(store), extraParents);
+  } else {
+    if (isAncestor(repo, baseTip, headTip)) {
+      repo.refs.set(branchRef(pull.baseRef), headTip);
+      mergeSha = headTip;
+    } else {
+      const commits = commitsExclusive(repo, headTip, baseTip);
+      if (commits.length === 0) {
+        mergeSha = baseTip;
+      } else {
+        // Pure pre-flight replay: verify every commit applies cleanly before mutating store or clock.
+        let currentFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
+        const replayed: { files: Map<string, { sha: string; mode: string }>; orig: CommitRec }[] = [];
+        for (const sha of commits) {
+          const obj = readObject(repo, sha);
+          if (obj === null || obj.type !== 'commit') return { status: 'conflict' };
+          const orig = parseCommit(obj.data);
+          if (orig.parents.length > 1) continue;
+          const parentSha = orig.parents[0] ?? null;
+          const parentFiles = parentSha === null ? new Map() : listFiles(repo, tipTree(repo, parentSha) ?? '');
+          const commitFiles = listFiles(repo, orig.tree);
+          const step = threeWayMerge(parentFiles, commitFiles, currentFiles);
+          if (step.conflicts.length > 0) return { status: 'conflict' };
+          replayed.push({ files: step.files, orig });
+          currentFiles = step.files;
+        }
+        let currentTip = baseTip;
+        for (const { files, orig } of replayed) {
+          const treeSha = buildTreeFromFiles(repo, files);
+          const who = forgeAuthor(store);
+          const committer = ident(who.name, who.email, who.tsSeconds);
+          const author = orig.author !== '' ? orig.author : committer;
+          currentTip = writeCommit(repo, { tree: treeSha, parents: [currentTip], author, committer, message: orig.message });
+        }
+        repo.refs.set(branchRef(pull.baseRef), currentTip);
+        mergeSha = currentTip;
+      }
+    }
+  }
+
   pull.state = 'closed';
   pull.merged = true;
   pull.mergeSha = mergeSha;
@@ -1354,6 +1425,7 @@ export function performSquashMerge(
     head: pull.headRef,
     base: pull.baseRef,
     merge_commit_sha: mergeSha,
+    merge_method: method,
   });
   return { status: 'merged', sha: mergeSha };
 }

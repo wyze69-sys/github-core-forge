@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, before, after } from 'node:test';
 import { startServer } from './helpers.js';
+
+function git(args, cwd) {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = path.join(ROOT, 'bin', 'github-core-forge.js');
@@ -320,6 +330,321 @@ describe('fidelity fixes and sweep', () => {
 
     const restComments = await (await fetch(`${base}/issues/${pr.number}/comments`)).json();
     assert.deepEqual(restComments.map((c) => c.body), ['GraphQL comment on PR']);
+  });
+
+  it('supports merge commit, squash, and rebase PR merge methods with guards, conflicts, determinism, and git clone-back', async () => {
+    const url = server.baseUrl;
+    const staleSha = '0'.repeat(40);
+
+    const setupRepo = async (name) => {
+      await fetch(`${url}/__sandbox/reset`, { method: 'POST' });
+      const r = await fetch(`${url}/api/v3/user/repos`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      assert.equal(r.status, 201);
+      return `${url}/api/v3/repos/viewer/${name}`;
+    };
+
+    const withClone = (repoName, fn) => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-merge-'));
+      try {
+        git(['-c', 'core.autocrlf=false', 'clone', `${url}/viewer/${repoName}.git`, 'w'], tmp);
+        const w = path.join(tmp, 'w');
+        git(['fsck', '--full'], w);
+        fn(w);
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    };
+
+    // --- Invalid merge_method across REST, MCP, GraphQL ---
+    {
+      const base = await setupRepo('mm-invalid');
+      const init = await putFile(base, 'README.md', 'v1\n', 'init');
+      await createBranch(base, 'feat', init.commit.sha);
+      await putFile(base, 'f.txt', 'f\n', 'feat commit', 'feat');
+      const pr = await (await fetch(`${base}/pulls`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'PR', head: 'feat', base: 'main' }),
+      })).json();
+
+      const badRest = await fetch(`${base}/pulls/${pr.number}/merge`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ merge_method: 'fast-forward' }),
+      });
+      assert.equal(badRest.status, 422);
+
+      const badMcp = await mcpCall(url, 'merge_pull_request', {
+        repo: 'viewer/mm-invalid',
+        pull_number: pr.number,
+        merge_method: 'bogus',
+      });
+      assert.equal(badMcp.isError, true);
+
+      const badGql = await gql(url, `mutation($id: ID!) {
+        mergePullRequest(input: { pullRequestId: $id, mergeMethod: BOGUS }) { pullRequest { merged } }
+      }`, { id: pr.node_id });
+      assert.ok(Array.isArray(badGql.errors) && badGql.errors.length > 0);
+      assert.equal((await (await fetch(`${base}/pulls/${pr.number}`)).json()).state, 'open');
+    }
+
+    // --- Merge commit (default) ---
+    {
+      const base = await setupRepo('mm-merge');
+      const init = await putFile(base, 'shared.txt', 'base\n', 'init');
+      await createBranch(base, 'feat', init.commit.sha);
+      const baseTip = (await putFile(base, 'base.txt', 'from base\n', 'base advance', 'main')).commit.sha;
+      await putFile(base, 'feat1.txt', 'one\n', 'feat commit 1', 'feat');
+      const headTip = (await putFile(base, 'feat2.txt', 'two\n', 'feat commit 2', 'feat')).commit.sha;
+
+      const pr = await (await fetch(`${base}/pulls`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Merge PR', body: 'body', head: 'feat', base: 'main' }),
+      })).json();
+
+      const guardFail = await fetch(`${base}/pulls/${pr.number}/merge`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sha: staleSha }),
+      });
+      assert.equal(guardFail.status, 409);
+
+      // Default method is merge commit (no merge_method passed).
+      const mergedRes = await fetch(`${base}/pulls/${pr.number}/merge`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sha: headTip }),
+      });
+      assert.equal(mergedRes.status, 200);
+      const merged = await mergedRes.json();
+      assert.equal(merged.merged, true);
+
+      const prAfter = await (await fetch(`${base}/pulls/${pr.number}`)).json();
+      assert.equal(prAfter.merge_commit_sha, merged.sha);
+      assert.equal(prAfter.head.sha, headTip);
+
+      const evs = (await (await fetch(`${url}/__sandbox/events?type=pull_request`)).json()).events;
+      const mergedEv = evs.find((e) => e.action === 'merged' && e.payload.number === pr.number);
+      assert.equal(mergedEv.payload.merge_method, 'merge');
+
+      withClone('mm-merge', (w) => {
+        const parents = git(['rev-list', '--parents', '-n', '1', 'HEAD'], w).trim().split(/\s+/);
+        assert.deepEqual(parents, [merged.sha, baseTip, headTip]);
+        assert.equal(fs.readFileSync(path.join(w, 'base.txt'), 'utf8'), 'from base\n');
+        assert.equal(fs.readFileSync(path.join(w, 'feat1.txt'), 'utf8'), 'one\n');
+        assert.equal(fs.readFileSync(path.join(w, 'feat2.txt'), 'utf8'), 'two\n');
+      });
+
+      // Conflicting merge leaves world unchanged.
+      const beforeBase = merged.sha;
+      await createBranch(base, 'conf', beforeBase);
+      const sharedSha = (await (await fetch(`${base}/contents/shared.txt`)).json()).sha;
+      await fetch(`${base}/contents/shared.txt`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ branch: 'main', message: 'm edit', content: Buffer.from('main\n').toString('base64'), sha: sharedSha }),
+      });
+      await fetch(`${base}/contents/shared.txt`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ branch: 'conf', message: 'c edit', content: Buffer.from('conf\n').toString('base64'), sha: sharedSha }),
+      });
+      const confPr = await (await fetch(`${base}/pulls`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Conflict', head: 'conf', base: 'main' }),
+      })).json();
+      const snapBefore = await (await fetch(`${url}/__sandbox/snapshot`)).text();
+      const confRes = await fetch(`${base}/pulls/${confPr.number}/merge`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ merge_method: 'merge' }),
+      });
+      assert.equal(confRes.status, 405);
+      const snapAfter = await (await fetch(`${url}/__sandbox/snapshot`)).text();
+      assert.equal(snapAfter, snapBefore);
+    }
+
+    // --- Squash merge (explicit via REST, MCP, GraphQL) ---
+    {
+      const base = await setupRepo('mm-squash');
+      const init = await putFile(base, 'shared.txt', 'base\n', 'init');
+      await createBranch(base, 'feat', init.commit.sha);
+      const baseTip = (await putFile(base, 'base.txt', 'b\n', 'base advance', 'main')).commit.sha;
+      await putFile(base, 'f1.txt', '1\n', 'c1', 'feat');
+      const headTip = (await putFile(base, 'f2.txt', '2\n', 'c2', 'feat')).commit.sha;
+      const pr = await (await fetch(`${base}/pulls`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Squash PR', body: 'squash body', head: 'feat', base: 'main' }),
+      })).json();
+
+      assert.equal((await fetch(`${base}/pulls/${pr.number}/merge`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ merge_method: 'squash', sha: staleSha }),
+      })).status, 409);
+
+      const ok = await (await fetch(`${base}/pulls/${pr.number}/merge`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ merge_method: 'squash', sha: headTip, commit_title: 'Squashed', commit_message: 'All in one' }),
+      })).json();
+      assert.equal(ok.merged, true);
+
+      const evs = (await (await fetch(`${url}/__sandbox/events?type=pull_request`)).json()).events;
+      assert.equal(evs.find((e) => e.action === 'merged').payload.merge_method, 'squash');
+
+      withClone('mm-squash', (w) => {
+        const parents = git(['rev-list', '--parents', '-n', '1', 'HEAD'], w).trim().split(/\s+/);
+        assert.deepEqual(parents, [ok.sha, baseTip]);
+        assert.equal(git(['log', '-1', '--format=%B', 'HEAD'], w).trim(), 'Squashed\n\nAll in one');
+        assert.equal(fs.readFileSync(path.join(w, 'base.txt'), 'utf8'), 'b\n');
+        assert.equal(fs.readFileSync(path.join(w, 'f1.txt'), 'utf8'), '1\n');
+        assert.equal(fs.readFileSync(path.join(w, 'f2.txt'), 'utf8'), '2\n');
+      });
+
+      // MCP squash + GraphQL squash
+      await createBranch(base, 'mcp-sq', ok.sha);
+      await putFile(base, 'mcp.txt', 'm\n', 'mcp', 'mcp-sq');
+      const mcpPr = await (await fetch(`${base}/pulls`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'MCP sq', head: 'mcp-sq', base: 'main' }),
+      })).json();
+      const mcpOut = await mcpCall(url, 'merge_pull_request', {
+        repo: 'viewer/mm-squash',
+        pull_number: mcpPr.number,
+        merge_method: 'squash',
+      });
+      assert.equal(mcpOut.isError, false);
+      const sq1Sha = mcpOut.structuredContent.sha;
+
+      await createBranch(base, 'gql-sq', sq1Sha);
+      await putFile(base, 'gql.txt', 'g\n', 'gql', 'gql-sq');
+      const gqlPr = await (await fetch(`${base}/pulls`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'GQL sq', head: 'gql-sq', base: 'main' }),
+      })).json();
+      const gqlOut = await gql(url, `mutation($id: ID!) {
+        mergePullRequest(input: { pullRequestId: $id, mergeMethod: SQUASH }) { pullRequest { merged } }
+      }`, { id: gqlPr.node_id });
+      assert.equal(gqlOut.errors, undefined);
+      assert.equal(gqlOut.data.mergePullRequest.pullRequest.merged, true);
+      const mainLatest = (await (await fetch(`${base}/commits?sha=main`)).json())[0];
+      assert.deepEqual(mainLatest.parents.map((p) => p.sha), [sq1Sha]);
+    }
+
+    // --- Rebase merge (diverged replay, determinism, fast-forward, conflict atomicity) ---
+    const runRebaseScenario = async (name) => {
+      const base = await setupRepo(name);
+      const init = await putFile(base, 'shared.txt', 'base\n', 'init');
+      await createBranch(base, 'feat', init.commit.sha);
+      const baseTip = (await putFile(base, 'base.txt', 'b\n', 'base advance', 'main')).commit.sha;
+      const c1 = (await putFile(base, 'f1.txt', '1\n', 'feat one', 'feat')).commit.sha;
+      const c2 = (await putFile(base, 'f2.txt', '2\n', 'feat two', 'feat')).commit.sha;
+      const pr = await (await fetch(`${base}/pulls`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Rebase PR', head: 'feat', base: 'main' }),
+      })).json();
+
+      assert.equal((await fetch(`${base}/pulls/${pr.number}/merge`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ merge_method: 'rebase', sha: staleSha }),
+      })).status, 409);
+
+      const res = await fetch(`${base}/pulls/${pr.number}/merge`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ merge_method: 'rebase', sha: c2 }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      return { base, baseTip, c1, c2, pr, mergedSha: body.sha };
+    };
+
+    const r1 = await runRebaseScenario('mm-rebase');
+    assert.notEqual(r1.mergedSha, r1.c2);
+
+    const prAfterR1 = await (await fetch(`${r1.base}/pulls/${r1.pr.number}`)).json();
+    assert.equal(prAfterR1.merge_commit_sha, r1.mergedSha);
+    assert.equal(prAfterR1.head.sha, r1.c2);
+
+    const r1Evs = (await (await fetch(`${url}/__sandbox/events?type=pull_request`)).json()).events;
+    assert.equal(r1Evs.find((e) => e.action === 'merged').payload.merge_method, 'rebase');
+
+    withClone('mm-rebase', (w) => {
+      const log = git(['log', '--format=%H|%P|%s', 'HEAD'], w).trim().split('\n');
+      assert.equal(log.length, 4); // feat two', feat one', base advance, init
+      const [top, mid, baseLine] = log.map((line) => line.split('|'));
+      assert.equal(top[0], r1.mergedSha);
+      assert.equal(top[1], mid[0]); // single parent
+      assert.equal(top[2], 'feat two');
+      assert.notEqual(mid[0], r1.c1);
+      assert.equal(mid[1], baseLine[0]); // single parent
+      assert.equal(mid[2], 'feat one');
+      assert.equal(baseLine[0], r1.baseTip);
+      assert.equal(fs.readFileSync(path.join(w, 'base.txt'), 'utf8'), 'b\n');
+      assert.equal(fs.readFileSync(path.join(w, 'f1.txt'), 'utf8'), '1\n');
+      assert.equal(fs.readFileSync(path.join(w, 'f2.txt'), 'utf8'), '2\n');
+    });
+
+    // Determinism check: identical sequence yields identical rebased SHA.
+    const r2 = await runRebaseScenario('mm-rebase');
+    assert.equal(r2.mergedSha, r1.mergedSha);
+
+    // Fast-forward rebase (already based on base tip): does NOT rewrite SHAs.
+    await createBranch(r2.base, 'ff', r2.mergedSha);
+    const ffTip = (await putFile(r2.base, 'ff.txt', 'ff\n', 'ff commit', 'ff')).commit.sha;
+    const ffPr = await (await fetch(`${r2.base}/pulls`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'FF PR', head: 'ff', base: 'main' }),
+    })).json();
+    const ffOut = await gql(url, `mutation($id: ID!) {
+      mergePullRequest(input: { pullRequestId: $id, mergeMethod: REBASE }) { pullRequest { merged state } }
+    }`, { id: ffPr.node_id });
+    assert.equal(ffOut.errors, undefined);
+    const ffPrAfter = await (await fetch(`${r2.base}/pulls/${ffPr.number}`)).json();
+    assert.equal(ffPrAfter.merge_commit_sha, ffTip);
+    assert.equal((await (await fetch(`${r2.base}/commits?sha=main`)).json())[0].sha, ffTip);
+
+    // Rebase conflict on 2nd of 2 commits: 405 and ENTIRE snapshot unchanged.
+    await createBranch(r2.base, 'rconf', ffTip);
+    const sharedSha = (await (await fetch(`${r2.base}/contents/shared.txt`)).json()).sha;
+    await fetch(`${r2.base}/contents/shared.txt`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ branch: 'main', message: 'main edit', content: Buffer.from('main-v2\n').toString('base64'), sha: sharedSha }),
+    });
+    await putFile(r2.base, 'clean-step.txt', 'ok\n', 'step 1 clean', 'rconf');
+    await fetch(`${r2.base}/contents/shared.txt`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ branch: 'rconf', message: 'step 2 conflict', content: Buffer.from('rconf-v2\n').toString('base64'), sha: sharedSha }),
+    });
+    const rconfPr = await (await fetch(`${r2.base}/pulls`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Rebase conflict', head: 'rconf', base: 'main' }),
+    })).json();
+    const snapBefore = await (await fetch(`${url}/__sandbox/snapshot`)).text();
+    const rconfRes = await fetch(`${r2.base}/pulls/${rconfPr.number}/merge`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ merge_method: 'rebase' }),
+    });
+    assert.equal(rconfRes.status, 405);
+    const snapAfter = await (await fetch(`${url}/__sandbox/snapshot`)).text();
+    assert.equal(snapAfter, snapBefore);
   });
 });
 

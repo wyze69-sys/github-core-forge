@@ -70,7 +70,7 @@ export function emptyTreeSha(repo: RepoRec): string {
   return writeObject(repo, 'tree', Buffer.alloc(0));
 }
 
-interface CommitRec {
+export interface CommitRec {
   tree: string;
   parents: string[];
   author: string;
@@ -103,7 +103,7 @@ function buildCommit(rec: CommitRec): Buffer {
   return Buffer.from(lines.join('\n'), 'utf8');
 }
 
-function writeCommit(repo: RepoRec, rec: CommitRec): string {
+export function writeCommit(repo: RepoRec, rec: CommitRec): string {
   return writeObject(repo, 'commit', buildCommit(rec));
 }
 
@@ -261,6 +261,35 @@ export function reachableCommits(repo: RepoRec, tipSha: string): string[] {
 /** True when `ancestor` is reachable from `descendant` (fast-forward test). */
 export function isAncestor(repo: RepoRec, ancestor: string, descendant: string): boolean {
   return reachableCommits(repo, descendant).includes(ancestor);
+}
+
+/** Commits reachable from `headTip` but not from `baseTip`, oldest-first topological order. */
+export function commitsExclusive(repo: RepoRec, headTip: string, baseTip: string): string[] {
+  const excluded = new Set(reachableCommits(repo, baseTip));
+  const visited = new Set<string>();
+  const order: string[] = [];
+  const stack: { sha: string; expanded: boolean }[] = [{ sha: headTip, expanded: false }];
+  while (stack.length > 0) {
+    const item = stack.pop() as { sha: string; expanded: boolean };
+    if (excluded.has(item.sha)) continue;
+    if (item.expanded) {
+      order.push(item.sha);
+      continue;
+    }
+    if (visited.has(item.sha)) continue;
+    const obj = readObject(repo, item.sha);
+    if (obj === null || obj.type !== 'commit') continue;
+    visited.add(item.sha);
+    stack.push({ sha: item.sha, expanded: true });
+    const parents = parseCommit(obj.data).parents;
+    for (let i = parents.length - 1; i >= 0; i -= 1) {
+      const parent = parents[i];
+      if (parent !== undefined && !excluded.has(parent) && !visited.has(parent)) {
+        stack.push({ sha: parent, expanded: false });
+      }
+    }
+  }
+  return order;
 }
 
 

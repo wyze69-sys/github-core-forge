@@ -5,7 +5,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { PACKAGE_VERSION, Store, type RepoRec } from './store.ts';
-import { checkRunJson, commentJson, ensureBranch, forgeAuthor, issueJson, performSquashMerge, pullJson, readBody, repoJson, resolveCheckRuns, upsertCheckRun } from './rest.ts';
+import { MERGE_METHODS, checkRunJson, commentJson, ensureBranch, forgeAuthor, issueJson, performPullMerge, pullJson, readBody, repoJson, resolveCheckRuns, upsertCheckRun, type MergeMethod } from './rest.ts';
 import { blobAtPath, branchRef, commitTree, emptyTreeSha, listFiles, readObject, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 
 const SERVER_INFO = { name: 'github-core-forge', version: PACKAGE_VERSION };
@@ -50,11 +50,12 @@ const TOOLS: ToolDef[] = [
     head: { type: 'string', description: 'The head branch name.' },
     base: { type: 'string', description: 'The base branch name.' },
   }, ['owner', 'repo', 'title', 'head', 'base']),
-  tool('merge_pull_request', 'Squash-merge a pull request into its base branch.', {
+  tool('merge_pull_request', 'Merge a pull request into its base branch (merge, squash, or rebase).', {
     owner: { type: 'string', description: 'The repository owner login.' },
     repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     pull_number: { type: 'number', description: 'The pull request number.' },
     expected_head_sha: { type: 'string', description: 'Optional expected head commit SHA; merge fails if head has moved.' },
+    merge_method: { type: 'string', description: 'Merge method: merge (default), squash, or rebase.' },
   }, ['owner', 'repo', 'pull_number']),
   tool('list_repos', 'List every repository in the store.', {}, []),
   tool('commit_file', 'Create or update a UTF-8 file on a branch and commit it.', {
@@ -279,8 +280,16 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       const number = typeof rawNumber === 'number' ? rawNumber : Number(rawNumber);
       const pull = Number.isInteger(number) ? repo.pulls.get(number) : undefined;
       if (pull === undefined) return toolErr('Pull request not found');
+      const rawMethod = args.merge_method ?? args.mergeMethod;
+      let method: MergeMethod = 'merge';
+      if (rawMethod !== undefined && rawMethod !== '') {
+        if (typeof rawMethod !== 'string' || !MERGE_METHODS.has(rawMethod)) {
+          return toolErr('Invalid merge_method: must be one of merge, squash, rebase');
+        }
+        method = rawMethod as MergeMethod;
+      }
       const expectedHeadSha = strArg(args, 'expected_head_sha', 'expectedHeadSha', 'sha') || undefined;
-      const outcome = performSquashMerge(store, repo, pull, { expectedHeadSha });
+      const outcome = performPullMerge(store, repo, pull, { method, expectedHeadSha });
       if (outcome.status === 'head-mismatch') {
         return toolErr(`Head branch was modified (expected ${expectedHeadSha}, actual ${outcome.actualSha})`);
       }
