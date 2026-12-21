@@ -11,12 +11,19 @@ All notable changes to this project are documented here. The format follows [Kee
 - Snapshot format bumped to `version: 2` to include `events` and `counters.eventSeq`; importing `version: 1` snapshots remains supported (initializes an empty event log).
 - Concurrency stress tests covering 20 concurrent `commit_file` calls, 20 concurrent `create_issue` calls, and a mixed burst (commits + PR + check runs).
 - CLI `github-core-forge import <owner/repo | git-url> [--name N] [--issues] [--depth N] [--max-size S]` command for importing real repositories into the forge via local `git clone --mirror` / `push --mirror` with ref verification, size cap (default `200MB`), and duplicate-name refusal (`importer.ts`).
-- Optional `--issues` import for GitHub `owner/repo` sources: paginated fetch of issues, PRs, labels, and comments with token isolation (`GITHUB_TOKEN` sent only to `api.github.com`), graceful rate-limit handling for comments, and skipping PRs whose head/base branch is missing in the mirror with a warning.
+- Optional `--issues[=open|all]` import (default `all`) for GitHub `owner/repo` sources: paginated fetch of issues, PRs, labels, and comments with token isolation (`GITHUB_TOKEN` sent only to `api.github.com` / `codeload.github.com`), `X-GitHub-Api-Version: 2022-11-28`, `User-Agent: github-core-forge/<version>`, provenance footers (`Originally by @login on YYYY-MM-DD · <url>`) on every imported body, and skipping PRs whose head/base branch is missing in the mirror with a warning.
+- `--branch <name>` single-branch import option (composes with `--depth N`, size cap verified before push).
+- No-git tarball fallback for GitHub `owner/repo` sources when `git` is not on `PATH` (downloads from `codeload.github.com` and commits the tree onto the target branch with a warning; non-GitHub sources report install instructions).
+- Deterministic gzip snapshots via `snapshot export [file] [--gzip]` (zeroed RFC 1952 header flags/mtime and unknown OS byte) and automatic gzip magic-byte detection on `snapshot import`.
+- Rate-limit handling stops cleanly on HTTP 403/429 with the reset time from headers, suggests `GITHUB_TOKEN`, and reports exact counts imported before the limit while keeping the already-landed repository.
+- Recorded GitHub API contract fixtures in `test/fixtures/` covering provenance footers, label reuse, missing-branch PRs, `--issues=open`, rate-limit errors, `--branch` + `--depth`, gzip snapshots, and tarball fallback.
 - `PATCH /api/v3/repos/{owner}/{repo}/pulls/{n}` for updating PR title, body, and open/closed state (syncing shadow issue state and recording `pull_request.closed` / `pull_request.reopened` events).
 
 ### Fixed
 
 - `readPack` delta resolution now loops by pass until convergence instead of capping retries at `pending.length * 2 + 4`, fixing deep out-of-order delta chains when pushing real repositories.
+- CLI top-level error exit now sets `process.exitCode` instead of calling `process.exit()`, avoiding a Node 24 Windows crash (`0xC0000409`) when exiting after an HTTP request.
+- `git-receive-pack` now skips leading `shallow <oid>` lines and parses capabilities from the first command line, fixing shallow (`--depth`) pushes into the forge.
 
 ## [0.2.1] - 2026-12-21
 

@@ -68,9 +68,9 @@ The same `github-core-forge` bin boots the server when called with no arguments,
 | `github-core-forge reset` | `POST /__sandbox/reset` |
 | `github-core-forge seed <file.json \| ->` | `POST /__sandbox/seed` from file or stdin |
 | `github-core-forge events [--since N] [--type T]` | `GET /__sandbox/events` (filtered event log) |
-| `github-core-forge snapshot export [file]` | `GET /__sandbox/snapshot` to file or stdout |
-| `github-core-forge snapshot import <file \| ->` | `POST /__sandbox/snapshot` from file or stdin |
-| `github-core-forge import <owner/repo \| git-url> [--name N] [--issues] [--depth N] [--max-size S]` | Import a real repository into the forge (uses local `git`) |
+| `github-core-forge snapshot export [file] [--gzip]` | `GET /__sandbox/snapshot` to file or stdout (deterministic gzip with `--gzip`) |
+| `github-core-forge snapshot import <file \| ->` | `POST /__sandbox/snapshot` from file or stdin (auto-detects gzip) |
+| `github-core-forge import <owner/repo \| git-url> [--name N] [--branch B] [--issues[=open\|all]] [--depth N] [--max-size S]` | Import a real repository into the forge (tarball fallback if `git` missing) |
 | `github-core-forge repos` | List repositories |
 | `github-core-forge issues <owner/repo> [--state S]` | List issues (`open`, `closed`, or `all`) |
 | `github-core-forge issue create <owner/repo> --title "..." [--body "..."]` | Create an issue |
@@ -91,37 +91,41 @@ github-core-forge snapshot export state.json --url http://localhost:3000
 Import an existing repository (from GitHub `owner/repo`, a `git` URL, or a local path) into a running sandbox forge so an agent can work against a real codebase:
 
 ```sh
-github-core-forge import <owner/repo | git-url> [--name <repo>] [--issues] [--depth N] [--max-size S]
+github-core-forge import <owner/repo | git-url> [--name <repo>] [--branch <name>] [--issues[=open|all]] [--depth N] [--max-size S]
 ```
 
 - **Code import** shells out to your local `git` binary in a temporary mirror clone, creates the target repository in the forge, runs `git push --mirror`, verifies every branch and tag ref via `git ls-remote`, and deletes the temp directory even on failure. The server itself remains zero-dependency.
-- **Safety & limits**: refuses to overwrite an existing repository name (use `--name` to pick another), enforces a mirror size cap (`--max-size`, default `200MB`, accepts `B`, `KB`, `MB`, `GB`), and isolates tokens (`GITHUB_TOKEN` is sent only to `api.github.com`; `FORGE_SHOP_TOKEN` is sent only to the forge).
-- **Issues & PRs (`--issues`)**: supported only for GitHub `owner/repo` sources. Unauthenticated requests work for public repositories at GitHub's low rate limit (60 requests/hour). Set `GITHUB_TOKEN` in your environment for higher limits (5,000 requests/hour). If the rate limit is hit while fetching comments, import stops fetching remaining comments and prints a warning.
+- **Large-repo controls**: `--branch <name>` imports only that single branch (plus reachable tags via `git clone --bare --single-branch`), composes with `--depth N`, and checks the mirror size cap (`--max-size`, default `200MB`, accepts `B`, `KB`, `MB`, `GB`) **before** creating or pushing into the forge, reporting both measured size and cap on error.
+- **No-git fallback (GitHub only)**: if `git` is not on `PATH` and the source is a GitHub `owner/repo`, the CLI downloads the tarball from `codeload.github.com` and commits its files as the initial tree on the default (or `--branch`) branch with a warning. This path loses commit history, other branches, and tags. Non-GitHub sources without `git` fail with install instructions.
+- **Safety & limits**: refuses to overwrite an existing repository name (use `--name` to pick another) and isolates tokens (`GITHUB_TOKEN` is sent only to `api.github.com` / `codeload.github.com`; `FORGE_SHOP_TOKEN` is sent only to the forge).
+- **Issues & PRs (`--issues`, `--issues=open`, or `--issues=all`)**: supported only for GitHub `owner/repo` sources. Default is `all` when `--issues` is passed with no value; use `--issues=open` for repositories with thousands of closed issues. Every `api.github.com` call sends `X-GitHub-Api-Version: 2022-11-28` and `User-Agent: github-core-forge/<version>`. Unauthenticated requests work for public repositories at GitHub's low rate limit (60 requests/hour); set `GITHUB_TOKEN` for higher limits (5,000 requests/hour). On HTTP 403/429 rate-limit responses, import stops cleanly with an error naming the reset time, suggesting `GITHUB_TOKEN`, and reporting the exact count already imported (the code repository stays intact).
 
 ### What is preserved vs. not preserved
 
 | Item | Preserved | Notes |
 |---|---|---|
-| Commits, trees, blobs, branches, tags, default branch | Yes | Full mirror (or shallow history with `--depth N`); verified via `ls-remote`. |
-| Issue & PR titles, bodies, open/closed state | Yes | Recreated in ascending number order. |
-| Issue & PR conversation comments | Yes | Fetched repo-wide; stops with a warning if rate-limited. |
-| Issue labels | Partial | Name, color, and description carry over. PR labels are not recreated. |
+| Commits, trees, blobs, branches, tags, default branch | Yes (with `git`) | Full mirror, single branch with `--branch`, or shallow history with `--depth N`; verified via `ls-remote`. |
+| Commit history, other branches, tags (tarball fallback) | No | When `git` is missing, only the single branch tree is committed as an initial snapshot. |
+| Issue & PR titles, bodies, open/closed state | Yes | Recreated in ascending number order (`--issues=open` imports open items only). |
+| Original author, date, and source URL | Yes (provenance footer) | Appended to each imported issue, PR, and comment body (`Originally by @login on YYYY-MM-DD · <url>`). System timestamps stay on the logical clock for determinism. |
+| Issue & PR conversation comments | Yes | Fetched repo-wide; stops cleanly on rate limit with exact count and reset time. |
+| Issue labels | Yes | Original name, color, and description are created once and reused across issues. PR labels are not recreated. |
 | PR head/base branches | Partial | PRs whose head or base branch no longer exists in the mirror are skipped with a warning. |
 | Exact original issue/PR numbers | No | Re-assigned sequentially from `1` (gaps or skipped PRs shift later numbers). |
-| Authors, assignees, timestamps | No | Mapped to the forge's viewer login and deterministic logical clock. |
+| System `user`, assignees, system timestamps | No | Mapped to the forge's viewer login and deterministic logical clock; original author/date live in the provenance footer. |
 | PR merged status, merge SHA, review state, inline review comments | No | Closed PRs are imported as `closed` (not `merged`); review history is dropped. |
 | Reactions, milestones, projects, Actions, wikis | No | Not modeled by the forge. |
 
 ### Import → snapshot → replay offline
 
-Import once while online, snapshot the resulting world, and replay it offline forever:
+Import once while online, snapshot the resulting world (plain JSON or deterministic `--gzip` — header flags and mtime are zeroed so identical worlds produce identical compressed bytes), and replay it offline forever (`snapshot import` auto-detects gzip by magic bytes):
 
 ```sh
 github-core-forge import owner/repo --issues --url http://localhost:3000
-github-core-forge snapshot export world.json --url http://localhost:3000
+github-core-forge snapshot export world.json.gz --gzip --url http://localhost:3000
 
 # Later, offline (no network, no GitHub token, byte-identical state):
-github-core-forge snapshot import world.json --url http://localhost:3000
+github-core-forge snapshot import world.json.gz --url http://localhost:3000
 ```
 
 ## MCP tools

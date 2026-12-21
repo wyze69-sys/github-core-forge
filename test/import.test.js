@@ -4,12 +4,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { describe, it, before, after } from 'node:test';
 import { startServer } from './helpers.js';
-import { importGitHubIssues } from '../importer.ts';
+import { importGitHubIssues, importRepo } from '../importer.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = path.join(ROOT, 'bin', 'github-core-forge.js');
+const FIXTURES = path.join(ROOT, 'test', 'fixtures');
+
+function loadFixture(name) {
+  return JSON.parse(fs.readFileSync(path.join(FIXTURES, name), 'utf8'));
+}
 
 function runCli(args, extraEnv = {}) {
   const res = spawnSync(process.execPath, [BIN, ...args], {
@@ -34,6 +40,35 @@ function git(args, cwd) {
   });
   assert.equal(res.status, 0, `git ${args.join(' ')} failed:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
   return res.stdout;
+}
+
+function buildTarGz(entries) {
+  const blocks = [];
+  for (const entry of entries) {
+    const content = Buffer.from(entry.content, 'utf8');
+    const header = Buffer.alloc(512, 0);
+    header.write(entry.name, 0, Math.min(100, Buffer.byteLength(entry.name)), 'utf8');
+    header.write('0000644\0', 100, 8, 'ascii');
+    header.write('0000000\0', 108, 8, 'ascii');
+    header.write('0000000\0', 116, 8, 'ascii');
+    header.write(`${content.length.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+    header.write('00000000000\0', 136, 12, 'ascii');
+    header.fill(0x20, 148, 156);
+    header.write('0', 156, 1, 'ascii');
+    header.write('ustar\0', 257, 6, 'ascii');
+    header.write('00', 263, 2, 'ascii');
+    let checksum = 0;
+    for (let i = 0; i < 512; i += 1) checksum += header[i];
+    header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+    blocks.push(header);
+    if (content.length > 0) {
+      blocks.push(content);
+      const rem = content.length % 512;
+      if (rem !== 0) blocks.push(Buffer.alloc(512 - rem, 0));
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return gzipSync(Buffer.concat(blocks));
 }
 
 describe('repo import', () => {
@@ -142,71 +177,27 @@ describe('repo import', () => {
     assert.equal(snap2, snap1);
   });
 
-  it('maps paginated GitHub issues, closed issues, PRs, comments, and skips missing-branch PRs', async () => {
+  it('maps recorded GitHub fixtures with provenance footers, reused labels, API headers, and missing-branch PR warning', async () => {
     const url = server.baseUrl;
-    const seenGitHubAuth = [];
-    const seenForgeAuth = [];
+    const page1 = loadFixture('github-issues-page1.json');
+    const page2 = loadFixture('github-issues-page2.json');
+    const pulls = loadFixture('github-pulls.json');
+    const comments = loadFixture('github-comments.json');
 
-    const page1 = [
-      {
-        number: 1,
-        title: 'Bug report',
-        body: 'Something broke',
-        state: 'open',
-        labels: [{ name: 'bug', color: 'd73a4a', description: 'Something is broken' }],
-        comments: 1,
-      },
-      {
-        number: 2,
-        title: 'Old issue',
-        body: 'Already resolved',
-        state: 'closed',
-        labels: [],
-        comments: 0,
-      },
-    ];
-    const page2 = [
-      {
-        number: 3,
-        title: 'Add feature',
-        body: 'Open PR body',
-        state: 'open',
-        comments: 1,
-        pull_request: { url: 'https://api.github.com/repos/acme/demo/pulls/3' },
-      },
-      {
-        number: 4,
-        title: 'Closed PR',
-        body: 'Not merged',
-        state: 'closed',
-        comments: 0,
-        pull_request: { url: 'https://api.github.com/repos/acme/demo/pulls/4' },
-      },
-      {
-        number: 5,
-        title: 'Ghost branch PR',
-        body: 'Branch deleted upstream',
-        state: 'closed',
-        comments: 0,
-        pull_request: { url: 'https://api.github.com/repos/acme/demo/pulls/5' },
-      },
-    ];
-    const pulls = [
-      { number: 3, head: { ref: 'feature' }, base: { ref: 'main' }, state: 'open', merged_at: null },
-      { number: 4, head: { ref: 'feature' }, base: { ref: 'main' }, state: 'closed', merged_at: null },
-      { number: 5, head: { ref: 'deleted-branch' }, base: { ref: 'main' }, state: 'closed', merged_at: null },
-    ];
-    const comments = [
-      { issue_url: 'https://api.github.com/repos/acme/demo/issues/1', body: 'First comment on #1' },
-      { issue_url: 'https://api.github.com/repos/acme/demo/issues/3', body: 'Review note on PR #3' },
-    ];
+    const seenGitHubHeaders = [];
+    const seenForgeAuth = [];
+    const labelPosts = [];
 
     const page2Url = 'https://api.github.com/repos/acme/demo/issues?state=all&per_page=100&sort=created&direction=asc&page=2';
     const mockFetch = async (input, init = {}) => {
       const target = String(input);
       const headers = new Headers(init.headers);
       if (target.startsWith('https://api.github.com/')) {
-        seenGitHubAuth.push(headers.get('authorization'));
+        seenGitHubHeaders.push({
+          authorization: headers.get('authorization'),
+          apiVersion: headers.get('x-github-api-version'),
+          userAgent: headers.get('user-agent'),
+        });
         if (target.includes('/issues?') && !target.includes('page=2')) {
           return new Response(JSON.stringify(page1), {
             status: 200,
@@ -233,7 +224,9 @@ describe('repo import', () => {
         }
         return new Response('Not found', { status: 404 });
       }
-      // Forward forge calls to the live local test server, recording auth headers.
+      if (target.endsWith('/labels') && init.method === 'POST') {
+        labelPosts.push(JSON.parse(String(init.body)).name);
+      }
       seenForgeAuth.push(headers.get('authorization'));
       return fetch(input, init);
     };
@@ -250,46 +243,204 @@ describe('repo import', () => {
       fetchFn: mockFetch,
     });
 
-    assert.equal(result.imported, 2);
+    assert.equal(result.imported, 3);
     assert.equal(result.prs_imported, 2);
     assert.equal(result.prs_skipped, 1);
     assert.equal(result.comments_imported, 2);
-    assert.equal(result.labels_created, 1);
+    assert.equal(result.labels_created, 2);
     assert.equal(result.warnings.length, 1);
-    assert.match(result.warnings[0], /skipped PR #5.*deleted-branch/);
+    assert.match(result.warnings[0], /skipped PR #6.*deleted-branch/);
 
-    // Token isolation: GITHUB_TOKEN goes only to api.github.com; forgeToken goes only to the forge.
-    assert.ok(seenGitHubAuth.length > 0 && seenGitHubAuth.every((h) => h === 'Bearer ghp_test_token'));
+    // Labels created once each and reused across issues #1 and #2.
+    assert.deepEqual(labelPosts, ['bug', 'help wanted']);
+
+    // Token isolation + required GitHub API headers.
+    assert.ok(seenGitHubHeaders.length > 0);
+    for (const h of seenGitHubHeaders) {
+      assert.equal(h.authorization, 'Bearer ghp_test_token');
+      assert.equal(h.apiVersion, '2022-11-28');
+      assert.match(h.userAgent ?? '', /^github-core-forge\/\d+\.\d+\.\d+$/);
+    }
     assert.ok(seenForgeAuth.length > 0 && seenForgeAuth.every((h) => h === 'Bearer forge_secret'));
 
-    // Verify labels, issues, PRs, and comments inside the forge.
+    // Verify labels, provenance footers on issues/PRs/comments, and states inside the forge.
     const labels = await (await fetch(`${url}/api/v3/repos/viewer/imported-demo/labels`)).json();
-    assert.equal(labels.length, 1);
-    assert.equal(labels[0].name, 'bug');
-    assert.equal(labels[0].color, 'd73a4a');
+    assert.equal(labels.length, 2);
+    const bugLabel = labels.find((l) => l.name === 'bug');
+    assert.equal(bugLabel.color, 'd73a4a');
 
     const issues = await (await fetch(`${url}/api/v3/repos/viewer/imported-demo/issues?state=all&direction=asc`)).json();
-    assert.equal(issues.length, 2);
-    assert.equal(issues[0].number, 1);
-    assert.equal(issues[0].title, 'Bug report');
-    assert.equal(issues[0].state, 'open');
-    assert.equal(issues[0].labels[0].name, 'bug');
-    assert.equal(issues[1].number, 2);
-    assert.equal(issues[1].title, 'Old issue');
-    assert.equal(issues[1].state, 'closed');
+    assert.equal(issues.length, 3);
+    assert.equal(issues[0].body, 'Something broke\n\n---\nOriginally by @alice on 2025-02-03 · https://github.com/acme/demo/issues/1');
+    assert.deepEqual(issues[0].labels.map((l) => l.name), ['bug', 'help wanted']);
+    assert.equal(issues[1].body, 'Reuses bug label\n\n---\nOriginally by @bob on 2025-02-04 · https://github.com/acme/demo/issues/2');
+    assert.deepEqual(issues[1].labels.map((l) => l.name), ['bug']);
+    assert.equal(issues[2].state, 'closed');
+    assert.equal(issues[2].body, 'Already resolved\n\n---\nOriginally by @carol on 2025-02-05 · https://github.com/acme/demo/issues/3');
 
     const issue1Comments = await (await fetch(`${url}/api/v3/repos/viewer/imported-demo/issues/1/comments`)).json();
-    assert.deepEqual(issue1Comments.map((c) => c.body), ['First comment on #1\n\n---\nOriginally by @unknown on unknown-date']);
+    assert.deepEqual(issue1Comments.map((c) => c.body), [
+      'First comment on #1\n\n---\nOriginally by @grace on 2025-02-09 · https://github.com/acme/demo/issues/1#issuecomment-101',
+    ]);
 
     const prs = await (await fetch(`${url}/api/v3/repos/viewer/imported-demo/pulls?state=all`)).json();
     assert.equal(prs.length, 2);
     const prOpen = prs.find((p) => p.title === 'Add feature');
     const prClosed = prs.find((p) => p.title === 'Closed PR');
     assert.equal(prOpen.state, 'open');
+    assert.equal(prOpen.body, 'Open PR body\n\n---\nOriginally by @dave on 2025-02-06 · https://github.com/acme/demo/pull/4');
     assert.equal(prClosed.state, 'closed');
+    assert.equal(prClosed.body, 'Not merged\n\n---\nOriginally by @eve on 2025-02-07 · https://github.com/acme/demo/pull/5');
 
     const prComments = await (await fetch(`${url}/api/v3/repos/viewer/imported-demo/issues/${prOpen.number}/comments`)).json();
-    assert.deepEqual(prComments.map((c) => c.body), ['Review note on PR #3\n\n---\nOriginally by @unknown on unknown-date']);
+    assert.deepEqual(prComments.map((c) => c.body), [
+      'Review note on PR #4\n\n---\nOriginally by @heidi on 2025-02-10 · https://github.com/acme/demo/pull/4#issuecomment-102',
+    ]);
+  });
+
+  it('supports --issues=open and stops cleanly on GitHub API rate limit with reset time and count', async () => {
+    const url = server.baseUrl;
+    const requestedUrls = [];
+
+    const openOnlyFetch = async (input) => {
+      requestedUrls.push(String(input));
+      return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    await importGitHubIssues({
+      owner: 'acme',
+      repo: 'demo',
+      forgeUrl: url,
+      forgeOwner: 'viewer',
+      forgeRepo: 'imported-demo',
+      forgeBranches: new Set(['main']),
+      issueState: 'open',
+      fetchFn: openOnlyFetch,
+    });
+    assert.equal(requestedUrls.length, 1);
+    assert.match(requestedUrls[0], /state=open/);
+
+    const rateLimitFetch = async () => new Response(JSON.stringify({ message: 'API rate limit exceeded' }), {
+      status: 403,
+      headers: {
+        'content-type': 'application/json',
+        'x-ratelimit-remaining': '0',
+        'x-ratelimit-reset': '1735689600',
+      },
+    });
+    await assert.rejects(
+      () => importGitHubIssues({
+        owner: 'acme',
+        repo: 'demo',
+        forgeUrl: url,
+        forgeOwner: 'viewer',
+        forgeRepo: 'imported-demo',
+        forgeBranches: new Set(['main']),
+        fetchFn: rateLimitFetch,
+      }),
+      (err) => {
+        assert.match(err.message, /2025-01-01T00:00:00\.000Z/);
+        assert.match(err.message, /GITHUB_TOKEN/);
+        assert.match(err.message, /imported 0 issue\(s\), 0 PR\(s\), 0 comment\(s\) before rate limit/);
+        return true;
+      },
+    );
+  });
+
+  it('supports --branch composed with --depth and deterministic gzip snapshots', async () => {
+    const url = server.baseUrl;
+
+    const imp = runCli([
+      'import', bareRepoUrl, '--name', 'branch-only', '--branch', 'feature', '--depth', '1', '--url', url, '--json',
+    ]);
+    assert.equal(imp.status, 0, imp.stderr);
+    const summary = JSON.parse(imp.stdout);
+    assert.equal(summary.default_branch, 'feature');
+    assert.deepEqual(summary.branches, ['feature']);
+
+    const featRes = await fetch(`${url}/api/v3/repos/viewer/branch-only/contents/feature.txt?ref=feature`);
+    assert.equal(featRes.status, 200);
+    assert.equal(Buffer.from((await featRes.json()).content, 'base64').toString('utf8'), 'feature branch\n');
+
+    // Deterministic gzip export -> reset -> auto-detected gzip import -> identical plain export.
+    const plainBefore = runCli(['snapshot', 'export', '--url', url]);
+    assert.equal(plainBefore.status, 0, plainBefore.stderr);
+
+    const gz1Path = path.join(tmp, 'snap1.json.gz');
+    const gz2Path = path.join(tmp, 'snap2.json.gz');
+    const exp1 = runCli(['snapshot', 'export', gz1Path, '--gzip', '--url', url, '--json']);
+    const exp2 = runCli(['snapshot', 'export', gz2Path, '--gzip', '--url', url, '--json']);
+    assert.equal(exp1.status, 0, exp1.stderr);
+    assert.equal(exp2.status, 0, exp2.stderr);
+
+    const gz1 = fs.readFileSync(gz1Path);
+    const gz2 = fs.readFileSync(gz2Path);
+    assert.equal(gz1[0], 0x1f);
+    assert.equal(gz1[1], 0x8b);
+    assert.equal(gz1[3], 0); // no FNAME/FEXTRA/FCOMMENT/FHCRC
+    assert.deepEqual([...gz1.subarray(4, 8)], [0, 0, 0, 0]); // zero mtime
+    assert.equal(gz1[9], 0xff); // unknown OS (platform-independent)
+    assert.ok(gz1.equals(gz2), 'gzip exports must be byte-identical');
+    assert.ok(gz1.length < Buffer.byteLength(plainBefore.stdout, 'utf8'));
+
+    assert.equal(runCli(['reset', '--url', url]).status, 0);
+    const impGz = runCli(['snapshot', 'import', gz1Path, '--url', url]);
+    assert.equal(impGz.status, 0, impGz.stderr);
+
+    const plainAfter = runCli(['snapshot', 'export', '--url', url]);
+    assert.equal(plainAfter.status, 0);
+    assert.equal(plainAfter.stdout, plainBefore.stdout);
+  });
+
+  it('falls back to GitHub tarball when git is missing and errors clearly for non-GitHub sources', async () => {
+    const url = server.baseUrl;
+    const tarGz = buildTarGz([
+      { name: 'sample-repo-main/README.md', content: '# Tarball\n' },
+      { name: 'sample-repo-main/src/index.js', content: 'export const ok = true;\n' },
+    ]);
+
+    const mockFetch = async (input, init = {}) => {
+      const target = String(input);
+      if (target === 'https://api.github.com/repos/acme/sample-repo') {
+        return new Response(JSON.stringify({ default_branch: 'main' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (target === 'https://codeload.github.com/acme/sample-repo/tar.gz/main') {
+        return new Response(tarGz, { status: 200 });
+      }
+      return fetch(input, init);
+    };
+
+    const res = await importRepo({
+      source: 'acme/sample-repo',
+      forgeUrl: url,
+      name: 'tarball-demo',
+      gitAvailable: false,
+      fetchFn: mockFetch,
+    });
+
+    assert.equal(res.mode, 'tarball');
+    assert.equal(res.default_branch, 'main');
+    assert.deepEqual(res.branches, ['main']);
+    assert.deepEqual(res.tags, []);
+    assert.equal(res.warnings.length, 1);
+    assert.match(res.warnings[0], /commit history, other branches, and tags were not preserved/);
+
+    const readme = await (await fetch(`${url}/api/v3/repos/viewer/tarball-demo/contents/README.md?ref=main`)).json();
+    assert.equal(Buffer.from(readme.content, 'base64').toString('utf8'), '# Tarball\n');
+    const idx = await (await fetch(`${url}/api/v3/repos/viewer/tarball-demo/contents/src/index.js?ref=main`)).json();
+    assert.equal(Buffer.from(idx.content, 'base64').toString('utf8'), 'export const ok = true;\n');
+
+    await assert.rejects(
+      () => importRepo({
+        source: bareRepoUrl,
+        forgeUrl: url,
+        name: 'needs-git',
+        gitAvailable: false,
+      }),
+      /Install Git/i,
+    );
   });
 
   it('handles existing target, unreachable source, oversized import, and usage errors cleanly', async () => {
@@ -308,15 +459,16 @@ describe('repo import', () => {
     assert.ok(bad.stderr.trim().length > 0);
     assert.equal((await fetch(`${url}/api/v3/repos/viewer/should-not-exist`)).status, 404);
 
-    // Oversized import rejected before creating the repo.
+    // Oversized import rejected before creating the repo, naming measured size and cap.
     const big = runCli(['import', bareRepoUrl, '--name', 'too-big', '--max-size', '100B', '--url', url]);
     assert.equal(big.status, 1);
-    assert.match(big.stderr, /exceeds limit/);
+    assert.match(big.stderr, /exceeds limit 100 B/);
     assert.equal((await fetch(`${url}/api/v3/repos/viewer/too-big`)).status, 404);
 
     // Usage errors exit 2.
     assert.equal(runCli(['import']).status, 2);
     assert.equal(runCli(['import', bareRepoUrl, '--issues']).status, 2);
+    assert.equal(runCli(['import', 'acme/demo', '--issues=invalid']).status, 2);
     assert.equal(runCli(['import', bareRepoUrl, '--depth', '0']).status, 2);
     assert.equal(runCli(['import', bareRepoUrl, '--max-size', 'abc']).status, 2);
   });
