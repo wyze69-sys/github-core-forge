@@ -3,17 +3,18 @@
   "version": "0.3.0",
   "description": "A standalone GitHub-compatible git forge in one Node process: git smart HTTP, REST v3, GraphQL, and MCP over one shared in-memory store.",
   "type": "module",
+  "main": "./src/app.ts",
   "bin": {
     "github-core-forge": "./bin/github-core-forge.js"
   },
   "files": [
-    "*.ts",
+    "src/",
     "bin/",
     "LICENSE",
     "README.md"
   ],
   "scripts": {
-    "start": "node main.ts",
+    "start": "node src/main.ts",
     "test": "node --test \"test/*.test.js\""
   },
   "engines": {

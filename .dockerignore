@@ -2,6 +2,9 @@
 .github
 assets
 bin
+examples
+python
+scenarios
 test
 *.md
 .editorconfig
