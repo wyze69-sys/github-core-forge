@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -145,5 +145,20 @@ describe('CLI client', () => {
     const expAfter = runCli(['snapshot', 'export', '--url', url]);
     assert.equal(expAfter.status, 0);
     assert.equal(expAfter.stdout, expText);
+  });
+
+  it('exits 0 silently on EPIPE when stdout closes early', async () => {
+    const child = spawn(process.execPath, [BIN, 'tools', '--url', server.baseUrl], {
+      cwd: ROOT,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.stdout.once('data', () => {
+      child.stdout.destroy();
+    });
+    const code = await new Promise((resolve) => child.once('exit', resolve));
+    assert.equal(code, 0);
+    assert.equal(stderr, '');
   });
 });
