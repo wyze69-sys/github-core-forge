@@ -5,7 +5,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Store, type RepoRec } from './store.ts';
-import { commentJson, ensureBranch, forgeAuthor, issueJson, performSquashMerge, pullJson, readBody, repoJson } from './rest.ts';
+import { checkRunJson, commentJson, ensureBranch, forgeAuthor, issueJson, performSquashMerge, pullJson, readBody, repoJson, resolveCheckRuns, upsertCheckRun } from './rest.ts';
 import { blobAtPath, branchRef, commitTree, emptyTreeSha, listFiles, readObject, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 
 const SERVER_INFO = { name: 'forge', version: '1.0.0' };
@@ -97,6 +97,19 @@ const TOOLS: ToolDef[] = [
     number: { type: 'number', description: 'The issue or pull request number.' },
     body: { type: 'string', description: 'The comment body.' },
   }, ['repo', 'number', 'body']),
+  tool('create_check_run', 'Create or update a check run for a commit sha.', {
+    owner: { type: 'string', description: 'The repository owner login.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
+    name: { type: 'string', description: 'The check run name.' },
+    head_sha: { type: 'string', description: 'The commit sha.' },
+    status: { type: 'string', description: 'queued, in_progress, or completed.' },
+    conclusion: { type: 'string', description: 'Required when completed: success, failure, neutral, cancelled, or skipped.' },
+  }, ['repo', 'name', 'head_sha', 'status']),
+  tool('list_check_runs', 'List check runs for the commit a branch, ref, or sha resolves to.', {
+    owner: { type: 'string', description: 'The repository owner login.' },
+    repo: { type: 'string', description: 'The repository name (or owner/repo).' },
+    ref: { type: 'string', description: 'Branch name, ref, or commit sha.' },
+  }, ['repo', 'ref']),
 ];
 
 /** The tools/list answer is a constant: two calls must be byte for byte identical. */
@@ -361,6 +374,31 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       };
       issue.comments.push(comment);
       return toolOk(commentJson(store, repo, issue.number, comment, origin));
+    }
+    case 'create_check_run': {
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
+      const checkName = strArg(args, 'name');
+      const headSha = strArg(args, 'head_sha', 'headSha');
+      const status = strArg(args, 'status');
+      if (checkName === '' || headSha === '' || status === '') return null;
+      const outcome = upsertCheckRun(store, repo, { name: checkName, headSha, status, conclusion: args.conclusion });
+      if ('error' in outcome) return toolErr(outcome.error);
+      return toolOk(checkRunJson(store, repo, outcome.checkRun, origin));
+    }
+    case 'list_check_runs': {
+      const resolved = repoArg(store, args);
+      if ('error' in resolved) return toolErr(resolved.error);
+      const repo = resolved.repo;
+      const ref = strArg(args, 'ref');
+      if (ref === '') return null;
+      const result = resolveCheckRuns(repo, ref);
+      if (result === null) return toolErr(`Ref not found: ${ref}`);
+      return toolOk({
+        total_count: result.checkRuns.length,
+        check_runs: result.checkRuns.map((c) => checkRunJson(store, repo, c, origin)),
+      });
     }
     default:
       return null;

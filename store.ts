@@ -48,6 +48,20 @@ export interface PullRec {
   seq: number;
 }
 
+export type CheckStatus = 'queued' | 'in_progress' | 'completed';
+export type CheckConclusion = 'success' | 'failure' | 'neutral' | 'cancelled' | 'skipped';
+
+export interface CheckRunRec {
+  id: number;
+  name: string;
+  headSha: string;
+  status: CheckStatus;
+  conclusion: CheckConclusion | null;
+  startedAt: string;
+  completedAt: string | null;
+  seq: number;
+}
+
 export interface RepoRec {
   id: number;
   name: string;
@@ -64,6 +78,9 @@ export interface RepoRec {
   issues: Map<number, IssueRec>;
   pulls: Map<number, PullRec>;
   nextNumber: number;
+  /** `${headSha}\n${name}` -> check run record (re-runs update in place). */
+  checkRuns: Map<string, CheckRunRec>;
+  nextCheckRunId: number;
 }
 
 /** Fixed base instant for the logical clock: 2026-01-01T00:00:00Z. */
@@ -143,6 +160,8 @@ export class Store {
       issues: new Map(),
       pulls: new Map(),
       nextNumber: 1,
+      checkRuns: new Map(),
+      nextCheckRunId: 1,
     };
     this.repoIdSeq += 1;
     this.repos.set(name, repo);
@@ -172,6 +191,19 @@ export class Store {
     this.viewerLogin = null;
     this.repoIdSeq = 5000;
     this.tickSeq = 0;
+    this.isoCacheTick = -1;
+    this.isoCacheText = '';
+  }
+
+  /** Export internal deterministic counters for snapshot serialization. */
+  getCounters(): { repoIdSeq: number; tickSeq: number } {
+    return { repoIdSeq: this.repoIdSeq, tickSeq: this.tickSeq };
+  }
+
+  /** Restore internal deterministic counters from a validated snapshot. */
+  setCounters(counters: { repoIdSeq: number; tickSeq: number }): void {
+    this.repoIdSeq = counters.repoIdSeq;
+    this.tickSeq = counters.tickSeq;
     this.isoCacheTick = -1;
     this.isoCacheText = '';
   }

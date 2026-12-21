@@ -3,7 +3,7 @@
 // X-GitHub-Request-Id header; errors are JSON with a string message, never HTML.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { Store, nodeId, type RepoRec } from './store.ts';
+import { Store, nodeId, type CheckConclusion, type CheckRunRec, type CheckStatus, type RepoRec } from './store.ts';
 import {
   blobAtPath, branchRef, buildTreeFromFiles, commitTree, emptyTreeSha, listFiles, mergeBase,
   parseCommit, parseTree, readObject, reachableCommits, removeAtPath, resolveCommit,
@@ -376,6 +376,51 @@ async function routeRepoSub(
     }
     const commits = reachableCommits(repo, tip).map((sha) => commitJson(store, repo, sha, origin));
     sendJson(res, 200, commits);
+    return true;
+  }
+
+  // POST /check-runs — create or update a check run for (name, head_sha).
+  if (sub === 'check-runs' && parts.length === 4 && method === 'POST') {
+    const body = await jsonBody(req, res);
+    if (body === undefined) return true;
+    const outcome = upsertCheckRun(store, repo, {
+      name: typeof body.name === 'string' ? body.name : '',
+      headSha: typeof body.head_sha === 'string' ? body.head_sha : '',
+      status: typeof body.status === 'string' ? body.status : '',
+      conclusion: body.conclusion,
+    });
+    if ('error' in outcome) {
+      validationFailed(res, 'CheckRun', 'status', 'invalid', outcome.error);
+      return true;
+    }
+    sendJson(res, outcome.created ? 201 : 200, checkRunJson(store, repo, outcome.checkRun, origin));
+    return true;
+  }
+
+  // GET /commits/{ref}/check-runs — list check runs for the commit ref resolves to.
+  if (sub === 'commits' && parts.length >= 6 && parts[parts.length - 1] === 'check-runs' && method === 'GET') {
+    const ref = parts.slice(4, -1).map((p) => decodeURIComponent(p)).join('/');
+    const resolved = resolveCheckRuns(repo, ref);
+    if (resolved === null) {
+      notFound(res);
+      return true;
+    }
+    sendJson(res, 200, {
+      total_count: resolved.checkRuns.length,
+      check_runs: resolved.checkRuns.map((c) => checkRunJson(store, repo, c, origin)),
+    });
+    return true;
+  }
+
+  // GET /commits/{ref}/status — combined status derived from check runs.
+  if (sub === 'commits' && parts.length >= 6 && parts[parts.length - 1] === 'status' && method === 'GET') {
+    const ref = parts.slice(4, -1).map((p) => decodeURIComponent(p)).join('/');
+    const resolved = resolveCheckRuns(repo, ref);
+    if (resolved === null) {
+      notFound(res);
+      return true;
+    }
+    sendJson(res, 200, combinedStatusJson(store, repo, resolved.sha, resolved.checkRuns, origin));
     return true;
   }
 
@@ -1008,6 +1053,114 @@ export type MergeOutcome =
   | { status: 'merged'; sha: string }
   | { status: 'not-open' }
   | { status: 'conflict' };
+
+const CHECK_STATUSES = new Set<string>(['queued', 'in_progress', 'completed']);
+const CHECK_CONCLUSIONS = new Set<string>(['success', 'failure', 'neutral', 'cancelled', 'skipped']);
+
+export function checkRunJson(store: Store, repo: RepoRec, checkRun: CheckRunRec, origin: string): Record<string, unknown> {
+  const login = store.login();
+  return {
+    id: checkRun.id,
+    node_id: nodeId('CheckRun', repo.id * 100000 + checkRun.id),
+    name: checkRun.name,
+    head_sha: checkRun.headSha,
+    status: checkRun.status,
+    conclusion: checkRun.conclusion,
+    started_at: checkRun.startedAt,
+    completed_at: checkRun.completedAt,
+    url: `${origin}/api/v3/repos/${login}/${repo.name}/check-runs/${checkRun.id}`,
+    html_url: `${origin}/${login}/${repo.name}/runs/${checkRun.id}`,
+  };
+}
+
+export function upsertCheckRun(
+  store: Store,
+  repo: RepoRec,
+  input: { name: string; headSha: string; status: string; conclusion?: unknown },
+): { checkRun: CheckRunRec; created: boolean } | { error: string } {
+  if (input.name === '') return { error: 'name is required' };
+  if (input.headSha === '') return { error: 'head_sha is required' };
+  if (!CHECK_STATUSES.has(input.status)) {
+    return { error: 'status must be one of: queued, in_progress, completed' };
+  }
+  const status = input.status as CheckStatus;
+  const hasConclusion = input.conclusion !== undefined && input.conclusion !== null;
+  let conclusion: CheckConclusion | null = null;
+  if (status === 'completed') {
+    if (!hasConclusion || typeof input.conclusion !== 'string' || !CHECK_CONCLUSIONS.has(input.conclusion)) {
+      return { error: 'conclusion is required when status is completed and must be one of: success, failure, neutral, cancelled, skipped' };
+    }
+    conclusion = input.conclusion as CheckConclusion;
+  } else if (hasConclusion) {
+    return { error: `conclusion must be omitted when status is ${status}` };
+  }
+
+  const now = store.nowIso();
+  const key = `${input.headSha}\n${input.name}`;
+  const existing = repo.checkRuns.get(key);
+  if (existing !== undefined) {
+    existing.status = status;
+    existing.conclusion = conclusion;
+    existing.completedAt = status === 'completed' ? now : null;
+    return { checkRun: existing, created: false };
+  }
+  const id = repo.nextCheckRunId;
+  repo.nextCheckRunId += 1;
+  const checkRun: CheckRunRec = {
+    id,
+    name: input.name,
+    headSha: input.headSha,
+    status,
+    conclusion,
+    startedAt: now,
+    completedAt: status === 'completed' ? now : null,
+    seq: id,
+  };
+  repo.checkRuns.set(key, checkRun);
+  return { checkRun, created: true };
+}
+
+export function resolveCheckRuns(repo: RepoRec, ref: string): { sha: string; checkRuns: CheckRunRec[] } | null {
+  const sha = resolveCommit(repo, branchRef(ref)) ?? resolveCommit(repo, ref);
+  if (sha === null) return null;
+  const checkRuns = [...repo.checkRuns.values()]
+    .filter((c) => c.headSha === sha)
+    .sort((a, b) => a.id - b.id);
+  return { sha, checkRuns };
+}
+
+export function combinedStatusJson(
+  store: Store,
+  repo: RepoRec,
+  sha: string,
+  checkRuns: CheckRunRec[],
+  origin: string,
+): Record<string, unknown> {
+  let state: 'failure' | 'pending' | 'success';
+  if (checkRuns.some((c) => c.status === 'completed' && c.conclusion === 'failure')) {
+    state = 'failure';
+  } else if (checkRuns.length === 0 || checkRuns.some((c) => c.status !== 'completed')) {
+    state = 'pending';
+  } else {
+    state = 'success';
+  }
+  return {
+    state,
+    sha,
+    total_count: checkRuns.length,
+    statuses: checkRuns.map((c) => ({
+      id: c.id,
+      context: c.name,
+      state: c.status === 'completed' ? (c.conclusion === 'failure' || c.conclusion === 'cancelled' ? 'failure' : 'success') : 'pending',
+      status: c.status,
+      conclusion: c.conclusion,
+      created_at: c.startedAt,
+      updated_at: c.completedAt ?? c.startedAt,
+      target_url: `${origin}/${store.login()}/${repo.name}/runs/${c.id}`,
+    })),
+    repository: repoJson(store, repo, origin),
+  };
+}
 
 /** Squash-merge a pull request onto its base branch; shared by REST and MCP. */
 export function performSquashMerge(store: Store, repo: RepoRec, pull: PullShape & { state: 'open' | 'closed'; merged: boolean; mergeSha: string | null }): MergeOutcome {
