@@ -33,7 +33,7 @@ Requires Node.js ≥ 22.18 (TypeScript runs directly; there is nothing to instal
 ```sh
 git clone https://github.com/wyze69-sys/github-core-forge.git
 cd github-core-forge
-node main.ts
+node src/main.ts
 # [entry] listening on port <port>
 # [entry] standalone mode: state is in memory only, Ctrl+C to stop
 ```
@@ -308,23 +308,23 @@ curl -s -X POST localhost:<port>/__sandbox/seed -H 'content-type: application/js
 
 ## How it's built
 
-One process, sixteen TypeScript modules, each owning one layer:
+One process, sixteen TypeScript modules in `src/`, each owning one layer:
 
-- `main.ts` — entry point; creates the server and listens.
-- `app.ts` — HTTP routing across all four surfaces and sandbox controls.
-- `store.ts` — the shared in-memory store, logical clock, trace/scenario/recording state, and shared validation helpers.
-- `git.ts` / `pack.ts` — git object model and packfile encode/decode, implemented from scratch.
-- `gitserver.ts` — git smart HTTP: upload-pack and receive-pack.
-- `rest.ts` — the REST v3 API.
-- `graphql.ts` — GraphQL schema, introspection, Relay node ids.
-- `mcp.ts` — the MCP endpoint.
-- `snapshot.ts` — canonical JSON snapshot export/import (`v1`/`v2`/`v3`) with strict validation.
-- `scenarios.ts` — deterministic race-simulation trigger validation and execution.
-- `verify.ts` — behavioral assertion engine for `github-core-forge verify`.
-- `bundle.ts` — deterministic POSIX `ustar` TAR container, gzip helpers, and `.forge` bundle read/write.
-- `replay.ts` — `.forge` bundle replay and `--restore-only` engine with first-divergence reporting.
-- `importer.ts` — CLI-only repository importer (local `git` mirror push + optional GitHub issues/PRs).
-- `cli.ts` — terminal client sharing the `github-core-forge` bin.
+- `src/main.ts` — entry point; creates the server and listens.
+- `src/app.ts` — HTTP routing across all four surfaces and sandbox controls.
+- `src/store.ts` — the shared in-memory store, logical clock, trace/scenario/recording state, and shared validation helpers.
+- `src/git.ts` / `src/pack.ts` — git object model and packfile encode/decode, implemented from scratch.
+- `src/gitserver.ts` — git smart HTTP: upload-pack and receive-pack.
+- `src/rest.ts` — the REST v3 API.
+- `src/graphql.ts` — GraphQL schema, introspection, Relay node ids.
+- `src/mcp.ts` — the MCP endpoint.
+- `src/snapshot.ts` — canonical JSON snapshot export/import (`v1`/`v2`/`v3`) with strict validation.
+- `src/scenarios.ts` — deterministic race-simulation trigger validation and execution.
+- `src/verify.ts` — behavioral assertion engine for `github-core-forge verify`.
+- `src/bundle.ts` — deterministic POSIX `ustar` TAR container, gzip helpers, and `.forge` bundle read/write.
+- `src/replay.ts` — `.forge` bundle replay and `--restore-only` engine with first-divergence reporting.
+- `src/importer.ts` — CLI-only repository importer (local `git` mirror push + optional GitHub issues/PRs).
+- `src/cli.ts` — terminal client sharing the `github-core-forge` bin.
 
 Design notes:
 

@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- Moved all 16 TypeScript source modules from the repository root into `src/` (no behavior changes).
+
 ### Added
 
 - Evaluator-only operation trace (`GET /__sandbox/trace[?since=][&type=]`, `github-core-forge trace`) recording reads, mutations, and failures (`403`/`405`/`409`/`422`) across REST, GraphQL, MCP, git smart HTTP, and sandbox seed/scenario surfaces with `seq`, logical `timestamp`, `op`, `surface`, `actor` (`agent`, `evaluator`, `scenario`), `repo`, `number`, `branch`, `head_sha`, `status`, `origin` (`direct`, `merge`, `seed`, `scenario`), and `details` (including per-commit `changed_paths` and `force`). Uses `peekIso()` so recording never alters existing response bytes; cleared by reset.

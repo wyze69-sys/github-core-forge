@@ -14,7 +14,7 @@ Thanks for your interest. This project is an agent-native sandbox: a determinist
 Requires Node.js ≥ 22.18. There is nothing to install.
 
 ```sh
-node main.ts                        # standalone mode, prints its port
+node src/main.ts                    # standalone mode, prints its port
 node --test 'test/*.test.js'        # run the test suite
 ```
 

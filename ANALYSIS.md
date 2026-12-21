@@ -3,6 +3,8 @@
 Measured on `main` at commit `7fc0ad0` (`Release v0.2.0`) on 2026-12-21.
 No source code was modified in this run.
 
+> Note: Source modules have since moved from the repository root into `src/`.
+
 ---
 
 ## 1. Verdict in five lines
