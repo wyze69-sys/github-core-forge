@@ -9,6 +9,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Checks API: `POST /api/v3/repos/{owner}/{repo}/check-runs`, `GET .../commits/{ref}/check-runs`, and `GET .../commits/{ref}/status` with re-run semantics and strict status/conclusion validation.
 - MCP tools `create_check_run` and `list_check_runs` (16 tools total).
 - Snapshot export/import: `GET /__sandbox/snapshot` and `POST /__sandbox/snapshot` with canonical sorted output, strict validation, and byte-identical round-tripping.
+- CLI client in `cli.ts`: subcommands for `serve`, `health`, `reset`, `seed`, `snapshot export|import`, `repos`, `issues`, `issue create`, `prs`, `checks`, and `tools` with `--url`, `--json`, `--help`, and `--version`. Bare `github-core-forge` still boots the standalone server.
 
 ## [0.1.0] - 2026-12-21
 

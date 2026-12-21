@@ -56,6 +56,34 @@ docker build -t github-core-forge .
 docker run --rm -p 3000:3000 github-core-forge
 ```
 
+## CLI client
+
+The same `github-core-forge` bin boots the server when called with no arguments, and acts as a terminal client for a running forge when given a subcommand. Pass `--url <url>` (or set `FORGE_URL`, default `http://localhost:3000`), set `FORGE_SHOP_TOKEN` when auth is enabled, and add `--json` to any client command for machine-readable output. Exit codes: `0` success, `1` server/HTTP/IO error, `2` usage error.
+
+| Command | What it does |
+|---|---|
+| `github-core-forge` | Boot the standalone server (unchanged) |
+| `github-core-forge serve [--port N]` | Boot the standalone server explicitly |
+| `github-core-forge health` | `GET /healthz` |
+| `github-core-forge reset` | `POST /__sandbox/reset` |
+| `github-core-forge seed <file.json \| ->` | `POST /__sandbox/seed` from file or stdin |
+| `github-core-forge snapshot export [file]` | `GET /__sandbox/snapshot` to file or stdout |
+| `github-core-forge snapshot import <file \| ->` | `POST /__sandbox/snapshot` from file or stdin |
+| `github-core-forge repos` | List repositories |
+| `github-core-forge issues <owner/repo> [--state S]` | List issues (`open`, `closed`, or `all`) |
+| `github-core-forge issue create <owner/repo> --title "..." [--body "..."]` | Create an issue |
+| `github-core-forge prs <owner/repo> [--state S]` | List pull requests (`open`, `closed`, or `all`) |
+| `github-core-forge checks <owner/repo> [ref]` | Combined status + runs (default: default branch) |
+| `github-core-forge tools` | List MCP tools (`name — description`) |
+| `github-core-forge --help` / `--version` | Show usage / package version |
+
+```sh
+github-core-forge seed seed.json --url http://localhost:3000
+github-core-forge repos --url http://localhost:3000
+github-core-forge checks viewer/demo --url http://localhost:3000
+github-core-forge snapshot export state.json --url http://localhost:3000
+```
+
 ## MCP tools
 
 `POST /mcp` speaks JSON-RPC 2.0 over streamable HTTP (modern `server/discover` and legacy `initialize` handshakes) with 16 tools operating directly on the shared store. Every repo-taking tool accepts either `owner` + `repo` or a combined `repo: "owner/name"`.
