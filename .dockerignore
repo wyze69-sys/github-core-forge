@@ -1,0 +1,11 @@
+.git
+.github
+assets
+bin
+test
+*.md
+.editorconfig
+.gitignore
+tsconfig.json
+Dockerfile
+.dockerignore

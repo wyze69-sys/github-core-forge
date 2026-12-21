@@ -1,14 +1,35 @@
 {
+  "name": "github-core-forge",
+  "version": "0.1.0",
   "description": "A standalone GitHub-compatible git forge in one Node process: git smart HTTP, REST v3, GraphQL, and MCP over one shared in-memory store.",
+  "type": "module",
+  "bin": {
+    "github-core-forge": "./bin/github-core-forge.js"
+  },
+  "files": [
+    "*.ts",
+    "bin/",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "start": "node main.ts",
+    "test": "node --test \"test/*.test.js\""
+  },
   "engines": {
     "node": ">=22.18"
   },
   "license": "MIT",
-  "name": "github-core-forge",
-  "private": true,
-  "scripts": {
-    "start": "node main.ts"
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wyze69-sys/github-core-forge.git"
   },
-  "type": "module",
-  "version": "0.0.0"
+  "keywords": [
+    "git",
+    "github",
+    "mcp",
+    "graphql",
+    "sandbox",
+    "agent"
+  ]
 }
