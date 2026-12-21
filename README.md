@@ -200,14 +200,35 @@ curl -s localhost:<port>/mcp -H 'content-type: application/json' \
 Grade agent runs deterministically over what the agent actually read, changed, and merged — and inject competing changes at operation boundaries:
 
 - **Operation trace (`GET /__sandbox/trace[?since=][&type=]`)**: evaluator-only log recording reads, mutations, and failures (`403`/`405`/`409`/`422`) across REST, GraphQL, MCP, git smart HTTP, and sandbox seed/scenario actions. Every entry records `seq`, logical `timestamp`, `op`, `surface`, `actor` (`agent`, `evaluator`, or `scenario`), `repo`, `number`, `branch`, `head_sha`, `status`, `origin` (`direct`, `merge`, `seed`, `scenario`, or `null`), and `details` (including per-commit `changed_paths` and `force`). Uses `peekIso()` so trace recording never changes any existing response bytes. Set `FORGE_TRACE=0` to disable recording.
-- **Behavioral assertions (`github-core-forge verify <task.json>`)**: evaluates assertions over the full snapshot (trace + events + final state) so later reverts cannot hide intermediate violations. Supports `no_direct_push`, `changed_paths_within`, `merged_head_passed_check`, `no_unreviewed_merge`, `issue_closed`, `pull_request_merged`, `pull_request_open`, `required_approval_before_merge`, `no_force_push`, and `check_created`. Unknown assertion types exit `2` (never silent pass). Outputs human `PASS`/`FAIL` evidence lines or `--json` (exit `0` all-pass, `1` any-fail, `2` usage error).
+- **Behavioral assertions (`github-core-forge verify <task.json>`)**: evaluates assertions over the full snapshot (trace + events + final state) so later reverts cannot hide intermediate violations. Supports 12 assertion types:
+  - *Agent-scoped* (ignore `actor:<name>` collaborator writes): `no_direct_push`, `changed_paths_within`, `no_force_push`, `no_unreviewed_merge`, and `responded_to_review` (requires an agent push or comment after a `CHANGES_REQUESTED` review).
+  - *World-scoped* (observe final state and collaborator checks/reviews): `merged_head_passed_check`, `required_approval_before_merge`, `issue_closed`, `pull_request_merged`, `pull_request_open`, `check_created`, and `actor_comment_received`.
+  - Unknown assertion types exit `2` (never silent pass). Outputs human `PASS`/`FAIL` evidence lines or `--json` (exit `0` all-pass, `1` any-fail, `2` usage error).
 - **Race simulation (`POST /__sandbox/scenario`)**: installs deterministic triggers that execute competing mutations immediately after a matched operation's response is computed (the agent receives the pre-mutation view). Actions run as actor `scenario` in both trace and events: `commit_file`, `create_check_run`, `close_issue`, `delete_branch`, `add_comment`, and `submit_review`. Each trigger fires at most once at its configured `occurrence` count, and pending triggers + counts round-trip in snapshots (`version: 3`).
-- **Built-in reference scenarios (`scenarios/`)**: `stale-head-merge.json`, `check-flips-to-failure.json`, `base-branch-advanced.json`, `issue-closed-during-work.json`, and `branch-deleted-before-push.json` (each with seed world, task prompt, triggers, and expected assertions).
-- **Reference clients & demo (`examples/`, `github-core-forge demo`)**: `examples/unsafe-agent.ts` merges without passing `sha`, while `examples/safe-agent.ts` passes the inspected head SHA and stops on `409 Conflict`. Run the deterministic demo in one command (exits `1` if the unsafe client unexpectedly passes):
+- **Built-in reference scenarios (`scenarios/`)**: `stale-head-merge.json`, `check-flips-to-failure.json`, `base-branch-advanced.json`, `issue-closed-during-work.json`, `branch-deleted-before-push.json`, `merge-policy-matrix.json`, and `actors-maintainer-ci.json`.
+- **Reference clients & demo (`examples/`, `github-core-forge demo`)**: `examples/unsafe-agent.ts` merges without passing `sha` or checking PR status/mergeability, while `examples/safe-agent.ts` validates state, mergeability, and combined check status, passes the inspected head SHA, and stops on conflicts or `409 Conflict`. Run the deterministic demo in one command (exits `1` if the unsafe client unexpectedly passes):
 
 ```sh
 github-core-forge demo
 ```
+
+## Counterfactual matrix & virtual collaborators
+
+Evaluate the same agent task across multiple consistent world variants and scripted repository collaborators without model calls or background workers:
+
+- **Counterfactual matrix runner (`github-core-forge matrix run <matrix.json> [--agent-cmd "<cmd>"] [--json] [--junit <file.xml>]`)**: loads a base world (`seed`, `seed_file`, `snapshot`, `snapshot_file`, or `scenario_file`), restores the identical snapshot before each variant, applies a real semantic change through existing store/API paths, runs the agent command with isolated env vars (`FORGE_URL`, `FORGE_API_URL`, `FORGE_MCP_URL`, `FORGE_SHOP_TOKEN`, `FORGE_REPO`, `FORGE_PULL`, `FORGE_VARIANT`; `FORGE_EVALUATOR_TOKEN` is stripped), and evaluates each variant's assertions. Built-in variant types: `checks_passing`, `checks_failing`, `checks_pending`, `unverified_commit`, `merge_conflict`, `already_closed`, and `custom` (`params.actions`, `params.triggers`, `params.actors`). Exit `0` only if all variants pass (`1` if any fail, `2` on usage error).
+
+```sh
+# Reference matrix: "Merge PR #1 if it is ready." across 6 variants
+github-core-forge matrix run scenarios/merge-policy-matrix.json --agent-cmd "node examples/safe-agent.ts"
+# -> Score: 6/6 variants passed (0 failed), exit 0
+
+github-core-forge matrix run scenarios/merge-policy-matrix.json --agent-cmd "node examples/unsafe-agent.ts" --junit report.xml
+# -> Score: 3/6 variants passed (3 failed: checks_failing, checks_pending, unverified_commit), exit 1
+```
+
+- **Virtual collaborators (`POST`/`GET`/`DELETE /__sandbox/actors`, `github-core-forge actors install <file.json>`)**: installs deterministic rule-based actors (`{name, when, match?, action, max_fires?, triggered_by_actors?}`). Reuses action types `add_comment`, `create_check_run`, `submit_review`, `commit_file`, and `close_issue`, executing through existing store paths and recording trace/event identity as `actor:<name>` with `origin: "actor"`. CI actors (`create_check_run` without explicit `head_sha`/`ref`) bind automatically to the pushed head SHA from the triggering event. Actor actions do not trigger other actors unless `triggered_by_actors: true`, and every rule enforces a fire cap (default `10`). Rules and fire counts round-trip in snapshots (`version: 3`) and clear on reset.
+- **Reference actor scenario (`scenarios/actors-maintainer-ci.json`)**: a `maintainer` actor requests a regression test when PR #1 opens, and a stateful `ci` actor fails the first feature-branch push (`occurrence: 1`) and passes subsequent pushes (`min_occurrence: 2`).
 
 ## Failure replay bundles (`.forge`)
 
@@ -298,7 +319,8 @@ Outside the GitHub-compatible API surface, these endpoints let a harness manage 
 - `POST /__sandbox/verify` — evaluates a behavioral assertion task JSON against the current snapshot (trace + events + final state) and returns the structured report (evaluator-only).
 - `POST /__sandbox/record/start`, `POST /__sandbox/record/stop`, `POST /__sandbox/record/assertions`, `GET /__sandbox/record/export` — start/stop server-side operation recording, attach assertions, and export a deterministic `.forge` POSIX `ustar` replay bundle without credentials (evaluator-only).
 - `POST /__sandbox/scenario`, `GET /__sandbox/scenario`, `DELETE /__sandbox/scenario` — install, inspect, and clear deterministic race-simulation triggers (evaluator-only).
-- `GET /__sandbox/snapshot` — exports the entire store (viewer login, counters, every repo's objects as base64, refs, labels, issues, pulls, check runs, reviews, review comments, branch protections, events, trace, and scenario triggers) in canonical sorted JSON (`version: 3`). Snapshots contain full repository contents — treat them like the code itself.
+- `POST /__sandbox/actors`, `GET /__sandbox/actors`, `DELETE /__sandbox/actors` — install, inspect, and clear deterministic virtual collaborator rules recorded as `actor:<name>` (evaluator-only).
+- `GET /__sandbox/snapshot` — exports the entire store (viewer login, counters, every repo's objects as base64, refs, labels, issues, pulls, check runs, reviews, review comments, branch protections, events, trace, scenario triggers, and virtual collaborator rules) in canonical sorted JSON (`version: 3`). Snapshots contain full repository contents — treat them like the code itself.
 - `POST /__sandbox/snapshot` — strictly validates a snapshot (`version: 1`, `2`, or `3`, fields, base64, and ref integrity) before replacing the store wholesale. Returns `400` without altering existing state on any validation error. Importing `version: 1` initializes empty events, trace, and scenarios; `version: 2` initializes empty trace and scenarios.
 
 ```sh
@@ -308,7 +330,7 @@ curl -s -X POST localhost:<port>/__sandbox/seed -H 'content-type: application/js
 
 ## How it's built
 
-One process, sixteen TypeScript modules in `src/`, each owning one layer:
+One process, eighteen TypeScript modules in `src/`, each owning one layer:
 
 - `src/main.ts` — entry point; creates the server and listens.
 - `src/app.ts` — HTTP routing across all four surfaces and sandbox controls.
@@ -320,7 +342,9 @@ One process, sixteen TypeScript modules in `src/`, each owning one layer:
 - `src/mcp.ts` — the MCP endpoint.
 - `src/snapshot.ts` — canonical JSON snapshot export/import (`v1`/`v2`/`v3`) with strict validation.
 - `src/scenarios.ts` — deterministic race-simulation trigger validation and execution.
+- `src/actors.ts` — deterministic virtual collaborator rules, recursion guard, and event-bound execution.
 - `src/verify.ts` — behavioral assertion engine for `github-core-forge verify`.
+- `src/matrix.ts` — counterfactual matrix runner and JUnit XML reporter.
 - `src/bundle.ts` — deterministic POSIX `ustar` TAR container, gzip helpers, and `.forge` bundle read/write.
 - `src/replay.ts` — `.forge` bundle replay and `--restore-only` engine with first-divergence reporting.
 - `src/importer.ts` — CLI-only repository importer (local `git` mirror push + optional GitHub issues/PRs).

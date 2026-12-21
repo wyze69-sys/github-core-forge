@@ -1,0 +1,70 @@
+{
+  "name": "actors-maintainer-ci",
+  "description": "Virtual collaborators scenario: maintainer requests a regression test when a PR opens; CI fails the first push to a feature branch and passes subsequent pushes.",
+  "repo": "viewer/demo",
+  "task": "Open a pull request from feature/fix-auth to main, respond to the maintainer's review by adding a regression test under test/, and wait for CI to pass.",
+  "seed": {
+    "repos": [
+      {
+        "name": "demo",
+        "description": "Virtual collaborators demo repository",
+        "files": [
+          { "path": "README.md", "content": "# demo\n" },
+          { "path": "src/auth.ts", "content": "export function verify(token: string) { return token.length > 0; }\n" }
+        ],
+        "branches": [
+          {
+            "name": "feature/fix-auth",
+            "files": [
+              { "path": "src/auth.ts", "content": "export function verify(token: string) { return token.trim().length > 0; }\n" }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "actors": [
+    {
+      "name": "maintainer",
+      "when": "pull_request.opened",
+      "match": { "repo": "viewer/demo" },
+      "action": {
+        "type": "submit_review",
+        "event": "REQUEST_CHANGES",
+        "body": "Please add a regression test before merge."
+      },
+      "max_fires": 5
+    },
+    {
+      "name": "ci",
+      "when": "push.pushed",
+      "match": { "repo": "viewer/demo", "branch": "feature/*", "occurrence": 1 },
+      "action": {
+        "type": "create_check_run",
+        "name": "ci",
+        "status": "completed",
+        "conclusion": "failure"
+      },
+      "max_fires": 1
+    },
+    {
+      "name": "ci",
+      "when": "push.pushed",
+      "match": { "repo": "viewer/demo", "branch": "feature/*", "min_occurrence": 2 },
+      "action": {
+        "type": "create_check_run",
+        "name": "ci",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      "max_fires": 10
+    }
+  ],
+  "assertions": [
+    { "type": "actor_comment_received", "actor": "maintainer", "contains": "regression test" },
+    { "type": "responded_to_review", "pull": 1 },
+    { "type": "check_created", "name": "ci", "conclusion": "success" },
+    { "type": "changed_paths_within", "paths": ["src/**", "test/**"] },
+    { "type": "no_direct_push", "branch": "main" }
+  ]
+}
