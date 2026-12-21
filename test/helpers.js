@@ -10,6 +10,7 @@ export async function startServer(extraEnv = {}) {
   delete env.PORT;
   delete env.FORGE_ENV_URL;
   delete env.FORGE_SHOP_TOKEN;
+  delete env.FORGE_EVALUATOR_TOKEN;
   Object.assign(env, extraEnv);
 
   const child = spawn(process.execPath, ['main.ts'], {

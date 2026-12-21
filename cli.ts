@@ -232,18 +232,25 @@ function isGzipBuffer(buf: Buffer): boolean {
   return buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
 }
 
-function authHeaders(hasBody: boolean): Record<string, string> {
+function sandboxToken(): string {
+  return process.env.FORGE_EVALUATOR_TOKEN || process.env.FORGE_SHOP_TOKEN || '';
+}
+
+function clientToken(): string {
+  return process.env.FORGE_SHOP_TOKEN || process.env.FORGE_EVALUATOR_TOKEN || '';
+}
+
+function authHeaders(hasBody: boolean, token = clientToken()): Record<string, string> {
   const headers: Record<string, string> = {};
   if (hasBody) headers['content-type'] = 'application/json';
-  const token = process.env.FORGE_SHOP_TOKEN ?? '';
   if (token !== '') headers.authorization = `Bearer ${token}`;
   return headers;
 }
 
-async function request(baseUrl: string, method: string, reqPath: string, rawBody?: string): Promise<unknown> {
+async function request(baseUrl: string, method: string, reqPath: string, rawBody?: string, token?: string): Promise<unknown> {
   const res = await fetch(`${baseUrl}${reqPath}`, {
     method,
-    headers: authHeaders(rawBody !== undefined),
+    headers: authHeaders(rawBody !== undefined, token),
     body: rawBody,
   });
   const text = await res.text();
@@ -313,7 +320,7 @@ async function run(): Promise<number> {
     const parsed = parseArgs(argv.slice(1), new Set());
     if (parsed.help) { process.stdout.write(USAGE); return 0; }
     if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument: ${parsed.positionals[0]}`);
-    const data = await request(parsed.url, 'POST', '/__sandbox/reset');
+    const data = await request(parsed.url, 'POST', '/__sandbox/reset', undefined, sandboxToken());
     if (parsed.json) printJson(data);
     else process.stdout.write('reset ok\n');
     return 0;
@@ -326,7 +333,7 @@ async function run(): Promise<number> {
     if (!file) throw new UsageError('missing <file.json> argument (use - for stdin)');
     if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
     const raw = await readInput(file);
-    const data = await request(parsed.url, 'POST', '/__sandbox/seed', raw) as {
+    const data = await request(parsed.url, 'POST', '/__sandbox/seed', raw, sandboxToken()) as {
       ok: boolean;
       repos: { name: string; branches: string[]; issues: number[]; head_sha: string | null }[];
     };
@@ -347,7 +354,7 @@ async function run(): Promise<number> {
     if (parsed.since !== undefined) params.set('since', String(parsed.since));
     if (parsed.type !== undefined) params.set('type', parsed.type);
     const qs = params.toString();
-    const data = await request(parsed.url, 'GET', `/__sandbox/events${qs ? `?${qs}` : ''}`) as {
+    const data = await request(parsed.url, 'GET', `/__sandbox/events${qs ? `?${qs}` : ''}`, undefined, sandboxToken()) as {
       events: { seq: number; type: string; action: string; repo: string; payload: Record<string, unknown> }[];
     };
     if (parsed.json) printJson(data);
@@ -367,7 +374,7 @@ async function run(): Promise<number> {
       if (parsed.help) { process.stdout.write(USAGE); return 0; }
       if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
       const outFile = parsed.positionals[0];
-      const data = await request(parsed.url, 'GET', '/__sandbox/snapshot');
+      const data = await request(parsed.url, 'GET', '/__sandbox/snapshot', undefined, sandboxToken());
       const text = `${JSON.stringify(data)}\n`;
       if (parsed.gzip) {
         const gz = gzipDeterministic(Buffer.from(text, 'utf8'));
@@ -397,7 +404,7 @@ async function run(): Promise<number> {
       if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
       const buf = await readInputBuffer(file);
       const raw = isGzipBuffer(buf) ? gunzipSync(buf).toString('utf8') : buf.toString('utf8');
-      const data = await request(parsed.url, 'POST', '/__sandbox/snapshot', raw) as { ok: boolean; repos: number };
+      const data = await request(parsed.url, 'POST', '/__sandbox/snapshot', raw, sandboxToken()) as { ok: boolean; repos: number };
       if (parsed.json) printJson(data);
       else process.stdout.write(`imported ${data.repos} repo(s)\n`);
       return 0;
@@ -429,7 +436,7 @@ async function run(): Promise<number> {
     if (parsed.issues && src.kind !== 'github') {
       throw new UsageError('--issues is only supported for GitHub owner/repo sources');
     }
-    const forgeToken = process.env.FORGE_SHOP_TOKEN ?? '';
+    const forgeToken = sandboxToken();
     const githubToken = process.env.GITHUB_TOKEN ?? '';
     const result = await importRepo({
       source,

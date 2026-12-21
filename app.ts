@@ -148,10 +148,11 @@ function authorized(req: IncomingMessage, token: string): boolean {
 
 export function createApp(): Server {
   const store = new Store();
-  const token = process.env.FORGE_SHOP_TOKEN ?? '';
+  const agentToken = process.env.FORGE_SHOP_TOKEN ?? '';
+  const evaluatorToken = process.env.FORGE_EVALUATOR_TOKEN ?? '';
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    void handle(store, token, req, res).catch(() => {
+    void handle(store, agentToken, evaluatorToken, req, res).catch(() => {
       if (!res.headersSent) {
         res.writeHead(500, { 'content-type': JSON_TYPE });
         res.end(`${JSON.stringify({ message: 'Internal Server Error' })}\n`);
@@ -168,7 +169,13 @@ export function createApp(): Server {
   return server;
 }
 
-async function handle(store: Store, token: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+async function handle(
+  store: Store,
+  agentToken: string,
+  evaluatorToken: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
   const path = pathOf(req);
   const method = req.method ?? 'GET';
   const url = new URL(req.url ?? '/', 'http://entry');
@@ -179,10 +186,35 @@ async function handle(store: Store, token: string, req: IncomingMessage, res: Se
     return;
   }
 
-  // Everything else speaks for the token's owner only.
-  if (!authorized(req, token)) {
-    sendJson(res, 401, { message: 'Bad credentials', documentation_url: 'https://docs.github.com/rest' });
-    return;
+  // Sandbox control endpoints require FORGE_EVALUATOR_TOKEN when configured;
+  // otherwise they fall back to FORGE_SHOP_TOKEN for single-token local use.
+  const isSandbox = path === '/__sandbox' || path.startsWith('/__sandbox/');
+  const authHeader = req.headers.authorization ?? '';
+  if (isSandbox) {
+    if (evaluatorToken !== '') {
+      if (authHeader !== `Bearer ${evaluatorToken}`) {
+        if (agentToken !== '' && authHeader === `Bearer ${agentToken}`) {
+          sendJson(res, 403, {
+            message: 'Forbidden: sandbox endpoints require FORGE_EVALUATOR_TOKEN',
+            documentation_url: 'https://docs.github.com/rest',
+          });
+          return;
+        }
+        sendJson(res, 401, { message: 'Bad credentials', documentation_url: 'https://docs.github.com/rest' });
+        return;
+      }
+    } else if (!authorized(req, agentToken)) {
+      sendJson(res, 401, { message: 'Bad credentials', documentation_url: 'https://docs.github.com/rest' });
+      return;
+    }
+  } else {
+    const allowed = agentToken === ''
+      || authHeader === `Bearer ${agentToken}`
+      || (evaluatorToken !== '' && authHeader === `Bearer ${evaluatorToken}`);
+    if (!allowed) {
+      sendJson(res, 401, { message: 'Bad credentials', documentation_url: 'https://docs.github.com/rest' });
+      return;
+    }
   }
 
   // Sandbox control endpoints (outside GitHub API surface).
