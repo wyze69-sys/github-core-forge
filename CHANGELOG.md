@@ -4,7 +4,18 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking default behavior change:** default PR merge method across REST (`PUT /pulls/{n}/merge`), MCP (`merge_pull_request`), and GraphQL (`mergePullRequest`) changed from `squash` to `merge` (two-parent merge commit on base, matching GitHub). Callers wanting squash merges must explicitly pass `merge_method: "squash"` (REST/MCP) or `mergeMethod: SQUASH` (GraphQL).
+- `POST /issues` and `PATCH /issues/{n}` now auto-create missing labels with default color `ededed` (matching `POST`/`PATCH /pulls` and GitHub) instead of returning `422`.
+
 ### Added
+
+- Full PR merge methods (`merge`, `squash`, `rebase`) across REST, MCP, and GraphQL via shared `performPullMerge`: real two-parent merge commits, deterministic logical-clock rebase replay with fast-forward optimization when already based on base tip, pure pre-flight conflict check leaving world unchanged on `405`, `422`/error validation for invalid methods, expected-SHA guard across all three methods, and `merge_method` recorded on `pull_request.merged` events.
+- Full `mergeable_state` values (`dirty`, `blocked`, `behind`, `clean`, `unknown`) with documented precedence `dirty > blocked > behind > clean` (`blocked` = any check run exists on head SHA with non-`success` combined status; `unstable` and `draft` are never emitted) and GraphQL `PullRequest.mergeStateStatus`.
+- GraphQL `orderBy` (`CREATED_AT`, `UPDATED_AT`, `COMMENTS` in `ASC`/`DESC`) on both `issues` and `pullRequests` backed by logical-clock `updatedSeq` tracking across REST, MCP, GraphQL, seed, and snapshots; unsupported field or direction values return a GraphQL error.
+- GraphQL `ofType` wrapper modeling (`NON_NULL`, `LIST`), enum types (`PullRequestMergeMethod`, `MergeableState`, `MergeStateStatus`, `IssueState`, `PullRequestState`, `PatchStatus`, `OrderDirection`, `IssueOrderField`), and `Node` interface in `__schema`/`__type` introspection, verified by an introspection consistency sweep.
+- PR labels support on `POST`/`PATCH /pulls`, `pullJson` (matching `issueJson` shape), GraphQL `PullRequest.labels` and `PullRequest.comments`, snapshot serialization, and GitHub issue/PR importer (`importer.ts`).
 
 - Deterministic inspect-only events log recorded across REST, MCP, GraphQL, git push, and seed (`repository.created`, `create.branch`, `push.pushed`, `issues.opened|closed`, `issue_comment.created`, `pull_request.opened|merged`, `check_run.created|completed`).
 - `GET /__sandbox/events` endpoint (with `?since=<seq>` and `?type=<type>` filters, behind `FORGE_SHOP_TOKEN`) and `github-core-forge events [--since N] [--type T]` CLI command.
@@ -24,6 +35,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- `issueJson` label `node_id` now incorporates each label's index (matching `labelJson`) instead of hardcoding `repo.id * 1000`.
+- GraphQL schema introspection now reports accurate field types instead of defaulting connection `nodes`, mutation payloads, enums, and `Query.node` to `String`.
 - REST `GET /pulls/{n}/files` and `pullJson` (`additions`, `deletions`, `changed_files`) now use a shared three-dot `mergeBase(base, head) -> head` diff matching GraphQL.
 - `git.ts` `generations()` now propagates from parents to children (longest path to a root) so `mergeBase()` selects the newest common ancestor instead of the root commit.
 - Squash merge now honors REST `commit_title`/`commit_message` and GraphQL `commitHeadline`/`commitBody`.

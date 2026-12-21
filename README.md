@@ -22,8 +22,8 @@ Four protocol surfaces read and write one shared in-memory store, and a logical 
 | Surface | What it speaks |
 |---|---|
 | **Git smart HTTP** | Protocol v2 upload-pack (ls-refs, shallow fetch) and v0 receive-pack pushes — real `git clone`, `fetch`, and `push` against it. |
-| **REST API** | GitHub REST v3 shape: repos, contents, refs, issues, pulls. |
-| **GraphQL** | GitHub-style GraphQL subset (`viewer`, `repository`, `node`, issues/comments/labels, PR diffs, 5 mutations) with introspection and Relay node ids. |
+| **REST API** | GitHub REST v3 shape: repos, contents, refs, issues, PRs (labels, `mergeable_state`, `merge`/`squash`/`rebase`), checks. |
+| **GraphQL** | GitHub-style GraphQL subset (`viewer`, `repository`, `node`, issues/PRs with `orderBy`, comments/labels, diffs, 5 mutations) with full `ofType` introspection and Relay node ids. |
 | **MCP** | A Model Context Protocol endpoint over the same store, for agent tooling. |
 
 ## Run it
@@ -109,7 +109,7 @@ github-core-forge import <owner/repo | git-url> [--name <repo>] [--branch <name>
 | Issue & PR titles, bodies, open/closed state | Yes | Recreated in ascending number order (`--issues=open` imports open items only). |
 | Original author, date, and source URL | Yes (provenance footer) | Appended to each imported issue, PR, and comment body (`Originally by @login on YYYY-MM-DD · <url>`). System timestamps stay on the logical clock for determinism. |
 | Issue & PR conversation comments | Yes | Fetched repo-wide; stops cleanly on rate limit with exact count and reset time. |
-| Issue labels | Yes | Original name, color, and description are created once and reused across issues. PR labels are not recreated. |
+| Issue & PR labels | Yes | Original name, color, and description are created once and reused across issues and PRs. |
 | PR head/base branches | Partial | PRs whose head or base branch no longer exists in the mirror are skipped with a warning. |
 | Exact original issue/PR numbers | No | Re-assigned sequentially from `1` (gaps or skipped PRs shift later numbers). |
 | System `user`, assignees, system timestamps | No | Mapped to the forge's viewer login and deterministic logical clock; original author/date live in the provenance footer. |
@@ -144,7 +144,7 @@ github-core-forge snapshot import world.json.gz --url http://localhost:3000
 - `create_pull_request` — open a pull request from a head branch onto a base branch.
 - `list_pull_requests` — list pull requests for a repository, filtered by state.
 - `get_pull_request` — get a pull request by number, including mergeable state.
-- `merge_pull_request` — squash-merge a pull request into its base branch (optional `expected_head_sha` guard rejects stale merges without mutating state).
+- `merge_pull_request` — merge a pull request into its base branch (optional `merge_method`: `merge` default, `squash`, or `rebase`; optional `expected_head_sha` guard rejects stale merges without mutating state).
 - `add_comment` — add a comment to an issue or pull request by number.
 - `create_check_run` — create or update a check run for a commit sha.
 - `list_check_runs` — list check runs for the commit a branch, ref, or sha resolves to.
