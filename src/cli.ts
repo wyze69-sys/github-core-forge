@@ -10,8 +10,6 @@ import { importGitHubIssues, importRepo, parseSizeLimit, parseSource } from './i
 import { TaskUsageError, evaluateAssertions, formatVerifyReport, parseTaskFile, type SnapshotView } from './verify.ts';
 import { PRIVACY_WARNING, gzipDeterministic, isGzipBuffer, isTarBuffer, parseBundleTar } from './bundle.ts';
 import { formatReplayReport, replayBundle, restoreBundle } from './replay.ts';
-import { runUnsafeAgent } from './examples/unsafe-agent.ts';
-import { runSafeAgent } from './examples/safe-agent.ts';
 
 const USAGE = `Usage: github-core-forge [command] [options]
 
@@ -56,7 +54,7 @@ Global options:
 class UsageError extends Error {}
 
 function readPackageVersion(): string {
-  const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'package.json');
+  const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
   return pkg.version ?? '0.0.0';
 }
@@ -659,7 +657,7 @@ async function run(): Promise<number> {
     if (parsed.help) { process.stdout.write(USAGE); return 0; }
     if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument: ${parsed.positionals[0]}`);
     const hasExplicitUrl = argv.slice(1).includes('--url') || (process.env.FORGE_URL ?? '') !== '';
-    const scenarioPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'scenarios', 'stale-head-merge.json');
+    const scenarioPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'scenarios', 'stale-head-merge.json');
     const scenarioRaw = JSON.parse(fs.readFileSync(scenarioPath, 'utf8')) as {
       name: string;
       seed: unknown;
@@ -667,6 +665,8 @@ async function run(): Promise<number> {
       assertions: unknown[];
     };
     const task = parseTaskFile(scenarioRaw);
+    const { runUnsafeAgent } = await import('../examples/unsafe-agent.ts');
+    const { runSafeAgent } = await import('../examples/safe-agent.ts');
 
     let targetUrl = parsed.url;
     let evalToken = sandboxToken();

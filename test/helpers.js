@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-/** Spawn `node main.ts` on an ephemeral port and resolve once it prints its port. */
+/** Spawn `node src/main.ts` on an ephemeral port and resolve once it prints its port. */
 export async function startServer(extraEnv = {}) {
   const env = { ...process.env };
   delete env.PORT;
@@ -13,7 +13,7 @@ export async function startServer(extraEnv = {}) {
   delete env.FORGE_EVALUATOR_TOKEN;
   Object.assign(env, extraEnv);
 
-  const child = spawn(process.execPath, ['main.ts'], {
+  const child = spawn(process.execPath, ['src/main.ts'], {
     cwd: ROOT,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],

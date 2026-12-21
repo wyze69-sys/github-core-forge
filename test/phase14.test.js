@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, before, after } from 'node:test';
 import { startServer } from './helpers.js';
-import { readTar, parseBundleTar, writeTar } from '../bundle.ts';
+import { readTar, parseBundleTar, writeTar } from '../src/bundle.ts';
 import { runUnsafeAgent } from '../examples/unsafe-agent.ts';
 import { runSafeAgent } from '../examples/safe-agent.ts';
 

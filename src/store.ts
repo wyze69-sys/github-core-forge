@@ -9,7 +9,7 @@ import fs from 'node:fs';
 
 /** Package version read once from package.json so all surfaces stay in sync. */
 export const PACKAGE_VERSION: string = (() => {
-  const pkgPath = new URL('./package.json', import.meta.url);
+  const pkgPath = new URL('../package.json', import.meta.url);
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
   return pkg.version ?? '0.0.0';
 })();

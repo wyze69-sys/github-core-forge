@@ -8,7 +8,7 @@ import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 
 const PACKAGE_VERSION: string = (() => {
-  const pkgPath = new URL('./package.json', import.meta.url);
+  const pkgPath = new URL('../package.json', import.meta.url);
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
   return pkg.version ?? '0.0.0';
 })();

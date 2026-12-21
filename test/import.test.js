@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { describe, it, before, after } from 'node:test';
 import { startServer } from './helpers.js';
-import { importGitHubIssues, importRepo } from '../importer.ts';
+import { importGitHubIssues, importRepo } from '../src/importer.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = path.join(ROOT, 'bin', 'github-core-forge.js');
