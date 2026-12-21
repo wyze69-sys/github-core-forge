@@ -497,6 +497,38 @@ function labelJson(store: Store, repo: RepoRec, label: { name: string; color: st
   };
 }
 
+function ensureRepoLabels(repo: RepoRec, rawLabels: unknown): string[] {
+  if (!Array.isArray(rawLabels)) return [];
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const entry of rawLabels) {
+    if (typeof entry !== 'string' || entry === '' || seen.has(entry)) continue;
+    seen.add(entry);
+    if (!repo.labels.has(entry)) {
+      repo.labels.set(entry, { name: entry, color: 'ededed', description: '' });
+    }
+    names.push(entry);
+  }
+  return names;
+}
+
+function formatLabels(repo: RepoRec, labelNames: string[]): Record<string, unknown>[] {
+  const allNames = [...repo.labels.keys()];
+  return labelNames.map((labelName) => {
+    const label = repo.labels.get(labelName);
+    const idx = allNames.indexOf(labelName);
+    const id = repo.id * 1000 + (idx >= 0 ? idx + 1 : 0);
+    return {
+      id,
+      node_id: nodeId('Label', id),
+      name: labelName,
+      color: label?.color ?? 'ededed',
+      description: label?.description ?? '',
+      default: false,
+    };
+  });
+}
+
 export function issueJson(store: Store, repo: RepoRec, issue: { number: number; title: string; body: string; state: string; labels: string[]; comments: { id: number }[] }, origin: string, isPull = false): Record<string, unknown> {
   const login = store.login();
   const stamp = store.peekIso();
@@ -507,17 +539,7 @@ export function issueJson(store: Store, repo: RepoRec, issue: { number: number; 
     title: issue.title,
     body: issue.body,
     state: issue.state,
-    labels: issue.labels.map((labelName) => {
-      const label = repo.labels.get(labelName);
-      return {
-        id: repo.id * 1000 + [...repo.labels.keys()].indexOf(labelName) + 1,
-        node_id: nodeId('Label', repo.id * 1000),
-        name: labelName,
-        color: label?.color ?? 'ededed',
-        description: label?.description ?? '',
-        default: false,
-      };
-    }),
+    labels: formatLabels(repo, issue.labels),
     user: { login, id: 1000, node_id: nodeId('User', 1000), type: 'User' },
     assignees: [],
     comments: issue.comments.length,
@@ -563,13 +585,7 @@ async function routeIssues(
     if (method === 'POST') {
       const body = await jsonBody(req, res);
       if (body === undefined) return true;
-      const labelNames = Array.isArray(body.labels) ? body.labels.filter((l): l is string => typeof l === 'string') : [];
-      for (const labelName of labelNames) {
-        if (!repo.labels.has(labelName)) {
-          validationFailed(res, 'Issue', 'labels', 'invalid');
-          return true;
-        }
-      }
+      const labelNames = ensureRepoLabels(repo, body.labels);
       const number = repo.nextNumber;
       repo.nextNumber += 1;
       const issue = {
@@ -648,14 +664,7 @@ async function routeIssues(
       const prevState = issue.state;
       if (body.state === 'open' || body.state === 'closed') issue.state = body.state;
       if (Array.isArray(body.labels)) {
-        const labelNames = body.labels.filter((l): l is string => typeof l === 'string');
-        for (const labelName of labelNames) {
-          if (!repo.labels.has(labelName)) {
-            validationFailed(res, 'Issue', 'labels', 'invalid');
-            return true;
-          }
-        }
-        issue.labels = labelNames;
+        issue.labels = ensureRepoLabels(repo, body.labels);
       }
       issue.updatedSeq = store.nextTick();
       if (prevState !== issue.state) {
@@ -897,6 +906,7 @@ interface PullShape {
   title: string;
   body: string;
   state: 'open' | 'closed';
+  labels?: string[];
   merged: boolean;
   mergeSha: string | null;
   headRef: string;
@@ -1003,7 +1013,7 @@ export function pullJson(store: Store, repo: RepoRec, pull: PullShape, origin: s
     title: pull.title,
     body: pull.body,
     user: { login, id: 1000, node_id: nodeId('User', 1000), type: 'User' },
-    labels: [],
+    labels: formatLabels(repo, pull.labels ?? repo.issues.get(pull.number)?.labels ?? []),
     created_at: stamp,
     updated_at: stamp,
     closed_at: pull.state === 'closed' ? stamp : null,
@@ -1090,12 +1100,14 @@ async function routePulls(
       }
       const number = repo.nextNumber;
       repo.nextNumber += 1;
+      const labelNames = ensureRepoLabels(repo, body.labels);
       const tick = store.nextTick();
       const pull = {
         number,
         title: typeof body.title === 'string' ? body.title : '',
         body: typeof body.body === 'string' ? body.body : '',
         state: 'open' as const,
+        labels: labelNames,
         merged: false,
         mergeSha: null as string | null,
         headRef,
@@ -1111,7 +1123,7 @@ async function routePulls(
         title: pull.title,
         body: pull.body,
         state: 'open',
-        labels: [],
+        labels: [...labelNames],
         seq: number,
         updatedSeq: tick,
         isPull: true,
@@ -1153,6 +1165,7 @@ async function routePulls(
     if (typeof body.body === 'string') pull.body = body.body;
     const prevState = pull.state;
     if (body.state === 'open' || body.state === 'closed') pull.state = body.state;
+    if (Array.isArray(body.labels)) pull.labels = ensureRepoLabels(repo, body.labels);
     const tick = store.nextTick();
     pull.updatedSeq = tick;
     const shadow = repo.issues.get(pull.number);
@@ -1160,6 +1173,7 @@ async function routePulls(
       shadow.title = pull.title;
       shadow.body = pull.body;
       shadow.state = pull.state;
+      shadow.labels = [...pull.labels];
       shadow.updatedSeq = tick;
     }
     if (prevState !== pull.state) {

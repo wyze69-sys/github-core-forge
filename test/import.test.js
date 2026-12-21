@@ -247,12 +247,12 @@ describe('repo import', () => {
     assert.equal(result.prs_imported, 2);
     assert.equal(result.prs_skipped, 1);
     assert.equal(result.comments_imported, 2);
-    assert.equal(result.labels_created, 2);
+    assert.equal(result.labels_created, 3);
     assert.equal(result.warnings.length, 1);
     assert.match(result.warnings[0], /skipped PR #6.*deleted-branch/);
 
-    // Labels created once each and reused across issues #1 and #2.
-    assert.deepEqual(labelPosts, ['bug', 'help wanted']);
+    // Labels created once each and reused across issues #1, #2, and PR #4.
+    assert.deepEqual(labelPosts, ['bug', 'help wanted', 'enhancement']);
 
     // Token isolation + required GitHub API headers.
     assert.ok(seenGitHubHeaders.length > 0);
@@ -265,9 +265,11 @@ describe('repo import', () => {
 
     // Verify labels, provenance footers on issues/PRs/comments, and states inside the forge.
     const labels = await (await fetch(`${url}/api/v3/repos/viewer/imported-demo/labels`)).json();
-    assert.equal(labels.length, 2);
+    assert.equal(labels.length, 3);
     const bugLabel = labels.find((l) => l.name === 'bug');
     assert.equal(bugLabel.color, 'd73a4a');
+    const enhLabel = labels.find((l) => l.name === 'enhancement');
+    assert.equal(enhLabel.color, 'a2eeef');
 
     const issues = await (await fetch(`${url}/api/v3/repos/viewer/imported-demo/issues?state=all&direction=asc`)).json();
     assert.equal(issues.length, 3);
@@ -289,8 +291,10 @@ describe('repo import', () => {
     const prClosed = prs.find((p) => p.title === 'Closed PR');
     assert.equal(prOpen.state, 'open');
     assert.equal(prOpen.body, 'Open PR body\n\n---\nOriginally by @dave on 2025-02-06 · https://github.com/acme/demo/pull/4');
+    assert.deepEqual(prOpen.labels.map((l) => l.name), ['bug', 'enhancement']);
     assert.equal(prClosed.state, 'closed');
     assert.equal(prClosed.body, 'Not merged\n\n---\nOriginally by @eve on 2025-02-07 · https://github.com/acme/demo/pull/5');
+    assert.deepEqual(prClosed.labels, []);
 
     const prComments = await (await fetch(`${url}/api/v3/repos/viewer/imported-demo/issues/${prOpen.number}/comments`)).json();
     assert.deepEqual(prComments.map((c) => c.body), [

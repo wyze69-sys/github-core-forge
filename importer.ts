@@ -822,6 +822,7 @@ export async function importGitHubIssues(opts: ImportIssuesOptions): Promise<Imp
         warnings.push(`skipped PR #${item.number} (${headRef || '?'} -> ${baseRef || '?'}): branch not found in mirror`);
         continue;
       }
+      const labelNames = await ensureLabels(item.labels);
       const prBody = appendProvenance(item.body, {
         login: item.user?.login,
         createdAt: item.created_at,
@@ -832,7 +833,7 @@ export async function importGitHubIssues(opts: ImportIssuesOptions): Promise<Imp
         'POST',
         `${forgeRepoPath}/pulls`,
         forgeToken,
-        { title: item.title ?? '', body: prBody, head: headRef, base: baseRef },
+        { title: item.title ?? '', body: prBody, head: headRef, base: baseRef, labels: labelNames },
         fetchFn,
       );
       if (createRes.status < 200 || createRes.status >= 300) {

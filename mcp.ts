@@ -259,6 +259,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
         title,
         body: strArg(args, 'body'),
         state: 'open' as const,
+        labels: [] as string[],
         merged: false,
         mergeSha: null as string | null,
         headRef,

@@ -467,6 +467,24 @@ function paginate(items: GObj[], seqOf: (item: GObj) => number, args: Record<str
   };
 }
 
+function resolveLabelConnection(repo: RepoRec, labelNames: string[], args: Record<string, unknown>): GObj {
+  const allLabelNames = [...repo.labels.keys()];
+  const labelItems = labelNames.map((labelName) => {
+    const label = repo.labels.get(labelName);
+    const idx = allLabelNames.indexOf(labelName);
+    const idNum = repo.id * 1000 + (idx >= 0 ? idx + 1 : 0);
+    return new GObj('Label', {
+      id: nodeId('Label', idNum),
+      name: labelName,
+      color: label?.color ?? 'ededed',
+      description: label?.description ?? '',
+      seq: idx >= 0 ? idx + 1 : 0,
+    });
+  });
+  const connection = paginate(labelItems, (item) => item.data.seq as number, args);
+  return connectionGObj('LabelConnection', connection);
+}
+
 function connectionGObj(type: string, connection: Connection): GObj {
   return new GObj(type, {
     nodes: connection.items,
@@ -591,6 +609,7 @@ const SCHEMA_OBJECT_TYPES: Record<string, Record<string, string>> = {
     createdAt: 'String!',
     updatedAt: 'String!',
     author: 'User',
+    labels: 'LabelConnection!',
     additions: 'Int!',
     deletions: 'Int!',
     changedFiles: 'Int!',
@@ -767,6 +786,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         title: String(input.title ?? ''),
         body: typeof input.body === 'string' ? input.body : '',
         state: 'open',
+        labels: [],
         merged: false,
         mergeSha: null,
         headRef,
@@ -915,23 +935,8 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
         case 'updatedAt': return store.peekIso();
         case 'author': return new GObj('User', { login: store.login() });
         case 'repository': return new GObj('Repository', { repo });
-        case 'labels': {
-          const allLabelNames = [...repo.labels.keys()];
-          const labelItems = issue.labels.map((labelName) => {
-            const label = repo.labels.get(labelName);
-            const idx = allLabelNames.indexOf(labelName);
-            const idNum = repo.id * 1000 + (idx >= 0 ? idx + 1 : 0);
-            return new GObj('Label', {
-              id: nodeId('Label', idNum),
-              name: labelName,
-              color: label?.color ?? 'ededed',
-              description: label?.description ?? '',
-              seq: idx >= 0 ? idx + 1 : 0,
-            });
-          });
-          const connection = paginate(labelItems, (item) => item.data.seq as number, args);
-          return connectionGObj('LabelConnection', connection);
-        }
+        case 'labels':
+          return resolveLabelConnection(repo, issue.labels, args);
         case 'comments': {
           const commentItems = issue.comments.map(
             (comment) => new GObj('IssueComment', { repo, issue, comment }),
@@ -966,6 +971,8 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
         case 'mergedAt': return pull.merged ? store.peekIso() : null;
         case 'author': return new GObj('User', { login: store.login() });
         case 'repository': return new GObj('Repository', { repo });
+        case 'labels':
+          return resolveLabelConnection(repo, pull.labels, args);
         case 'additions': return pullFileDiffs(repo, pull).reduce((sum, f) => sum + f.additions, 0);
         case 'deletions': return pullFileDiffs(repo, pull).reduce((sum, f) => sum + f.deletions, 0);
         case 'changedFiles': return pullFileDiffs(repo, pull).length;

@@ -961,6 +961,7 @@ describe('fidelity fixes and sweep', () => {
           id number title body state merged mergeable mergeStateStatus headRefName baseRefName
           files { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { path additions deletions changeType } }
           comments { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id } }
+          labels { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id name color description } }
           url createdAt updatedAt author { login } additions deletions changedFiles repository { name } mergedAt
         }
         pullRequests { totalCount pageInfo { hasNextPage hasPreviousPage startCursor endCursor } nodes { id } }
@@ -980,6 +981,93 @@ describe('fidelity fixes and sweep', () => {
     assert.equal(m4.errors, undefined, JSON.stringify(m4.errors));
     const m5 = await gql(url, `mutation { mergePullRequest(input: { pullRequestId: "${pr.node_id}" }) { pullRequest { id } clientMutationId } }`);
     assert.equal(m5.errors, undefined, JSON.stringify(m5.errors));
+  });
+
+  it('supports PR labels on POST/PATCH, auto-creates defaults, matches issueJson shape, and preserves across snapshots', async () => {
+    const url = server.baseUrl;
+    await fetch(`${url}/__sandbox/reset`, { method: 'POST' });
+    await fetch(`${url}/api/v3/user/repos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'pr-labels' }),
+    });
+    const base = `${url}/api/v3/repos/viewer/pr-labels`;
+
+    const init = await putFile(base, 'README.md', 'v1\n', 'init');
+    await createBranch(base, 'feat', init.commit.sha);
+
+    // Pre-create a label with custom color/description.
+    const prioRes = await fetch(`${base}/labels`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'priority', color: 'ff0000', description: 'High priority' }),
+    });
+    assert.equal(prioRes.status, 201);
+
+    // Create an issue using priority for shape comparison.
+    const issue = await (await fetch(`${base}/issues`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Iss', labels: ['priority'] }),
+    })).json();
+
+    // Create PR with existing + new (auto-created) + duplicate label.
+    const pr = await (await fetch(`${base}/pulls`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Labeled PR',
+        head: 'feat',
+        base: 'main',
+        labels: ['priority', 'auto-pr', 'priority'],
+      }),
+    })).json();
+    assert.deepEqual(pr.labels.map((l) => l.name), ['priority', 'auto-pr']);
+    assert.deepEqual(pr.labels[0], issue.labels[0]);
+    assert.equal(pr.labels[1].color, 'ededed');
+    assert.equal(pr.labels[1].description, '');
+    assert.equal(pr.labels[1].default, false);
+    assert.notEqual(pr.labels[0].node_id, pr.labels[1].node_id);
+
+    // Repo labels now include both priority (custom) and auto-pr (default color).
+    const repoLabels = await (await fetch(`${base}/labels`)).json();
+    assert.equal(repoLabels.length, 2);
+    assert.equal(repoLabels.find((l) => l.name === 'priority').color, 'ff0000');
+    assert.equal(repoLabels.find((l) => l.name === 'auto-pr').color, 'ededed');
+
+    // PATCH PR labels replaces list, reuses auto-pr, auto-creates second-auto.
+    const patched = await (await fetch(`${base}/pulls/${pr.number}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ labels: ['auto-pr', 'second-auto'] }),
+    })).json();
+    assert.deepEqual(patched.labels.map((l) => l.name), ['auto-pr', 'second-auto']);
+
+    // GraphQL agrees on PullRequest.labels.
+    const g = await gql(url, `{
+      repository(owner: "viewer", name: "pr-labels") {
+        pullRequest(number: ${pr.number}) { labels { totalCount nodes { name color } } }
+      }
+    }`);
+    assert.equal(g.errors, undefined);
+    assert.deepEqual(g.data.repository.pullRequest.labels.nodes, [
+      { name: 'auto-pr', color: 'ededed' },
+      { name: 'second-auto', color: 'ededed' },
+    ]);
+
+    // Snapshot round-trip preserves PR labels byte-identically.
+    const snap1 = await (await fetch(`${url}/__sandbox/snapshot`)).text();
+    await fetch(`${url}/__sandbox/reset`, { method: 'POST' });
+    const imp = await fetch(`${url}/__sandbox/snapshot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: snap1,
+    });
+    assert.equal(imp.status, 200);
+    const snap2 = await (await fetch(`${url}/__sandbox/snapshot`)).text();
+    assert.equal(snap2, snap1);
+    const prAfter = await (await fetch(`${base}/pulls/${pr.number}`)).json();
+    assert.deepEqual(prAfter.labels.map((l) => l.name), ['auto-pr', 'second-auto']);
   });
 });
 
