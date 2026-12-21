@@ -1,14 +1,14 @@
 // The MCP endpoint: JSON-RPC 2.0 over streamable HTTP at /mcp. Both protocol eras
 // are served: the modern server/discover (2026-07-28) and the legacy initialize
-// handshake (2025-11-25 and earlier). The six tools act on the same store as REST,
+// handshake (2025-11-25 and earlier). The sixteen tools act on the same store as REST,
 // so an object created here reads back over /api/v3 unchanged.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { Store, type RepoRec } from './store.ts';
+import { PACKAGE_VERSION, Store, type RepoRec } from './store.ts';
 import { checkRunJson, commentJson, ensureBranch, forgeAuthor, issueJson, performSquashMerge, pullJson, readBody, repoJson, resolveCheckRuns, upsertCheckRun } from './rest.ts';
 import { blobAtPath, branchRef, commitTree, emptyTreeSha, listFiles, readObject, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 
-const SERVER_INFO = { name: 'forge', version: '1.0.0' };
+const SERVER_INFO = { name: 'github-core-forge', version: PACKAGE_VERSION };
 const SUPPORTED_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
 interface ToolDef {

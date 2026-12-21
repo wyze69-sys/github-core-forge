@@ -23,7 +23,7 @@ Four protocol surfaces read and write one shared in-memory store, and a logical 
 |---|---|
 | **Git smart HTTP** | Protocol v2 upload-pack (ls-refs, shallow fetch) and v0 receive-pack pushes — real `git clone`, `fetch`, and `push` against it. |
 | **REST API** | GitHub REST v3 shape: repos, contents, refs, issues, pulls. |
-| **GraphQL** | GitHub-style GraphQL with introspection and Relay node ids. |
+| **GraphQL** | GitHub-style GraphQL subset (`viewer`, `repository`, `node`, issues/comments/labels, PR diffs, 5 mutations) with introspection and Relay node ids. |
 | **MCP** | A Model Context Protocol endpoint over the same store, for agent tooling. |
 
 ## Run it
@@ -111,7 +111,7 @@ GitHub-shaped CI check runs are stored per repo and keyed by `(name, head_sha)` 
 
 - `POST /api/v3/repos/{owner}/{repo}/check-runs` — `{name, head_sha, status, conclusion}` (`status` in `queued|in_progress|completed`; `conclusion` required when `completed` and forbidden otherwise, returning `422` on invalid combinations).
 - `GET /api/v3/repos/{owner}/{repo}/commits/{ref}/check-runs` — `{total_count, check_runs}`.
-- `GET /api/v3/repos/{owner}/{repo}/commits/{ref}/status` — combined status (`failure` if any completed run failed, `pending` if any run is queued/in_progress or none exist, else `success`) plus per-run `statuses`.
+- `GET /api/v3/repos/{owner}/{repo}/commits/{ref}/status` — combined status (`failure` if any completed run failed or was cancelled, `pending` if any run is queued/in_progress or none exist, else `success`) plus per-run `statuses`.
 
 ### Agent workflow example (MCP-only)
 
@@ -149,16 +149,18 @@ curl -s -X POST localhost:<port>/__sandbox/seed -H 'content-type: application/js
 
 ## How it's built
 
-One process, nine TypeScript modules, each owning one layer:
+One process, eleven TypeScript modules, each owning one layer:
 
 - `main.ts` — entry point; creates the server and listens.
-- `app.ts` — HTTP routing across all four surfaces.
-- `store.ts` — the shared in-memory store every surface reads and writes.
+- `app.ts` — HTTP routing across all four surfaces and sandbox controls.
+- `store.ts` — the shared in-memory store, logical clock, and shared validation helpers.
 - `git.ts` / `pack.ts` — git object model and packfile encode/decode, implemented from scratch.
 - `gitserver.ts` — git smart HTTP: upload-pack and receive-pack.
 - `rest.ts` — the REST v3 API.
 - `graphql.ts` — GraphQL schema, introspection, Relay node ids.
 - `mcp.ts` — the MCP endpoint.
+- `snapshot.ts` — canonical JSON snapshot export/import with strict validation.
+- `cli.ts` — terminal client sharing the `github-core-forge` bin.
 
 Design notes:
 

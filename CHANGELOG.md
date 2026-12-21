@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Reset `x-github-request-id` counter on sandbox reset, seed, and snapshot import so HTTP headers stay deterministic across resets.
+- Combined commit status now reports top-level `state: "failure"` when any completed check run is `cancelled`, matching per-run `statuses[].state`.
+- Contents API `PUT` and `DELETE` responses now return real parent commit SHAs instead of `parents: []`.
+- REST `pullJson` now computes real `mergeable` / `mergeable_state` via three-way merge instead of hardcoding `open` as mergeable.
+- GraphQL schema trimmed to fields that resolve; fixed `Issue.comments`, `Issue.labels`, `PullRequest` line diff counts, `PullRequestChangedFile`, `IssueComment.url`, and `PageInfo.startCursor`.
+- MCP `serverInfo` and REST `/api/v3/meta` `installed_version` now read directly from `package.json`.
+
+### Changed
+
+- Removed dead `tagRef` export and 19 internal-only `export` keywords across `git.ts`, `pack.ts`, and `rest.ts`.
+- Consolidated duplicate `isRecord`, `checkKeys`, `CHECK_STATUSES`, and `CHECK_CONCLUSIONS` helpers into `store.ts`.
+- Updated README module count (11), combined-status semantics, and GraphQL scope.
+
+### Added
+
+- Tests covering all 19 previously untested REST endpoints, GraphQL mutations and schema honesty, request-id reset determinism, cancelled check status, contents parents, PR mergeability, and metadata version sync.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
