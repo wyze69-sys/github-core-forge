@@ -46,10 +46,10 @@ curl -X POST localhost:<port>/api/v3/user/repos \
 
 git clone http://localhost:<port>/viewer/demo.git
 cd demo && echo hello > README.md && git add . && git commit -m init
-git -c protocol.version=0 push origin HEAD:main
+git push origin HEAD:main
 ```
 
-Git protocol v0 is the reliable path today; v2 upload-pack compatibility with current git clients is being fixed. Set `PORT` to bind a specific port instead of a kernel-chosen one.
+Set `PORT` to bind a specific port instead of a kernel-chosen one.
 
 ## How it's built
 
