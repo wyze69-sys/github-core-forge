@@ -279,7 +279,7 @@ export async function routeRest(
 
 
 /** The forge's own commit identity: the adopted login, on the logical clock. */
-function forgeAuthor(store: Store): { name: string; email: string; tsSeconds: number } {
+export function forgeAuthor(store: Store): { name: string; email: string; tsSeconds: number } {
   const login = store.login();
   return { name: login, email: `${login}@example.invalid`, tsSeconds: store.tickSeconds() };
 }
@@ -595,7 +595,7 @@ async function routeIssues(
   return false;
 }
 
-function commentJson(store: Store, repo: RepoRec, issueNumber: number, comment: { id: number; body: string }, origin: string): Record<string, unknown> {
+export function commentJson(store: Store, repo: RepoRec, issueNumber: number, comment: { id: number; body: string }, origin: string): Record<string, unknown> {
   const login = store.login();
   const stamp = store.peekIso();
   return {
@@ -785,7 +785,7 @@ function sendContentsDir(store: Store, res: ServerResponse, repo: RepoRec, treeS
 
 /** Make sure a branch exists: an unborn default branch stays unborn until a commit lands;
  *  any other missing branch starts at the default branch's tip when there is one. */
-function ensureBranch(store: Store, repo: RepoRec, branch: string): void {
+export function ensureBranch(store: Store, repo: RepoRec, branch: string): void {
   const ref = branchRef(branch);
   if (repo.refs.has(ref)) return;
   if (branch === repo.defaultBranch) return;

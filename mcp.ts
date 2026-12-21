@@ -5,8 +5,8 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Store, type RepoRec } from './store.ts';
-import { issueJson, performSquashMerge, pullJson, readBody, repoJson } from './rest.ts';
-import { branchRef } from './git.ts';
+import { commentJson, ensureBranch, forgeAuthor, issueJson, performSquashMerge, pullJson, readBody, repoJson } from './rest.ts';
+import { blobAtPath, branchRef, commitTree, emptyTreeSha, listFiles, readObject, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 
 const SERVER_INFO = { name: 'forge', version: '1.0.0' };
 const SUPPORTED_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -55,6 +55,48 @@ const TOOLS: ToolDef[] = [
     repo: { type: 'string', description: 'The repository name.' },
     pull_number: { type: 'number', description: 'The pull request number.' },
   }, ['owner', 'repo', 'pull_number']),
+  tool('list_repos', 'List every repository in the store.', {}, []),
+  tool('commit_file', 'Create or update a UTF-8 file on a branch and commit it.', {
+    owner: { type: 'string', description: 'The repository owner login.' },
+    repo: { type: 'string', description: 'The repository name.' },
+    path: { type: 'string', description: 'The repository-relative file path.' },
+    content: { type: 'string', description: 'The UTF-8 file content.' },
+    message: { type: 'string', description: 'The commit message.' },
+    branch: { type: 'string', description: 'The target branch (default: repo default branch).' },
+  }, ['repo', 'path', 'content', 'message']),
+  tool('read_file', 'Read a UTF-8 file at a branch, ref, or commit sha.', {
+    owner: { type: 'string', description: 'The repository owner login.' },
+    repo: { type: 'string', description: 'The repository name.' },
+    path: { type: 'string', description: 'The repository-relative file path.' },
+    ref: { type: 'string', description: 'Branch, ref, or commit sha (default: repo default branch).' },
+  }, ['repo', 'path']),
+  tool('list_files', 'List all file paths in the tree at a branch, ref, or commit sha.', {
+    owner: { type: 'string', description: 'The repository owner login.' },
+    repo: { type: 'string', description: 'The repository name.' },
+    ref: { type: 'string', description: 'Branch, ref, or commit sha (default: repo default branch).' },
+  }, ['repo']),
+  tool('create_branch', 'Create a new branch from an existing branch, ref, or commit sha.', {
+    owner: { type: 'string', description: 'The repository owner login.' },
+    repo: { type: 'string', description: 'The repository name.' },
+    name: { type: 'string', description: 'The new branch name.' },
+    from: { type: 'string', description: 'Source branch, ref, or commit sha (default: repo default branch).' },
+  }, ['repo', 'name']),
+  tool('list_pull_requests', 'List pull requests for a repository, optionally filtered by state.', {
+    owner: { type: 'string', description: 'The repository owner login.' },
+    repo: { type: 'string', description: 'The repository name.' },
+    state: { type: 'string', description: 'open, closed or all (default open).' },
+  }, ['repo']),
+  tool('get_pull_request', 'Get a pull request by number, including mergeable state.', {
+    owner: { type: 'string', description: 'The repository owner login.' },
+    repo: { type: 'string', description: 'The repository name.' },
+    pull_number: { type: 'number', description: 'The pull request number.' },
+  }, ['repo', 'pull_number']),
+  tool('add_comment', 'Add a comment to an issue or pull request by number.', {
+    owner: { type: 'string', description: 'The repository owner login.' },
+    repo: { type: 'string', description: 'The repository name.' },
+    number: { type: 'number', description: 'The issue or pull request number.' },
+    body: { type: 'string', description: 'The comment body.' },
+  }, ['repo', 'number', 'body']),
 ];
 
 /** The tools/list answer is a constant: two calls must be byte for byte identical. */
@@ -202,6 +244,94 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       const outcome = performSquashMerge(store, repo, pull);
       if (outcome.status !== 'merged') return toolErr(`Pull request is not mergeable (${outcome.status})`);
       return toolOk({ sha: outcome.sha, merged: true, message: 'Pull Request successfully merged', pull_request: pullJson(store, repo, pull, origin) });
+    }
+    case 'list_repos': {
+      return toolOk(store.listRepos().map((repo) => repoJson(store, repo, origin)));
+    }
+    case 'commit_file': {
+      const repo = repoArg(store, args);
+      if (repo === null) return toolErr('Repository not found');
+      const filePath = strArg(args, 'path');
+      const message = strArg(args, 'message');
+      if (filePath === '' || message === '' || typeof args.content !== 'string') return null;
+      const branch = strArg(args, 'branch') || repo.defaultBranch;
+      ensureBranch(store, repo, branch);
+      const treeSha = tipTree(repo, branchRef(branch)) ?? emptyTreeSha(repo);
+      const blobSha = writeObject(repo, 'blob', Buffer.from(args.content, 'utf8'));
+      const newTree = setBlobAtPath(repo, treeSha, filePath, blobSha);
+      const commitSha = commitTree(repo, branch, newTree, message, forgeAuthor(store));
+      return toolOk({ sha: commitSha, commit_sha: commitSha, blob_sha: blobSha, path: filePath, branch, message });
+    }
+    case 'read_file': {
+      const repo = repoArg(store, args);
+      if (repo === null) return toolErr('Repository not found');
+      const filePath = strArg(args, 'path');
+      if (filePath === '') return null;
+      const ref = strArg(args, 'ref') || repo.defaultBranch;
+      const treeSha = tipTree(repo, branchRef(ref)) ?? tipTree(repo, ref);
+      if (treeSha === null) return toolErr(`Ref not found: ${ref}`);
+      const blobSha = blobAtPath(repo, treeSha, filePath);
+      if (blobSha === null) return toolErr(`File not found: ${filePath}`);
+      const obj = readObject(repo, blobSha);
+      if (obj === null || obj.type !== 'blob') return toolErr(`File not found: ${filePath}`);
+      return toolOk({ path: filePath, ref, sha: blobSha, content: obj.data.toString('utf8') });
+    }
+    case 'list_files': {
+      const repo = repoArg(store, args);
+      if (repo === null) return toolErr('Repository not found');
+      const ref = strArg(args, 'ref') || repo.defaultBranch;
+      const treeSha = tipTree(repo, branchRef(ref)) ?? tipTree(repo, ref);
+      if (treeSha === null) return toolErr(`Ref not found: ${ref}`);
+      const files = [...listFiles(repo, treeSha).keys()].sort();
+      return toolOk({ ref, files });
+    }
+    case 'create_branch': {
+      const repo = repoArg(store, args);
+      if (repo === null) return toolErr('Repository not found');
+      const name = strArg(args, 'name', 'branch');
+      if (name === '') return null;
+      const targetRef = branchRef(name);
+      if (repo.refs.has(targetRef)) return toolErr(`Branch already exists: ${name}`);
+      const from = strArg(args, 'from') || repo.defaultBranch;
+      const sha = resolveCommit(repo, branchRef(from)) ?? resolveCommit(repo, from);
+      if (sha === null) return toolErr(`Source ref not found: ${from}`);
+      repo.refs.set(targetRef, sha);
+      return toolOk({ name, ref: targetRef, sha });
+    }
+    case 'list_pull_requests': {
+      const repo = repoArg(store, args);
+      if (repo === null) return toolErr('Repository not found');
+      const state = strArg(args, 'state') || 'open';
+      let items = [...repo.pulls.values()];
+      if (state === 'open') items = items.filter((p) => p.state === 'open');
+      else if (state === 'closed') items = items.filter((p) => p.state === 'closed');
+      items.sort((a, b) => b.number - a.number);
+      return toolOk(items.map((pull) => pullJson(store, repo, pull, origin)));
+    }
+    case 'get_pull_request': {
+      const repo = repoArg(store, args);
+      if (repo === null) return toolErr('Repository not found');
+      const rawNumber = args.pull_number ?? args.pullNumber ?? args.number;
+      const number = typeof rawNumber === 'number' ? rawNumber : Number(rawNumber);
+      const pull = Number.isInteger(number) ? repo.pulls.get(number) : undefined;
+      if (pull === undefined) return toolErr('Pull request not found');
+      return toolOk(pullJson(store, repo, pull, origin));
+    }
+    case 'add_comment': {
+      const repo = repoArg(store, args);
+      if (repo === null) return toolErr('Repository not found');
+      const rawNumber = args.number ?? args.issue_number ?? args.pull_number ?? args.issueNumber ?? args.pullNumber;
+      const number = typeof rawNumber === 'number' ? rawNumber : Number(rawNumber);
+      if (!Number.isInteger(number) || typeof args.body !== 'string') return null;
+      const issue = repo.issues.get(number);
+      if (issue === undefined) return toolErr(`Issue or pull request not found: ${number}`);
+      const comment = {
+        id: repo.id * 1000000 + issue.number * 1000 + issue.comments.length + 1,
+        body: args.body,
+        seq: issue.comments.length + 1,
+      };
+      issue.comments.push(comment);
+      return toolOk(commentJson(store, repo, issue.number, comment, origin));
     }
     default:
       return null;
