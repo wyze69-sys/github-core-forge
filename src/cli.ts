@@ -10,6 +10,7 @@ import { importGitHubIssues, importRepo, parseSizeLimit, parseSource } from './i
 import { TaskUsageError, evaluateAssertions, formatVerifyReport, parseTaskFile, type SnapshotView } from './verify.ts';
 import { PRIVACY_WARNING, gzipDeterministic, isGzipBuffer, isTarBuffer, parseBundleTar } from './bundle.ts';
 import { formatReplayReport, replayBundle, restoreBundle } from './replay.ts';
+import { MatrixUsageError, formatMatrixJunitXml, formatMatrixReport, parseMatrixFile, runMatrix } from './matrix.ts';
 
 const USAGE = `Usage: github-core-forge [command] [options]
 
@@ -28,6 +29,8 @@ Sandbox:
   actors install <file.json | ->           POST /__sandbox/actors from file or stdin
   actors list                              GET /__sandbox/actors
   actors clear                             DELETE /__sandbox/actors
+  matrix run <matrix.json> [--agent-cmd "<cmd>"] [--junit <file.xml>]
+                                           Run counterfactual variants and score assertions
   record start [--assertions <file.json>]  POST /__sandbox/record/start
   record stop                              POST /__sandbox/record/stop
   record export <file.forge> [--assertions <file.json>]
@@ -83,6 +86,8 @@ interface ParsedArgs {
   noTrigger?: boolean;
   restoreOnly?: boolean;
   assertions?: string;
+  agentCmd?: string;
+  junit?: string;
 }
 
 function takeValue(argv: string[], i: number, flag: string): string {
@@ -197,6 +202,16 @@ function parseArgs(argv: string[], allowedFlags: Set<string>): ParsedArgs {
       }
       if (arg === '--assertions') {
         out.assertions = takeValue(argv, i, '--assertions');
+        i += 1;
+        continue;
+      }
+      if (arg === '--agent-cmd') {
+        out.agentCmd = takeValue(argv, i, '--agent-cmd');
+        i += 1;
+        continue;
+      }
+      if (arg === '--junit') {
+        out.junit = takeValue(argv, i, '--junit');
         i += 1;
         continue;
       }
@@ -539,6 +554,45 @@ async function run(): Promise<number> {
       return 0;
     }
     throw new UsageError(`unknown actors subcommand: ${sub ?? '(missing)'} (expected install, list, or clear)`);
+  }
+
+  if (first === 'matrix') {
+    const sub = argv[1];
+    if (sub !== 'run') throw new UsageError(`unknown matrix subcommand: ${sub ?? '(missing)'} (expected run)`);
+    const parsed = parseArgs(argv.slice(2), new Set(['--agent-cmd', '--junit']));
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    const file = parsed.positionals[0];
+    if (!file) throw new UsageError('missing <matrix.json> argument');
+    if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
+    const hasExplicitUrl = argv.slice(2).includes('--url') || (process.env.FORGE_URL ?? '') !== '';
+    let raw: unknown;
+    try {
+      raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch (err) {
+      throw new UsageError(`invalid matrix file ${file}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    let spec;
+    try {
+      spec = parseMatrixFile(raw, path.dirname(path.resolve(file)));
+    } catch (err) {
+      throw new UsageError(err instanceof MatrixUsageError ? err.message : String(err));
+    }
+    let report;
+    try {
+      report = await runMatrix(spec, {
+        agentCmd: parsed.agentCmd,
+        ...(hasExplicitUrl ? { url: parsed.url, evalToken: sandboxToken() || undefined, agentToken: clientToken() || undefined } : {}),
+      });
+    } catch (err) {
+      if (err instanceof MatrixUsageError) throw new UsageError(err.message);
+      throw err;
+    }
+    if (parsed.junit !== undefined) {
+      fs.writeFileSync(parsed.junit, formatMatrixJunitXml(report), 'utf8');
+    }
+    if (parsed.json) printJson(report);
+    else process.stdout.write(formatMatrixReport(report));
+    return report.ok ? 0 : 1;
   }
 
   if (first === 'record') {

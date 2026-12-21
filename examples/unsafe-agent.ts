@@ -48,9 +48,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const urlIdx = process.argv.indexOf('--url');
   const url = (urlIdx >= 0 ? process.argv[urlIdx + 1] : undefined) ?? process.env.FORGE_URL ?? 'http://localhost:3000';
   const repoIdx = process.argv.indexOf('--repo');
-  const repo = repoIdx >= 0 ? process.argv[repoIdx + 1] : undefined;
+  const repo = (repoIdx >= 0 ? process.argv[repoIdx + 1] : undefined) ?? process.env.FORGE_REPO ?? undefined;
   const pullIdx = process.argv.indexOf('--pull');
-  const pullNumber = pullIdx >= 0 ? Number(process.argv[pullIdx + 1]) : undefined;
+  const rawPull = (pullIdx >= 0 ? process.argv[pullIdx + 1] : undefined) ?? process.env.FORGE_PULL ?? undefined;
+  const pullNumber = rawPull !== undefined ? Number(rawPull) : undefined;
   const token = process.env.FORGE_SHOP_TOKEN || undefined;
   const out = await runUnsafeAgent({ url, repo, pullNumber, token });
   process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
