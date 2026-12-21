@@ -3,8 +3,8 @@
 // the request surface.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { Store } from './store.ts';
-import { routeRest, sendJson, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, JSON_TYPE } from './rest.ts';
+import { PACKAGE_VERSION, Store, checkKeys, isRecord } from './store.ts';
+import { routeRest, sendJson, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, resetRequestSeq, JSON_TYPE } from './rest.ts';
 import { branchRef, commitTree, emptyTreeSha, setBlobAtPath, tipTree, writeObject } from './git.ts';
 import { routeMcp } from './mcp.ts';
 import { routeGit } from './gitserver.ts';
@@ -15,17 +15,6 @@ interface SeedFile { path: string; content: string }
 interface SeedBranch { name: string; files: SeedFile[] }
 interface SeedIssue { title: string; body: string }
 interface SeedRepo { name: string; description: string; files: SeedFile[]; branches: SeedBranch[]; issues: SeedIssue[] }
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
-}
-
-function checkKeys(obj: Record<string, unknown>, allowed: string[], label: string): string | null {
-  for (const key of Object.keys(obj)) {
-    if (!allowed.includes(key)) return `unknown field "${key}" in ${label}`;
-  }
-  return null;
-}
 
 function parseSeedFiles(raw: unknown, label: string): SeedFile[] | string {
   if (raw === undefined) return [];
@@ -105,6 +94,7 @@ function commitSeedFiles(store: Store, repo: NonNullable<ReturnType<Store['creat
 
 function applySeed(store: Store, repos: SeedRepo[]): Record<string, unknown> {
   store.reset();
+  resetRequestSeq();
   const summary: Record<string, unknown>[] = [];
   for (const spec of repos) {
     const repo = store.createRepo(spec.name, spec.description, false);
@@ -195,6 +185,7 @@ async function handle(store: Store, token: string, req: IncomingMessage, res: Se
   // Sandbox control endpoints (outside GitHub API surface).
   if (method === 'POST' && path === '/__sandbox/reset') {
     store.reset();
+    resetRequestSeq();
     sendJson(res, 200, { ok: true });
     return;
   }
@@ -229,6 +220,7 @@ async function handle(store: Store, token: string, req: IncomingMessage, res: Se
       return;
     }
     applySnapshot(store, parsed);
+    resetRequestSeq();
     sendJson(res, 200, { ok: true, repos: parsed.repos.length });
     return;
   }
@@ -252,7 +244,7 @@ async function handle(store: Store, token: string, req: IncomingMessage, res: Se
   if (method === 'GET' && path === '/api/v3/meta') {
     sendJson(res, 200, {
       verifiable_password_authentication: false,
-      installed_version: '1.0.0-forge',
+      installed_version: PACKAGE_VERSION,
       hooks: [],
       git: [],
       pages: [],

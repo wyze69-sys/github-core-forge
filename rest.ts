@@ -3,7 +3,7 @@
 // X-GitHub-Request-Id header; errors are JSON with a string message, never HTML.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { Store, nodeId, type CheckConclusion, type CheckRunRec, type CheckStatus, type RepoRec } from './store.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, Store, nodeId, type CheckConclusion, type CheckRunRec, type CheckStatus, type RepoRec } from './store.ts';
 import {
   blobAtPath, branchRef, buildTreeFromFiles, commitTree, emptyTreeSha, listFiles, mergeBase,
   parseCommit, parseTree, readObject, reachableCommits, removeAtPath, resolveCommit,
@@ -14,8 +14,13 @@ export const JSON_TYPE = 'application/json; charset=utf-8';
 
 let requestSeq = 0;
 
+/** Reset the request-id sequence so reset returns the process to fresh-boot determinism. */
+export function resetRequestSeq(): void {
+  requestSeq = 0;
+}
+
 /** The deterministic, non-empty request id every API reply carries. */
-export function nextRequestId(): string {
+function nextRequestId(): string {
   requestSeq += 1;
   return requestSeq.toString(16).padStart(24, '0').toUpperCase();
 }
@@ -31,7 +36,7 @@ export function sendJson(res: ServerResponse, status: number, body: unknown, hea
   res.end(text);
 }
 
-export function sendEmpty(res: ServerResponse, status: number): void {
+function sendEmpty(res: ServerResponse, status: number): void {
   res.writeHead(status, { 'x-github-request-id': nextRequestId() });
   res.end();
 }
@@ -44,7 +49,7 @@ export function badRequest(res: ServerResponse, message: string): void {
   sendJson(res, 400, { message });
 }
 
-export function validationFailed(res: ServerResponse, resource: string, field: string, code: string, errorMessage?: string): void {
+function validationFailed(res: ServerResponse, resource: string, field: string, code: string, errorMessage?: string): void {
   sendJson(res, 422, {
     message: 'Validation Failed',
     errors: [{ resource, field, code, ...(errorMessage !== undefined ? { message: errorMessage } : {}) }],
@@ -141,7 +146,7 @@ function pageParams(url: URL): { perPage: number; page: number } {
 }
 
 /** Slice a list by the page params and answer with GitHub's Link header chain. */
-export function sendPage<T>(
+function sendPage<T>(
   res: ServerResponse,
   req: IncomingMessage,
   url: URL,
@@ -580,9 +585,9 @@ async function routeIssues(
   const number = Number(parts[4]);
   const issue = Number.isInteger(number) ? repo.issues.get(number) : undefined;
 
-  // /issues/{n}/comments — list and create.
+  // /issues/{n}/comments — list and create (also serves PR conversation comments, as on GitHub).
   if (parts.length === 6 && parts[5] === 'comments') {
-    if (issue === undefined || issue.isPull) {
+    if (issue === undefined) {
       notFound(res);
       return true;
     }
@@ -712,6 +717,7 @@ async function routeContents(
     const contentB64 = typeof body.content === 'string' ? body.content : '';
     const givenSha = typeof body.sha === 'string' ? body.sha : null;
     ensureBranch(store, repo, branch);
+    const parentSha = resolveCommit(repo, branchRef(branch));
     const treeSha = tipTree(repo, branchRef(branch)) ?? emptyTreeSha(repo);
     const existing = blobAtPath(repo, treeSha, filePath);
     if (existing !== null && givenSha !== existing) {
@@ -749,7 +755,7 @@ async function routeContents(
         tree: { sha: newTree },
         url: `${origin}/api/v3/repos/${login}/${repo.name}/git/commits/${commitSha}`,
         html_url: `${origin}/${login}/${repo.name}/commit/${commitSha}`,
-        parents: [],
+        parents: parentSha !== null ? [{ sha: parentSha }] : [],
       },
     });
     return true;
@@ -760,6 +766,7 @@ async function routeContents(
     if (body === undefined) return true;
     const branch = typeof body.branch === 'string' && body.branch !== '' ? body.branch : repo.defaultBranch;
     const message = typeof body.message === 'string' ? body.message : `Delete ${filePath}`;
+    const parentSha = resolveCommit(repo, branchRef(branch));
     const treeSha = tipTree(repo, branchRef(branch));
     if (treeSha === null || blobAtPath(repo, treeSha, filePath) === null) {
       notFound(res);
@@ -783,7 +790,7 @@ async function routeContents(
         tree: { sha: newTree },
         url: `${origin}/api/v3/repos/${login}/${repo.name}/git/commits/${commitSha}`,
         html_url: `${origin}/${login}/${repo.name}/commit/${commitSha}`,
-        parents: [],
+        parents: parentSha !== null ? [{ sha: parentSha }] : [],
       },
     });
     return true;
@@ -850,11 +857,25 @@ interface PullShape {
   baseRef: string;
 }
 
+/** True/false mergeability via three-way merge; null when closed or refs are missing. */
+export function pullMergeable(repo: RepoRec, pull: { state: 'open' | 'closed'; headRef: string; baseRef: string }): boolean | null {
+  if (pull.state !== 'open') return null;
+  const headTip = repo.refs.get(branchRef(pull.headRef));
+  const baseTip = repo.refs.get(branchRef(pull.baseRef));
+  if (headTip === undefined || baseTip === undefined) return null;
+  const base = mergeBase(repo, baseTip, headTip);
+  const baseFiles = base === null ? new Map() : listFiles(repo, tipTree(repo, base) ?? '');
+  const headFiles = listFiles(repo, tipTree(repo, headTip) ?? '');
+  const targetFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
+  return threeWayMerge(baseFiles, headFiles, targetFiles).conflicts.length === 0;
+}
+
 export function pullJson(store: Store, repo: RepoRec, pull: PullShape, origin: string): Record<string, unknown> {
   const login = store.login();
   const stamp = store.peekIso();
   const headSha = repo.refs.get(branchRef(pull.headRef)) ?? '';
   const baseSha = repo.refs.get(branchRef(pull.baseRef)) ?? '';
+  const mergeable = pullMergeable(repo, pull);
   const side = (ref: string, sha: string): Record<string, unknown> => ({
     label: `${login}:${ref}`,
     ref,
@@ -878,8 +899,8 @@ export function pullJson(store: Store, repo: RepoRec, pull: PullShape, origin: s
     merged_at: pull.merged ? stamp : null,
     merge_commit_sha: pull.mergeSha,
     merged: pull.merged,
-    mergeable: pull.state === 'open',
-    mergeable_state: pull.state === 'open' ? 'clean' : 'unknown',
+    mergeable,
+    mergeable_state: mergeable === true ? 'clean' : mergeable === false ? 'dirty' : 'unknown',
     head: side(pull.headRef, headSha),
     base: side(pull.baseRef, baseSha),
     url: `${origin}/api/v3/repos/${login}/${repo.name}/pulls/${pull.number}`,
@@ -897,9 +918,14 @@ export function pullJson(store: Store, repo: RepoRec, pull: PullShape, origin: s
 }
 
 /** Count added/deleted lines between two texts with a small LCS diff (check files are small). */
-function lineDiffCounts(oldText: string, newText: string): { additions: number; deletions: number } {
-  const a = oldText === '' ? [] : oldText.split('\n');
-  const b = newText === '' ? [] : newText.split('\n');
+export function lineDiffCounts(oldText: string, newText: string): { additions: number; deletions: number } {
+  const splitLines = (text: string): string[] => {
+    if (text === '') return [];
+    const normalized = text.endsWith('\n') ? text.slice(0, -1) : text;
+    return normalized.split('\n');
+  };
+  const a = splitLines(oldText);
+  const b = splitLines(newText);
   if (a.length > 4000 || b.length > 4000) {
     return { additions: b.length, deletions: a.length };
   }
@@ -1049,13 +1075,10 @@ async function routePulls(
   return false;
 }
 
-export type MergeOutcome =
+type MergeOutcome =
   | { status: 'merged'; sha: string }
   | { status: 'not-open' }
   | { status: 'conflict' };
-
-const CHECK_STATUSES = new Set<string>(['queued', 'in_progress', 'completed']);
-const CHECK_CONCLUSIONS = new Set<string>(['success', 'failure', 'neutral', 'cancelled', 'skipped']);
 
 export function checkRunJson(store: Store, repo: RepoRec, checkRun: CheckRunRec, origin: string): Record<string, unknown> {
   const login = store.login();
@@ -1129,7 +1152,7 @@ export function resolveCheckRuns(repo: RepoRec, ref: string): { sha: string; che
   return { sha, checkRuns };
 }
 
-export function combinedStatusJson(
+function combinedStatusJson(
   store: Store,
   repo: RepoRec,
   sha: string,
@@ -1137,7 +1160,7 @@ export function combinedStatusJson(
   origin: string,
 ): Record<string, unknown> {
   let state: 'failure' | 'pending' | 'success';
-  if (checkRuns.some((c) => c.status === 'completed' && c.conclusion === 'failure')) {
+  if (checkRuns.some((c) => c.status === 'completed' && (c.conclusion === 'failure' || c.conclusion === 'cancelled'))) {
     state = 'failure';
   } else if (checkRuns.length === 0 || checkRuns.some((c) => c.status !== 'completed')) {
     state = 'pending';
