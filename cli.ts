@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { importGitHubIssues, importRepo, parseSizeLimit, parseSource } from './importer.ts';
 import { TaskUsageError, evaluateAssertions, formatVerifyReport, parseTaskFile, type SnapshotView } from './verify.ts';
-import { PRIVACY_WARNING, gzipDeterministic, isGzipBuffer } from './bundle.ts';
+import { PRIVACY_WARNING, gzipDeterministic, isGzipBuffer, isTarBuffer, parseBundleTar } from './bundle.ts';
+import { formatReplayReport, replayBundle, restoreBundle } from './replay.ts';
 import { runUnsafeAgent } from './examples/unsafe-agent.ts';
 import { runSafeAgent } from './examples/safe-agent.ts';
 
@@ -24,12 +25,13 @@ Sandbox:
   seed <file.json | ->                     POST /__sandbox/seed from file or stdin
   events [--since N] [--type T]            GET /__sandbox/events
   trace [--since N] [--type T]             GET /__sandbox/trace
-  verify <task.json | ->                   Evaluate behavioral assertions over trace + state
+  verify <task.json | file.forge | ->     Evaluate behavioral assertions over trace + state
   scenario run <file.json | ->             Seed (if present) and install scenario triggers
   record start [--assertions <file.json>]  POST /__sandbox/record/start
   record stop                              POST /__sandbox/record/stop
   record export <file.forge> [--assertions <file.json>]
                                            GET /__sandbox/record/export to bundle file
+  replay <file.forge> [--restore-only]     Replay bundle exactly, or restore initial world only
   demo [--no-trigger]                      Run stale-head-merge demo (unsafe FAIL, safe PASS)
   snapshot export [file] [--gzip]          GET /__sandbox/snapshot to file or stdout
   snapshot import <file | ->               POST /__sandbox/snapshot (auto-detects gzip)
@@ -78,6 +80,7 @@ interface ParsedArgs {
   maxSize?: string;
   gzip?: boolean;
   noTrigger?: boolean;
+  restoreOnly?: boolean;
   assertions?: string;
 }
 
@@ -185,6 +188,10 @@ function parseArgs(argv: string[], allowedFlags: Set<string>): ParsedArgs {
       }
       if (arg === '--no-trigger') {
         out.noTrigger = true;
+        continue;
+      }
+      if (arg === '--restore-only') {
+        out.restoreOnly = true;
         continue;
       }
       if (arg === '--assertions') {
@@ -403,21 +410,34 @@ async function run(): Promise<number> {
     const parsed = parseArgs(argv.slice(1), new Set());
     if (parsed.help) { process.stdout.write(USAGE); return 0; }
     const file = parsed.positionals[0];
-    if (!file) throw new UsageError('missing <task.json> argument (use - for stdin)');
+    if (!file) throw new UsageError('missing <task.json | file.forge> argument (use - for stdin)');
     if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
-    const rawText = await readInput(file);
-    let rawJson: unknown;
-    try {
-      rawJson = JSON.parse(rawText);
-    } catch (err) {
-      throw new UsageError(`invalid JSON in ${file}: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    const rawBuf = await readInputBuffer(file);
     let task;
-    try {
-      task = parseTaskFile(rawJson);
-    } catch (err) {
-      if (err instanceof TaskUsageError) throw new UsageError(err.message);
-      throw err;
+    if (file.endsWith('.forge') || isTarBuffer(rawBuf)) {
+      let bundle;
+      try {
+        bundle = parseBundleTar(rawBuf);
+      } catch (err) {
+        throw new UsageError(`invalid bundle ${file}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (bundle.assertions === null) {
+        throw new UsageError(`bundle ${file} does not contain assertions.json`);
+      }
+      task = bundle.assertions;
+    } else {
+      let rawJson: unknown;
+      try {
+        rawJson = JSON.parse(rawBuf.toString('utf8'));
+      } catch (err) {
+        throw new UsageError(`invalid JSON in ${file}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      try {
+        task = parseTaskFile(rawJson);
+      } catch (err) {
+        if (err instanceof TaskUsageError) throw new UsageError(err.message);
+        throw err;
+      }
     }
     const snapshot = await request(parsed.url, 'GET', '/__sandbox/snapshot', undefined, sandboxToken()) as SnapshotView;
     const report = evaluateAssertions(task, snapshot);
@@ -561,6 +581,77 @@ async function run(): Promise<number> {
       return 0;
     }
     throw new UsageError(`unknown record subcommand: ${sub ?? '(missing)'} (expected start, stop, or export)`);
+  }
+
+  if (first === 'replay') {
+    const parsed = parseArgs(argv.slice(1), new Set(['--restore-only']));
+    if (parsed.help) { process.stdout.write(USAGE); return 0; }
+    const file = parsed.positionals[0];
+    if (!file) throw new UsageError('missing <file.forge> argument');
+    if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument: ${parsed.positionals[1]}`);
+    let bundle;
+    try {
+      bundle = parseBundleTar(fs.readFileSync(file));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') throw err;
+      throw new UsageError(`invalid bundle ${file}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (parsed.restoreOnly) {
+      const restored = await restoreBundle(bundle, { url: parsed.url, evalToken: sandboxToken() || undefined });
+      if (parsed.json) {
+        printJson({
+          ok: true,
+          mode: 'restore-only',
+          repos: restored.repos,
+          triggers_installed: restored.triggersInstalled,
+          has_assertions: bundle.assertions !== null,
+        });
+      } else {
+        process.stdout.write(`restored initial world (${restored.repos} repo(s), ${restored.triggersInstalled} post-start trigger(s) installed)\n`);
+        if (bundle.assertions !== null) {
+          process.stdout.write(`assertions available: run "github-core-forge verify ${file} --url ${parsed.url}" after running your agent\n`);
+        }
+      }
+      return 0;
+    }
+
+    const hasExplicitUrl = argv.slice(1).includes('--url') || (process.env.FORGE_URL ?? '') !== '';
+    let targetUrl = parsed.url;
+    let evalToken = sandboxToken() || undefined;
+    let agentToken = clientToken() || undefined;
+    let serverToClose: import('node:http').Server | null = null;
+    const prevShop = process.env.FORGE_SHOP_TOKEN;
+    const prevEval = process.env.FORGE_EVALUATOR_TOKEN;
+
+    try {
+      if (!hasExplicitUrl) {
+        process.env.FORGE_SHOP_TOKEN = 'replay-agent-token';
+        process.env.FORGE_EVALUATOR_TOKEN = 'replay-eval-token';
+        evalToken = 'replay-eval-token';
+        agentToken = 'replay-agent-token';
+        const { createApp } = await import('./app.ts');
+        serverToClose = createApp();
+        await new Promise<void>((resolve, reject) => {
+          serverToClose!.once('error', reject);
+          serverToClose!.listen(0, '127.0.0.1', () => resolve());
+        });
+        const addr = serverToClose.address();
+        if (addr === null || typeof addr === 'string') throw new Error('replay server did not bind a TCP port');
+        targetUrl = `http://127.0.0.1:${addr.port}`;
+      }
+      const report = await replayBundle(bundle, { url: targetUrl, evalToken, agentToken });
+      if (parsed.json) printJson(report);
+      else process.stdout.write(formatReplayReport(report));
+      return report.ok ? 0 : 1;
+    } finally {
+      if (serverToClose !== null) {
+        await new Promise<void>((resolve) => serverToClose!.close(() => resolve()));
+      }
+      if (prevShop === undefined) delete process.env.FORGE_SHOP_TOKEN;
+      else process.env.FORGE_SHOP_TOKEN = prevShop;
+      if (prevEval === undefined) delete process.env.FORGE_EVALUATOR_TOKEN;
+      else process.env.FORGE_EVALUATOR_TOKEN = prevEval;
+    }
   }
 
   if (first === 'demo') {
