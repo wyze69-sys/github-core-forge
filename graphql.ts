@@ -536,7 +536,7 @@ const SCHEMA_SCALAR_TYPES = ['ID', 'String', 'Int', 'Boolean'] as const;
 const SCHEMA_ENUM_TYPES: Record<string, string[]> = {
   PullRequestMergeMethod: ['MERGE', 'SQUASH', 'REBASE'],
   MergeableState: ['MERGEABLE', 'CONFLICTING', 'UNKNOWN'],
-  MergeStateStatus: ['DRAFT', 'DIRTY', 'BLOCKED', 'BEHIND', 'CLEAN', 'UNKNOWN'],
+  MergeStateStatus: ['DRAFT', 'DIRTY', 'BLOCKED', 'BEHIND', 'UNSTABLE', 'CLEAN', 'UNKNOWN'],
   IssueState: ['OPEN', 'CLOSED'],
   PullRequestState: ['OPEN', 'CLOSED', 'MERGED'],
   PatchStatus: ['ADDED', 'DELETED', 'MODIFIED'],
@@ -844,6 +844,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         throw new FieldError(`Head branch was modified (expected ${expectedHeadOid}, actual ${result.actualSha})`);
       }
       if (result.status === 'draft') throw new FieldError('Pull Request is still a draft');
+      if (result.status === 'blocked') throw new FieldError(`Pull Request is not mergeable: ${result.reason}`);
       if (result.status !== 'merged') throw new FieldError(`pull request could not be merged: ${result.status}`);
       return new GObj('MergePullRequestPayload', { pullRequest: pullGObj(found.repo, found.pull) });
     }

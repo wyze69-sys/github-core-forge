@@ -3,8 +3,8 @@
 // the request surface.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { PACKAGE_VERSION, Store, checkKeys, isRecord } from './store.ts';
-import { routeRest, sendJson, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, resetRequestSeq, JSON_TYPE } from './rest.ts';
+import { PACKAGE_VERSION, Store, checkKeys, isRecord, type BranchProtectionRec } from './store.ts';
+import { routeRest, sendJson, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, parseBranchProtectionPayload, resetRequestSeq, JSON_TYPE } from './rest.ts';
 import { branchRef, commitTree, emptyTreeSha, setBlobAtPath, tipTree, writeObject } from './git.ts';
 import { routeMcp } from './mcp.ts';
 import { routeGit } from './gitserver.ts';
@@ -14,7 +14,7 @@ import { applySnapshot, exportSnapshot, parseSnapshot } from './snapshot.ts';
 interface SeedFile { path: string; content: string }
 interface SeedBranch { name: string; files: SeedFile[] }
 interface SeedIssue { title: string; body: string }
-interface SeedRepo { name: string; description: string; files: SeedFile[]; branches: SeedBranch[]; issues: SeedIssue[] }
+interface SeedRepo { name: string; description: string; files: SeedFile[]; branches: SeedBranch[]; issues: SeedIssue[]; protections: BranchProtectionRec[] }
 
 function parseSeedFiles(raw: unknown, label: string): SeedFile[] | string {
   if (raw === undefined) return [];
@@ -41,7 +41,7 @@ function parseSeed(raw: Record<string, unknown>): SeedRepo[] | string {
     const item = raw.repos[i];
     const label = `seed.repos[${i}]`;
     if (!isRecord(item)) return `${label} must be an object`;
-    const err = checkKeys(item, ['name', 'description', 'files', 'branches', 'issues'], label);
+    const err = checkKeys(item, ['name', 'description', 'files', 'branches', 'issues', 'protections'], label);
     if (err !== null) return err;
     if (typeof item.name !== 'string' || item.name === '') return `${label}.name must be a non-empty string`;
     if (repos.some((r) => r.name === item.name)) return `duplicate repository name "${item.name}"`;
@@ -77,7 +77,20 @@ function parseSeed(raw: Record<string, unknown>): SeedRepo[] | string {
         issues.push({ title: iss.title, body: iss.body ?? '' });
       }
     }
-    repos.push({ name: item.name, description: item.description ?? '', files, branches, issues });
+    const protections: BranchProtectionRec[] = [];
+    if (item.protections !== undefined) {
+      if (!Array.isArray(item.protections)) return `${label}.protections must be an array`;
+      for (let j = 0; j < item.protections.length; j += 1) {
+        const p = item.protections[j];
+        const pLabel = `${label}.protections[${j}]`;
+        if (!isRecord(p)) return `${pLabel} must be an object`;
+        if (typeof p.branch !== 'string' || p.branch === '') return `${pLabel}.branch must be a non-empty string`;
+        const parsed = parseBranchProtectionPayload(p, p.branch, true);
+        if (typeof parsed === 'string') return `${pLabel}: ${parsed}`;
+        protections.push(parsed);
+      }
+    }
+    repos.push({ name: item.name, description: item.description ?? '', files, branches, issues, protections });
   }
   return repos;
 }
@@ -114,6 +127,9 @@ function applySeed(store: Store, repos: SeedRepo[]): Record<string, unknown> {
       });
       store.recordEvent('issues', 'opened', repo.name, { number, title: iss.title });
       issueNumbers.push(number);
+    }
+    for (const protection of spec.protections) {
+      repo.branchProtections.set(protection.branch, protection);
     }
     const branches = [...repo.refs.keys()]
       .filter((r) => r.startsWith('refs/heads/'))

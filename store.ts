@@ -140,6 +140,21 @@ export interface PullReviewCommentRec {
   seq: number;
 }
 
+export interface BranchProtectionRec {
+  branch: string;
+  requiredStatusChecks: {
+    strict: boolean;
+    contexts: string[];
+  } | null;
+  requiredPullRequestReviews: {
+    requiredApprovingReviewCount: number;
+    dismissStaleReviews: boolean;
+  } | null;
+  enforceAdmins: boolean;
+  allowForcePushes: boolean;
+  allowDeletions: boolean;
+}
+
 export interface RepoRec {
   id: number;
   name: string;
@@ -163,6 +178,7 @@ export interface RepoRec {
   nextReviewId: number;
   reviewComments: Map<number, PullReviewCommentRec>;
   nextReviewCommentId: number;
+  branchProtections: Map<string, BranchProtectionRec>;
 }
 
 /** Fixed base instant for the logical clock: 2026-01-01T00:00:00Z. */
@@ -285,6 +301,7 @@ export class Store {
       nextReviewId: 1,
       reviewComments: new Map(),
       nextReviewCommentId: 1,
+      branchProtections: new Map(),
     };
     this.repoIdSeq += 1;
     this.repos.set(name, repo);

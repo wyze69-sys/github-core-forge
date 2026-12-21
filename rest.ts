@@ -3,7 +3,7 @@
 // X-GitHub-Request-Id header; errors are JSON with a string message, never HTML.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { CHECK_CONCLUSIONS, CHECK_STATUSES, Store, nodeId, type CheckConclusion, type CheckRunRec, type CheckStatus, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState } from './store.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, Store, checkKeys, isRecord, nodeId, type BranchProtectionRec, type CheckConclusion, type CheckRunRec, type CheckStatus, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState } from './store.ts';
 import {
   blobAtPath, branchRef, buildTreeFromFiles, commitTree, commitsExclusive, emptyTreeSha, ident,
   isAncestor, listFiles, mergeBase, parseCommit, parseTree, readObject, reachableCommits,
@@ -352,24 +352,85 @@ async function routeRepoSub(
     }
     const existed = repo.refs.has(ref);
     const before = repo.refs.get(ref) ?? '0'.repeat(40);
+    if (existed && ref.startsWith('refs/heads/')) {
+      const targetBranch = ref.slice('refs/heads/'.length);
+      const blocked = isDirectWriteBlocked(repo, targetBranch);
+      if (blocked !== null) {
+        sendJson(res, 403, {
+          message: `Protected branch update failed for ${ref}: ${blocked}`,
+          documentation_url: 'https://docs.github.com/rest',
+        });
+        return true;
+      }
+      const protection = repo.branchProtections.get(targetBranch);
+      if (protection !== undefined && !isAncestor(repo, before, sha) && !protection.allowForcePushes) {
+        validationFailed(res, 'Reference', 'sha', 'invalid', 'Force push is not allowed on protected branch');
+        return true;
+      }
+    }
     repo.refs.set(ref, sha);
     if (!existed && ref.startsWith('refs/heads/')) {
       store.recordEvent('create', 'branch', repo.name, { ref: ref.slice('refs/heads/'.length), sha });
     }
     store.recordEvent('push', 'pushed', repo.name, { ref, before, after: sha });
+    if (ref.startsWith('refs/heads/')) {
+      dismissStaleReviewsForBranch(store, repo, ref.slice('refs/heads/'.length), sha);
+    }
     sendJson(res, 201, { ref, node_id: nodeId('Ref', repo.id), url: `${origin}/api/v3/repos/${store.login()}/${repo.name}/git/refs/${ref}`, object: { sha, type: 'commit' } });
     return true;
+  }
+
+  // /branches/{branch}/protection — GET, PUT, DELETE branch protection rules.
+  if (sub === 'branches' && parts.length >= 6 && parts[parts.length - 1] === 'protection') {
+    const branch = parts.slice(4, -1).map((p) => decodeURIComponent(p)).join('/');
+    if (!repo.refs.has(branchRef(branch))) {
+      sendJson(res, 404, { message: 'Branch not found', documentation_url: 'https://docs.github.com/rest' });
+      return true;
+    }
+    if (method === 'GET') {
+      const protection = repo.branchProtections.get(branch);
+      if (protection === undefined) {
+        sendJson(res, 404, { message: 'Branch not protected', documentation_url: 'https://docs.github.com/rest' });
+        return true;
+      }
+      sendJson(res, 200, branchProtectionJson(store, repo, protection, origin));
+      return true;
+    }
+    if (method === 'PUT') {
+      const body = await jsonBody(req, res);
+      if (body === undefined) return true;
+      const parsed = parseBranchProtectionPayload(body, branch, false);
+      if (typeof parsed === 'string') {
+        validationFailed(res, 'BranchProtection', 'protection', 'invalid', parsed);
+        return true;
+      }
+      repo.branchProtections.set(branch, parsed);
+      sendJson(res, 200, branchProtectionJson(store, repo, parsed, origin));
+      return true;
+    }
+    if (method === 'DELETE') {
+      if (!repo.branchProtections.delete(branch)) {
+        sendJson(res, 404, { message: 'Branch not protected', documentation_url: 'https://docs.github.com/rest' });
+        return true;
+      }
+      sendEmpty(res, 204);
+      return true;
+    }
+    return false;
   }
 
   // GET /branches — every head ref as a branch object.
   if (sub === 'branches' && parts.length === 4 && method === 'GET') {
     const branches = [...repo.refs.entries()]
       .filter(([ref]) => ref.startsWith('refs/heads/'))
-      .map(([ref, sha]) => ({
-        name: ref.slice('refs/heads/'.length),
-        commit: { sha, url: `${origin}/api/v3/repos/${store.login()}/${repo.name}/commits/${sha}` },
-        protected: false,
-      }))
+      .map(([ref, sha]) => {
+        const branchName = ref.slice('refs/heads/'.length);
+        return {
+          name: branchName,
+          commit: { sha, url: `${origin}/api/v3/repos/${store.login()}/${repo.name}/commits/${sha}` },
+          protected: repo.branchProtections.has(branchName),
+        };
+      })
       .sort((a, b) => (a.name < b.name ? -1 : 1));
     sendJson(res, 200, branches);
     return true;
@@ -750,6 +811,14 @@ async function routeContents(
     const body = await jsonBody(req, res);
     if (body === undefined) return true;
     const branch = typeof body.branch === 'string' && body.branch !== '' ? body.branch : repo.defaultBranch;
+    const blocked = isDirectWriteBlocked(repo, branch);
+    if (blocked !== null) {
+      sendJson(res, 403, {
+        message: `Protected branch update failed for refs/heads/${branch}: ${blocked}`,
+        documentation_url: 'https://docs.github.com/rest',
+      });
+      return true;
+    }
     const message = typeof body.message === 'string' ? body.message : `Update ${filePath}`;
     const contentB64 = typeof body.content === 'string' ? body.content : '';
     const givenSha = typeof body.sha === 'string' ? body.sha : null;
@@ -769,6 +838,7 @@ async function routeContents(
       before: parentSha ?? '0'.repeat(40),
       after: commitSha,
     });
+    dismissStaleReviewsForBranch(store, repo, branch, commitSha);
     const stamp = store.peekIso();
     sendJson(res, existing !== null ? 200 : 201, {
       content: {
@@ -807,6 +877,14 @@ async function routeContents(
     const body = await jsonBody(req, res);
     if (body === undefined) return true;
     const branch = typeof body.branch === 'string' && body.branch !== '' ? body.branch : repo.defaultBranch;
+    const blocked = isDirectWriteBlocked(repo, branch);
+    if (blocked !== null) {
+      sendJson(res, 403, {
+        message: `Protected branch update failed for refs/heads/${branch}: ${blocked}`,
+        documentation_url: 'https://docs.github.com/rest',
+      });
+      return true;
+    }
     const message = typeof body.message === 'string' ? body.message : `Delete ${filePath}`;
     const parentSha = resolveCommit(repo, branchRef(branch));
     const treeSha = tipTree(repo, branchRef(branch));
@@ -830,6 +908,7 @@ async function routeContents(
       before: parentSha ?? '0'.repeat(40),
       after: commitSha,
     });
+    dismissStaleReviewsForBranch(store, repo, branch, commitSha);
     const stamp = store.peekIso();
     sendJson(res, 200, {
       content: null,
@@ -956,12 +1035,209 @@ export function computePullFileDiffs(repo: RepoRec, pull: PullShape): PullFileDi
   return files;
 }
 
-export type MergeableStateValue = 'draft' | 'dirty' | 'blocked' | 'behind' | 'clean' | 'unknown';
+export function parseBranchProtectionPayload(
+  raw: Record<string, unknown>,
+  branch: string,
+  allowBranchKey = false,
+): BranchProtectionRec | string {
+  const allowed = [
+    'required_status_checks',
+    'required_pull_request_reviews',
+    'enforce_admins',
+    'allow_force_pushes',
+    'allow_deletions',
+    'restrictions',
+    ...(allowBranchKey ? ['branch'] : []),
+  ];
+  const rootErr = checkKeys(raw, allowed, 'branch protection');
+  if (rootErr !== null) return rootErr;
+  if (raw.restrictions !== undefined && raw.restrictions !== null) {
+    return 'restrictions are not supported in single-tenant mode';
+  }
 
-/** Compute mergeability and GitHub mergeable_state with precedence draft > dirty > blocked > behind > clean. */
+  let requiredStatusChecks: BranchProtectionRec['requiredStatusChecks'] = null;
+  if (raw.required_status_checks !== undefined && raw.required_status_checks !== null) {
+    if (!isRecord(raw.required_status_checks)) return 'required_status_checks must be an object or null';
+    const scErr = checkKeys(raw.required_status_checks, ['strict', 'contexts'], 'required_status_checks');
+    if (scErr !== null) return scErr;
+    const strict = raw.required_status_checks.strict ?? false;
+    if (typeof strict !== 'boolean') return 'required_status_checks.strict must be a boolean';
+    const rawContexts = raw.required_status_checks.contexts ?? [];
+    if (!Array.isArray(rawContexts) || !rawContexts.every((c) => typeof c === 'string' && c !== '')) {
+      return 'required_status_checks.contexts must be an array of non-empty strings';
+    }
+    const contexts = [...new Set(rawContexts as string[])];
+    requiredStatusChecks = { strict, contexts };
+  }
+
+  let requiredPullRequestReviews: BranchProtectionRec['requiredPullRequestReviews'] = null;
+  if (raw.required_pull_request_reviews !== undefined && raw.required_pull_request_reviews !== null) {
+    if (!isRecord(raw.required_pull_request_reviews)) return 'required_pull_request_reviews must be an object or null';
+    const prErr = checkKeys(raw.required_pull_request_reviews, ['required_approving_review_count', 'dismiss_stale_reviews'], 'required_pull_request_reviews');
+    if (prErr !== null) return prErr;
+    const count = raw.required_pull_request_reviews.required_approving_review_count ?? 1;
+    if (typeof count !== 'number' || !Number.isInteger(count) || count < 0 || count > 6) {
+      return 'required_pull_request_reviews.required_approving_review_count must be an integer between 0 and 6';
+    }
+    const dismissStaleReviews = raw.required_pull_request_reviews.dismiss_stale_reviews ?? false;
+    if (typeof dismissStaleReviews !== 'boolean') {
+      return 'required_pull_request_reviews.dismiss_stale_reviews must be a boolean';
+    }
+    requiredPullRequestReviews = { requiredApprovingReviewCount: count, dismissStaleReviews };
+  }
+
+  let enforceAdmins = false;
+  if (raw.enforce_admins !== undefined && raw.enforce_admins !== null) {
+    if (typeof raw.enforce_admins !== 'boolean') return 'enforce_admins must be a boolean';
+    enforceAdmins = raw.enforce_admins;
+  }
+
+  const parseToggle = (val: unknown, field: string): boolean | string => {
+    if (val === undefined || val === null) return false;
+    if (typeof val === 'boolean') return val;
+    if (isRecord(val)) {
+      const tErr = checkKeys(val, ['enabled'], field);
+      if (tErr !== null) return tErr;
+      if (typeof val.enabled !== 'boolean') return `${field}.enabled must be a boolean`;
+      return val.enabled;
+    }
+    return `${field} must be a boolean or { enabled: boolean }`;
+  };
+
+  const allowForcePushes = parseToggle(raw.allow_force_pushes, 'allow_force_pushes');
+  if (typeof allowForcePushes === 'string') return allowForcePushes;
+  const allowDeletions = parseToggle(raw.allow_deletions, 'allow_deletions');
+  if (typeof allowDeletions === 'string') return allowDeletions;
+
+  return {
+    branch,
+    requiredStatusChecks,
+    requiredPullRequestReviews,
+    enforceAdmins,
+    allowForcePushes,
+    allowDeletions,
+  };
+}
+
+function branchProtectionJson(store: Store, repo: RepoRec, protection: BranchProtectionRec, origin: string): Record<string, unknown> {
+  const url = `${origin}/api/v3/repos/${store.login()}/${repo.name}/branches/${encodeURIComponent(protection.branch)}/protection`;
+  return {
+    url,
+    required_status_checks: protection.requiredStatusChecks === null ? null : {
+      url: `${url}/required_status_checks`,
+      strict: protection.requiredStatusChecks.strict,
+      contexts: [...protection.requiredStatusChecks.contexts],
+    },
+    required_pull_request_reviews: protection.requiredPullRequestReviews === null ? null : {
+      url: `${url}/required_pull_request_reviews`,
+      required_approving_review_count: protection.requiredPullRequestReviews.requiredApprovingReviewCount,
+      dismiss_stale_reviews: protection.requiredPullRequestReviews.dismissStaleReviews,
+    },
+    enforce_admins: { url: `${url}/enforce_admins`, enabled: protection.enforceAdmins },
+    allow_force_pushes: { enabled: protection.allowForcePushes },
+    allow_deletions: { enabled: protection.allowDeletions },
+    restrictions: null,
+  };
+}
+
+export function isDirectWriteBlocked(repo: RepoRec, branch: string): string | null {
+  const protection = repo.branchProtections.get(branch);
+  if (protection !== undefined && protection.requiredPullRequestReviews !== null) {
+    return 'Changes must be made through a pull request.';
+  }
+  return null;
+}
+
+export function dismissStaleReviewsForBranch(store: Store, repo: RepoRec, branch: string, newSha: string): void {
+  for (const pull of repo.pulls.values()) {
+    if (pull.state !== 'open' || pull.headRef !== branch) continue;
+    const protection = repo.branchProtections.get(pull.baseRef);
+    if (protection?.requiredPullRequestReviews?.dismissStaleReviews !== true) continue;
+    let dismissedAny = false;
+    for (const review of repo.reviews.values()) {
+      if (review.pullNumber !== pull.number) continue;
+      if (review.state === 'APPROVED' && review.commitId !== newSha) {
+        review.state = 'DISMISSED';
+        review.dismissalMessage = 'Stale review dismissed by new push';
+        dismissedAny = true;
+        store.recordEvent('pull_request_review', 'dismissed', repo.name, {
+          id: review.id,
+          pull_number: pull.number,
+          message: review.dismissalMessage,
+          stale: true,
+        });
+      }
+    }
+    if (dismissedAny) {
+      const tick = store.nextTick();
+      pull.updatedSeq = tick;
+      const shadow = repo.issues.get(pull.number);
+      if (shadow !== undefined) shadow.updatedSeq = tick;
+    }
+  }
+}
+
+function evaluatePullProtection(
+  repo: RepoRec,
+  pull: { number: number; baseRef: string },
+  headTip: string,
+  baseTip: string,
+): { stateBlocked: boolean; mergeBlockedReason: string | null; hasUnstableCheck: boolean; isBehind: boolean } {
+  const isBehind = !isAncestor(repo, baseTip, headTip);
+  const runs = [...repo.checkRuns.values()].filter((c) => c.headSha === headTip);
+  const protection = repo.branchProtections.get(pull.baseRef);
+
+  if (protection === undefined) {
+    return {
+      stateBlocked: runs.length > 0 && combinedStatusState(runs) !== 'success',
+      mergeBlockedReason: null,
+      hasUnstableCheck: false,
+      isBehind,
+    };
+  }
+
+  const requiredContexts = new Set(protection.requiredStatusChecks?.contexts ?? []);
+  const unmetChecks: string[] = [];
+  for (const ctx of requiredContexts) {
+    const run = runs.find((c) => c.name === ctx);
+    const ok = run !== undefined
+      && run.status === 'completed'
+      && (run.conclusion === 'success' || run.conclusion === 'neutral' || run.conclusion === 'skipped');
+    if (!ok) unmetChecks.push(ctx);
+  }
+  const missingCheckReason = unmetChecks.length > 0 ? `Required status checks not passed: ${unmetChecks.join(', ')}` : null;
+
+  let reviewReason: string | null = null;
+  if (protection.requiredPullRequestReviews !== null) {
+    const { approvalsCount, changesRequestedCount } = evaluatePullReviews(repo, pull);
+    if (changesRequestedCount > 0) {
+      reviewReason = 'Changes have been requested in a review';
+    } else if (approvalsCount < protection.requiredPullRequestReviews.requiredApprovingReviewCount) {
+      reviewReason = `At least ${protection.requiredPullRequestReviews.requiredApprovingReviewCount} approving review(s) required`;
+    }
+  }
+
+  const strictReason = protection.requiredStatusChecks?.strict === true && isBehind
+    ? 'Head branch is not up to date with base branch'
+    : null;
+
+  const hasUnstableCheck = runs.some(
+    (c) => !requiredContexts.has(c.name)
+      && c.status === 'completed'
+      && (c.conclusion === 'failure' || c.conclusion === 'cancelled'),
+  );
+
+  const stateBlocked = missingCheckReason !== null || reviewReason !== null;
+  const mergeBlockedReason = missingCheckReason ?? reviewReason ?? strictReason;
+  return { stateBlocked, mergeBlockedReason, hasUnstableCheck, isBehind };
+}
+
+export type MergeableStateValue = 'draft' | 'dirty' | 'blocked' | 'behind' | 'unstable' | 'clean' | 'unknown';
+
+/** Compute mergeability and GitHub mergeable_state with precedence draft > dirty > blocked > behind > unstable > clean. */
 export function pullMergeableState(
   repo: RepoRec,
-  pull: { state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string },
+  pull: { number: number; state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string },
 ): { mergeable: boolean | null; state: MergeableStateValue } {
   if (pull.state !== 'open') return { mergeable: null, state: 'unknown' };
   const headTip = repo.refs.get(branchRef(pull.headRef));
@@ -972,24 +1248,17 @@ export function pullMergeableState(
   const headFiles = listFiles(repo, tipTree(repo, headTip) ?? '');
   const targetFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
   const mergeable = threeWayMerge(baseFiles, headFiles, targetFiles).conflicts.length === 0;
-  if (pull.draft === true) {
-    return { mergeable, state: 'draft' };
-  }
-  if (!mergeable) {
-    return { mergeable: false, state: 'dirty' };
-  }
-  const runs = [...repo.checkRuns.values()].filter((c) => c.headSha === headTip);
-  if (runs.length > 0 && combinedStatusState(runs) !== 'success') {
-    return { mergeable: true, state: 'blocked' };
-  }
-  if (!isAncestor(repo, baseTip, headTip)) {
-    return { mergeable: true, state: 'behind' };
-  }
+  if (pull.draft === true) return { mergeable, state: 'draft' };
+  if (!mergeable) return { mergeable: false, state: 'dirty' };
+  const evalResult = evaluatePullProtection(repo, pull, headTip, baseTip);
+  if (evalResult.stateBlocked) return { mergeable: true, state: 'blocked' };
+  if (evalResult.isBehind) return { mergeable: true, state: 'behind' };
+  if (evalResult.hasUnstableCheck) return { mergeable: true, state: 'unstable' };
   return { mergeable: true, state: 'clean' };
 }
 
 /** True/false mergeability via three-way merge; null when closed or refs are missing. */
-export function pullMergeable(repo: RepoRec, pull: { state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string }): boolean | null {
+export function pullMergeable(repo: RepoRec, pull: { number: number; state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string }): boolean | null {
   return pullMergeableState(repo, pull).mergeable;
 }
 
@@ -1328,6 +1597,10 @@ async function routePulls(
       sendJson(res, 405, { message: 'Pull Request is still a draft', documentation_url: 'https://docs.github.com/rest' });
       return true;
     }
+    if (outcome.status === 'blocked') {
+      sendJson(res, 405, { message: `Pull Request is not mergeable: ${outcome.reason}`, documentation_url: 'https://docs.github.com/rest' });
+      return true;
+    }
     sendJson(res, 405, { message: 'Pull Request is not mergeable: merge conflict', documentation_url: 'https://docs.github.com/rest' });
     return true;
   }
@@ -1350,6 +1623,7 @@ type MergeOutcome =
   | { status: 'not-open' }
   | { status: 'head-mismatch'; actualSha: string }
   | { status: 'draft' }
+  | { status: 'blocked'; reason: string }
   | { status: 'conflict' };
 
 /** Toggle a pull request between draft and ready for review; shared by GraphQL and MCP. */
@@ -1443,12 +1717,13 @@ export function evaluatePullReviews(
 
 export function pullReviewDecision(
   repo: RepoRec,
-  pull: { number: number },
-  requiredApprovingCount = 0,
+  pull: { number: number; baseRef: string },
+  requiredApprovingCount?: number,
 ): 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null {
+  const required = requiredApprovingCount ?? (repo.branchProtections.get(pull.baseRef)?.requiredPullRequestReviews?.requiredApprovingReviewCount ?? 0);
   const { approvalsCount, changesRequestedCount } = evaluatePullReviews(repo, pull);
   if (changesRequestedCount > 0) return 'CHANGES_REQUESTED';
-  if (requiredApprovingCount > 0 && approvalsCount < requiredApprovingCount) return 'REVIEW_REQUIRED';
+  if (required > 0 && approvalsCount < required) return 'REVIEW_REQUIRED';
   if (approvalsCount > 0) return 'APPROVED';
   return null;
 }
@@ -1818,6 +2093,7 @@ export function performPullMerge(
   if (pull.draft === true) return { status: 'draft' };
   if (headTip === undefined || baseTip === undefined) return { status: 'conflict' };
 
+  const protectionCheck = evaluatePullProtection(repo, pull, headTip, baseTip);
   let mergeSha: string;
   if (method === 'squash') {
     const base = mergeBase(repo, baseTip, headTip);
@@ -1826,6 +2102,7 @@ export function performPullMerge(
     const targetFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
     const merged = threeWayMerge(baseFiles, headFiles, targetFiles);
     if (merged.conflicts.length > 0) return { status: 'conflict' };
+    if (protectionCheck.mergeBlockedReason !== null) return { status: 'blocked', reason: protectionCheck.mergeBlockedReason };
     const mergedTree = buildTreeFromFiles(repo, merged.files);
     const title = opts.commitTitle !== undefined && opts.commitTitle !== '' ? opts.commitTitle : `${pull.title} (#${pull.number})`;
     const detail = opts.commitMessage !== undefined ? opts.commitMessage : pull.body;
@@ -1838,6 +2115,7 @@ export function performPullMerge(
     const targetFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
     const merged = threeWayMerge(baseFiles, headFiles, targetFiles);
     if (merged.conflicts.length > 0) return { status: 'conflict' };
+    if (protectionCheck.mergeBlockedReason !== null) return { status: 'blocked', reason: protectionCheck.mergeBlockedReason };
     const mergedTree = buildTreeFromFiles(repo, merged.files);
     const title = opts.commitTitle !== undefined && opts.commitTitle !== ''
       ? opts.commitTitle
@@ -1848,11 +2126,13 @@ export function performPullMerge(
     mergeSha = commitTree(repo, pull.baseRef, mergedTree, message, forgeAuthor(store), extraParents);
   } else {
     if (isAncestor(repo, baseTip, headTip)) {
+      if (protectionCheck.mergeBlockedReason !== null) return { status: 'blocked', reason: protectionCheck.mergeBlockedReason };
       repo.refs.set(branchRef(pull.baseRef), headTip);
       mergeSha = headTip;
     } else {
       const commits = commitsExclusive(repo, headTip, baseTip);
       if (commits.length === 0) {
+        if (protectionCheck.mergeBlockedReason !== null) return { status: 'blocked', reason: protectionCheck.mergeBlockedReason };
         mergeSha = baseTip;
       } else {
         // Pure pre-flight replay: verify every commit applies cleanly before mutating store or clock.
@@ -1871,6 +2151,7 @@ export function performPullMerge(
           replayed.push({ files: step.files, orig });
           currentFiles = step.files;
         }
+        if (protectionCheck.mergeBlockedReason !== null) return { status: 'blocked', reason: protectionCheck.mergeBlockedReason };
         let currentTip = baseTip;
         for (const { files, orig } of replayed) {
           const treeSha = buildTreeFromFiles(repo, files);

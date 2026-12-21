@@ -2,7 +2,7 @@
 // strictly validated restoration. Maps are always emitted in sorted key order
 // so export -> reset -> import -> export is byte-identical.
 
-import { CHECK_CONCLUSIONS, CHECK_STATUSES, checkKeys, isRecord, type CheckConclusion, type CheckRunRec, type CheckStatus, type EventType, type ForgeEvent, type GitObject, type IssueCommentRec, type IssueRec, type LabelRec, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState, type Store } from './store.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, checkKeys, isRecord, type BranchProtectionRec, type CheckConclusion, type CheckRunRec, type CheckStatus, type EventType, type ForgeEvent, type GitObject, type IssueCommentRec, type IssueRec, type LabelRec, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState, type Store } from './store.ts';
 
 const OBJECT_TYPES = new Set<string>(['blob', 'tree', 'commit', 'tag']);
 const ISSUE_STATES = new Set<string>(['open', 'closed']);
@@ -129,6 +129,22 @@ export function exportSnapshot(store: Store): Record<string, unknown> {
         createdAt: rc.createdAt,
         seq: rc.seq,
       })),
+    branchProtections: [...repo.branchProtections.values()]
+      .sort((a, b) => cmpStr(a.branch, b.branch))
+      .map((bp) => ({
+        branch: bp.branch,
+        requiredStatusChecks: bp.requiredStatusChecks === null ? null : {
+          strict: bp.requiredStatusChecks.strict,
+          contexts: [...bp.requiredStatusChecks.contexts],
+        },
+        requiredPullRequestReviews: bp.requiredPullRequestReviews === null ? null : {
+          requiredApprovingReviewCount: bp.requiredPullRequestReviews.requiredApprovingReviewCount,
+          dismissStaleReviews: bp.requiredPullRequestReviews.dismissStaleReviews,
+        },
+        enforceAdmins: bp.enforceAdmins,
+        allowForcePushes: bp.allowForcePushes,
+        allowDeletions: bp.allowDeletions,
+      })),
   }));
 
   return {
@@ -179,7 +195,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
     const rErr = checkKeys(r, [
       'id', 'name', 'description', 'isPrivate', 'defaultBranch', 'seq', 'nextNumber', 'nextCheckRunId',
       'nextReviewId', 'nextReviewCommentId',
-      'objects', 'refs', 'labels', 'issues', 'pulls', 'checkRuns', 'reviews', 'reviewComments',
+      'objects', 'refs', 'labels', 'issues', 'pulls', 'checkRuns', 'reviews', 'reviewComments', 'branchProtections',
     ], label);
     if (rErr !== null) return rErr;
 
@@ -428,6 +444,57 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
       }
     }
 
+    const branchProtections = new Map<string, BranchProtectionRec>();
+    if (r.branchProtections !== undefined) {
+      if (!Array.isArray(r.branchProtections)) return `${label}.branchProtections must be an array`;
+      for (let j = 0; j < r.branchProtections.length; j += 1) {
+        const bp = r.branchProtections[j];
+        const bpLabel = `${label}.branchProtections[${j}]`;
+        if (!isRecord(bp)) return `${bpLabel} must be an object`;
+        const bpErr = checkKeys(bp, ['branch', 'requiredStatusChecks', 'requiredPullRequestReviews', 'enforceAdmins', 'allowForcePushes', 'allowDeletions'], bpLabel);
+        if (bpErr !== null) return bpErr;
+        if (typeof bp.branch !== 'string' || bp.branch === '') return `${bpLabel}.branch must be a non-empty string`;
+        let requiredStatusChecks: BranchProtectionRec['requiredStatusChecks'] = null;
+        if (bp.requiredStatusChecks !== null) {
+          if (!isRecord(bp.requiredStatusChecks)) return `${bpLabel}.requiredStatusChecks must be an object or null`;
+          const scErr = checkKeys(bp.requiredStatusChecks, ['strict', 'contexts'], `${bpLabel}.requiredStatusChecks`);
+          if (scErr !== null) return scErr;
+          if (typeof bp.requiredStatusChecks.strict !== 'boolean') return `${bpLabel}.requiredStatusChecks.strict must be a boolean`;
+          if (!Array.isArray(bp.requiredStatusChecks.contexts) || !bp.requiredStatusChecks.contexts.every((c) => typeof c === 'string' && c !== '')) {
+            return `${bpLabel}.requiredStatusChecks.contexts must be a non-empty string array`;
+          }
+          requiredStatusChecks = { strict: bp.requiredStatusChecks.strict, contexts: [...bp.requiredStatusChecks.contexts] };
+        }
+        let requiredPullRequestReviews: BranchProtectionRec['requiredPullRequestReviews'] = null;
+        if (bp.requiredPullRequestReviews !== null) {
+          if (!isRecord(bp.requiredPullRequestReviews)) return `${bpLabel}.requiredPullRequestReviews must be an object or null`;
+          const prErr = checkKeys(bp.requiredPullRequestReviews, ['requiredApprovingReviewCount', 'dismissStaleReviews'], `${bpLabel}.requiredPullRequestReviews`);
+          if (prErr !== null) return prErr;
+          if (!isNonNegInt(bp.requiredPullRequestReviews.requiredApprovingReviewCount) || bp.requiredPullRequestReviews.requiredApprovingReviewCount > 6) {
+            return `${bpLabel}.requiredPullRequestReviews.requiredApprovingReviewCount must be an integer 0..6`;
+          }
+          if (typeof bp.requiredPullRequestReviews.dismissStaleReviews !== 'boolean') {
+            return `${bpLabel}.requiredPullRequestReviews.dismissStaleReviews must be a boolean`;
+          }
+          requiredPullRequestReviews = {
+            requiredApprovingReviewCount: bp.requiredPullRequestReviews.requiredApprovingReviewCount,
+            dismissStaleReviews: bp.requiredPullRequestReviews.dismissStaleReviews,
+          };
+        }
+        if (typeof bp.enforceAdmins !== 'boolean') return `${bpLabel}.enforceAdmins must be a boolean`;
+        if (typeof bp.allowForcePushes !== 'boolean') return `${bpLabel}.allowForcePushes must be a boolean`;
+        if (typeof bp.allowDeletions !== 'boolean') return `${bpLabel}.allowDeletions must be a boolean`;
+        branchProtections.set(bp.branch, {
+          branch: bp.branch,
+          requiredStatusChecks,
+          requiredPullRequestReviews,
+          enforceAdmins: bp.enforceAdmins,
+          allowForcePushes: bp.allowForcePushes,
+          allowDeletions: bp.allowDeletions,
+        });
+      }
+    }
+
     repos.push({
       id: r.id,
       name: r.name,
@@ -447,6 +514,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
       nextReviewId,
       reviewComments,
       nextReviewCommentId,
+      branchProtections,
     });
   }
 

@@ -10,7 +10,7 @@ import {
   PKT_DELIM, PKT_FLUSH, ZERO_OID, collectClosure, parsePacketStream, parsePackets,
   pktLine, readPack, writePack,
 } from './pack.ts';
-import { readBody } from './rest.ts';
+import { dismissStaleReviewsForBranch, readBody } from './rest.ts';
 
 const AGENT = 'forge/1.0.0';
 
@@ -338,7 +338,14 @@ async function receivePack(store: Store, req: IncomingMessage, res: ServerRespon
       report.push(`ng ${command.ref} reference mismatch`);
       continue;
     }
+    const isBranch = command.ref.startsWith('refs/heads/');
+    const branchName = isBranch ? command.ref.slice('refs/heads/'.length) : '';
+    const protection = isBranch ? repo.branchProtections.get(branchName) : undefined;
     if (command.newOid === ZERO_OID) {
+      if (protection !== undefined && !protection.allowDeletions) {
+        report.push(`ng ${command.ref} protected branch hook declined: branch deletion is not allowed`);
+        continue;
+      }
       repo.refs.delete(command.ref);
       report.push(`ok ${command.ref}`);
       continue;
@@ -350,15 +357,34 @@ async function receivePack(store: Store, req: IncomingMessage, res: ServerRespon
     }
     if (current !== ZERO_OID) {
       const newCommit = resolveCommit(repo, command.newOid);
-      if (newCommit === null || !isAncestor(repo, current, newCommit)) {
+      if (newCommit === null) {
         report.push(`ng ${command.ref} non-fast-forward`);
+        continue;
+      }
+      const isFf = isAncestor(repo, current, newCommit);
+      if (!isFf) {
+        if (protection !== undefined) {
+          if (!protection.allowForcePushes) {
+            report.push(`ng ${command.ref} protected branch hook declined: force push is not allowed`);
+            continue;
+          }
+          if (protection.requiredPullRequestReviews !== null) {
+            report.push(`ng ${command.ref} protected branch hook declined: changes must be made through a pull request`);
+            continue;
+          }
+        } else {
+          report.push(`ng ${command.ref} non-fast-forward`);
+          continue;
+        }
+      } else if (protection !== undefined && protection.requiredPullRequestReviews !== null) {
+        report.push(`ng ${command.ref} protected branch hook declined: changes must be made through a pull request`);
         continue;
       }
     }
     repo.refs.set(command.ref, command.newOid);
-    if (current === ZERO_OID && command.ref.startsWith('refs/heads/')) {
+    if (current === ZERO_OID && isBranch) {
       store.recordEvent('create', 'branch', repo.name, {
-        ref: command.ref.slice('refs/heads/'.length),
+        ref: branchName,
         sha: command.newOid,
       });
     }
@@ -367,6 +393,9 @@ async function receivePack(store: Store, req: IncomingMessage, res: ServerRespon
       before: current,
       after: command.newOid,
     });
+    if (isBranch) {
+      dismissStaleReviewsForBranch(store, repo, branchName, command.newOid);
+    }
     report.push(`ok ${command.ref}`);
   }
 

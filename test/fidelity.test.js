@@ -1354,6 +1354,273 @@ describe('fidelity fixes and sweep', () => {
     assert.equal(await (await fetch(`${url}/__sandbox/snapshot`)).text(), snap1);
     assert.equal((await (await fetch(`${base}/pulls/${pr.number}/comments`)).json()).length, 2);
   });
+
+  it('enforces branch protection across real git, REST, MCP, mergeable_state, stale reviews, seed, and snapshots', async () => {
+    const url = server.baseUrl;
+    await fetch(`${url}/__sandbox/reset`, { method: 'POST' });
+    await fetch(`${url}/api/v3/user/repos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'protect-demo' }),
+    });
+    const base = `${url}/api/v3/repos/viewer/protect-demo`;
+    const repoUrl = `${url}/viewer/protect-demo.git`;
+
+    const init = await putFile(base, 'README.md', 'v0\n', 'init');
+    await createBranch(base, 'feat', init.commit.sha);
+    let headTip = (await putFile(base, 'feat.txt', 'f1\n', 'feat commit', 'feat')).commit.sha;
+
+    const pr = await (await fetch(`${base}/pulls`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Protected PR', head: 'feat', base: 'main' }),
+    })).json();
+
+    // Unprotected: GET protection -> 404, GET branches -> protected: false.
+    assert.equal((await fetch(`${base}/branches/main/protection`)).status, 404);
+    assert.equal((await (await fetch(`${base}/branches`)).json()).find((b) => b.name === 'main').protected, false);
+
+    // Unknown field and non-null restrictions -> 422.
+    assert.equal((await fetch(`${base}/branches/main/protection`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ unknown_rule: true }),
+    })).status, 422);
+    assert.equal((await fetch(`${base}/branches/main/protection`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ restrictions: { users: ['alice'] } }),
+    })).status, 422);
+
+    // Protect main: strict required check 'ci', 1 approving review, dismiss stale reviews, no force push / delete.
+    const putProt = await fetch(`${base}/branches/main/protection`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        required_status_checks: { strict: true, contexts: ['ci'] },
+        required_pull_request_reviews: { required_approving_review_count: 1, dismiss_stale_reviews: true },
+        enforce_admins: true,
+        allow_force_pushes: false,
+        allow_deletions: false,
+      }),
+    });
+    assert.equal(putProt.status, 200);
+    const protBody = await putProt.json();
+    assert.deepEqual(protBody.required_status_checks.contexts, ['ci']);
+    assert.equal(protBody.required_status_checks.strict, true);
+    assert.equal(protBody.required_pull_request_reviews.required_approving_review_count, 1);
+    assert.equal(protBody.required_pull_request_reviews.dismiss_stale_reviews, true);
+    assert.equal(protBody.enforce_admins.enabled, true);
+    assert.equal(protBody.allow_force_pushes.enabled, false);
+    assert.equal(protBody.allow_deletions.enabled, false);
+    assert.equal((await (await fetch(`${base}/branches`)).json()).find((b) => b.name === 'main').protected, true);
+
+    // Snapshot round-trip preserves branch protections byte-identically.
+    const snap1 = await (await fetch(`${url}/__sandbox/snapshot`)).text();
+    await fetch(`${url}/__sandbox/reset`, { method: 'POST' });
+    assert.equal((await fetch(`${url}/__sandbox/snapshot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: snap1,
+    })).status, 200);
+    assert.equal(await (await fetch(`${url}/__sandbox/snapshot`)).text(), snap1);
+
+    // Direct REST contents PUT/DELETE and MCP commit_file blocked with 403 / isError.
+    const blockedPut = await fetch(`${base}/contents/direct.txt`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ branch: 'main', message: 'direct', content: Buffer.from('no\n').toString('base64') }),
+    });
+    assert.equal(blockedPut.status, 403);
+    const blockedDel = await fetch(`${base}/contents/README.md`, {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ branch: 'main', message: 'del', sha: init.content.sha }),
+    });
+    assert.equal(blockedDel.status, 403);
+    const blockedMcp = await mcpCall(url, 'commit_file', {
+      repo: 'viewer/protect-demo',
+      path: 'mcp.txt',
+      content: 'no\n',
+      message: 'mcp direct',
+      branch: 'main',
+    });
+    assert.equal(blockedMcp.isError, true);
+
+    // Real git client enforcement: direct push, force push, and delete rejected on protected main.
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-prot-'));
+    try {
+      git(['-c', 'core.autocrlf=false', 'clone', repoUrl, 'w'], tmp);
+      const w = path.join(tmp, 'w');
+      git(['config', 'user.email', 'test@example.com'], w);
+      git(['config', 'user.name', 'Test'], w);
+
+      fs.writeFileSync(path.join(w, 'direct.txt'), 'nope\n');
+      git(['add', 'direct.txt'], w);
+      git(['commit', '-m', 'direct push'], w);
+      const pushDirect = spawnSync('git', ['push', 'origin', 'HEAD:main'], { cwd: w, encoding: 'utf8' });
+      assert.notEqual(pushDirect.status, 0);
+      assert.match(pushDirect.stderr + pushDirect.stdout, /pull request/i);
+
+      const pushDel = spawnSync('git', ['push', '--delete', 'origin', 'main'], { cwd: w, encoding: 'utf8' });
+      assert.notEqual(pushDel.status, 0);
+      assert.match(pushDel.stderr + pushDel.stdout, /deletion/i);
+
+      git(['checkout', '-b', 'diverged', 'HEAD~1'], w);
+      fs.writeFileSync(path.join(w, 'alt.txt'), 'alt\n');
+      git(['add', 'alt.txt'], w);
+      git(['commit', '--amend', '--no-edit'], w);
+      const pushForce = spawnSync('git', ['push', '--force', 'origin', 'diverged:main'], { cwd: w, encoding: 'utf8' });
+      assert.notEqual(pushForce.status, 0);
+      assert.match(pushForce.stderr + pushForce.stdout, /force push/i);
+      git(['checkout', 'main'], w);
+
+      // PR mergeable_state: missing required check & missing approval -> blocked, merge 405.
+      const state0 = await (await fetch(`${base}/pulls/${pr.number}`)).json();
+      assert.equal(state0.mergeable_state, 'blocked');
+      assert.equal((await fetch(`${base}/pulls/${pr.number}/merge`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      })).status, 405);
+
+      // GraphQL reviewDecision reflects REVIEW_REQUIRED under protection.
+      const gReq = await gql(url, `{ repository(owner: "viewer", name: "protect-demo") { pullRequest(number: ${pr.number}) { reviewDecision } } }`);
+      assert.equal(gReq.data.repository.pullRequest.reviewDecision, 'REVIEW_REQUIRED');
+
+      // Pass required check 'ci' and add a failing NON-required check 'opt'.
+      await fetch(`${base}/check-runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'ci', head_sha: headTip, status: 'completed', conclusion: 'success' }),
+      });
+      await fetch(`${base}/check-runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'opt', head_sha: headTip, status: 'completed', conclusion: 'failure' }),
+      });
+
+      // Still blocked because approval missing.
+      assert.equal((await (await fetch(`${base}/pulls/${pr.number}`)).json()).mergeable_state, 'blocked');
+      assert.equal((await fetch(`${base}/pulls/${pr.number}/merge`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      })).status, 405);
+
+      // Approve PR -> now mergeable_state is UNSTABLE (non-required 'opt' failing).
+      await fetch(`${base}/pulls/${pr.number}/reviews`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ event: 'APPROVE', body: 'lgtm', author: 'alice' }),
+      });
+      const unstablePr = await (await fetch(`${base}/pulls/${pr.number}`)).json();
+      assert.equal(unstablePr.mergeable_state, 'unstable');
+      const gUnstable = await gql(url, `{ repository(owner: "viewer", name: "protect-demo") { pullRequest(number: ${pr.number}) { mergeStateStatus reviewDecision } } }`);
+      assert.equal(gUnstable.data.repository.pullRequest.mergeStateStatus, 'UNSTABLE');
+      assert.equal(gUnstable.data.repository.pullRequest.reviewDecision, 'APPROVED');
+
+      // dismiss_stale_reviews: push a new commit to feat via real git client -> approval dismissed!
+      git(['fetch', 'origin', 'feat'], w);
+      git(['checkout', 'feat'], w);
+      fs.writeFileSync(path.join(w, 'feat2.txt'), 'f2\n');
+      git(['add', 'feat2.txt'], w);
+      git(['commit', '-m', 'second feat commit'], w);
+      const pushFeat = spawnSync('git', ['push', 'origin', 'feat'], { cwd: w, encoding: 'utf8' });
+      assert.equal(pushFeat.status, 0, pushFeat.stderr);
+      headTip = git(['rev-parse', 'HEAD'], w).trim();
+
+      const reviewsAfterPush = await (await fetch(`${base}/pulls/${pr.number}/reviews`)).json();
+      assert.equal(reviewsAfterPush[0].state, 'DISMISSED');
+      const staleEvs = (await (await fetch(`${url}/__sandbox/events?type=pull_request_review`)).json()).events;
+      assert.ok(staleEvs.some((e) => e.action === 'dismissed' && e.payload.stale === true));
+      assert.equal((await (await fetch(`${base}/pulls/${pr.number}`)).json()).mergeable_state, 'blocked');
+
+      // Lift PR review requirement briefly to advance main -> verify strict: true blocks behind PR.
+      await fetch(`${base}/branches/main/protection`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          required_status_checks: { strict: true, contexts: ['ci'] },
+          required_pull_request_reviews: null,
+          allow_force_pushes: true,
+          allow_deletions: false,
+        }),
+      });
+      await putFile(base, 'base-only.txt', 'b\n', 'advance main', 'main');
+      await fetch(`${base}/check-runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'ci', head_sha: headTip, status: 'completed', conclusion: 'success' }),
+      });
+      const behindState = await (await fetch(`${base}/pulls/${pr.number}`)).json();
+      assert.equal(behindState.mergeable_state, 'behind');
+      const strictBlock = await fetch(`${base}/pulls/${pr.number}/merge`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(strictBlock.status, 405);
+      assert.match((await strictBlock.json()).message, /up to date/i);
+
+      // allow_force_pushes: true (without review requirement) lets real git force-push succeed.
+      git(['checkout', 'main'], w);
+      git(['reset', '--hard', init.commit.sha], w);
+      const forceOk = spawnSync('git', ['push', '--force', 'origin', 'HEAD:main'], { cwd: w, encoding: 'utf8' });
+      assert.equal(forceOk.status, 0, forceOk.stderr);
+
+      // Now feat is up to date with main + ci passes + non-required check failing -> merge succeeds despite unstable!
+      await fetch(`${base}/check-runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'opt', head_sha: headTip, status: 'completed', conclusion: 'failure' }),
+      });
+      assert.equal((await (await fetch(`${base}/pulls/${pr.number}`)).json()).mergeable_state, 'unstable');
+      const mergeOk = await fetch(`${base}/pulls/${pr.number}/merge`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(mergeOk.status, 200);
+      assert.equal((await mergeOk.json()).merged, true);
+
+      // Delete protection -> unprotected again, direct git delete of feat allowed.
+      assert.equal((await fetch(`${base}/branches/main/protection`, { method: 'DELETE' })).status, 204);
+      assert.equal((await (await fetch(`${base}/branches`)).json()).find((b) => b.name === 'main').protected, false);
+      const delFeat = spawnSync('git', ['push', '--delete', 'origin', 'feat'], { cwd: w, encoding: 'utf8' });
+      assert.equal(delFeat.status, 0, delFeat.stderr);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // Seed with protections + strict invalid field rejection without wiping state.
+    const badSeed = await fetch(`${url}/__sandbox/seed`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        repos: [{ name: 's', protections: [{ branch: 'main', bad_key: true }] }],
+      }),
+    });
+    assert.equal(badSeed.status, 400);
+    const goodSeed = await fetch(`${url}/__sandbox/seed`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        repos: [{
+          name: 'seeded-prot',
+          files: [{ path: 'README.md', content: 'hi\n' }],
+          protections: [{
+            branch: 'main',
+            required_status_checks: { strict: false, contexts: ['build'] },
+            allow_deletions: false,
+          }],
+        }],
+      }),
+    });
+    assert.equal(goodSeed.status, 200);
+    const sp = await (await fetch(`${url}/api/v3/repos/viewer/seeded-prot/branches/main/protection`)).json();
+    assert.deepEqual(sp.required_status_checks.contexts, ['build']);
+  });
 });
 
 describe('evaluator and agent token separation', () => {

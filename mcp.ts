@@ -5,7 +5,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { PACKAGE_VERSION, Store, type RepoRec } from './store.ts';
-import { MERGE_METHODS, checkRunJson, commentJson, ensureBranch, forgeAuthor, issueJson, performPullMerge, pullJson, readBody, repoJson, resolveCheckRuns, reviewCommentJson, reviewJson, setPullDraftState, submitPullReview, upsertCheckRun, type MergeMethod } from './rest.ts';
+import { MERGE_METHODS, checkRunJson, commentJson, dismissStaleReviewsForBranch, ensureBranch, forgeAuthor, isDirectWriteBlocked, issueJson, performPullMerge, pullJson, readBody, repoJson, resolveCheckRuns, reviewCommentJson, reviewJson, setPullDraftState, submitPullReview, upsertCheckRun, type MergeMethod } from './rest.ts';
 import { blobAtPath, branchRef, commitTree, emptyTreeSha, listFiles, readObject, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 
 const SERVER_INFO = { name: 'github-core-forge', version: PACKAGE_VERSION };
@@ -331,6 +331,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
         return toolErr(`Head branch was modified (expected ${expectedHeadSha}, actual ${outcome.actualSha})`);
       }
       if (outcome.status === 'draft') return toolErr('Pull Request is still a draft');
+      if (outcome.status === 'blocked') return toolErr(`Pull Request is not mergeable: ${outcome.reason}`);
       if (outcome.status !== 'merged') return toolErr(`Pull request is not mergeable (${outcome.status})`);
       return toolOk({ sha: outcome.sha, merged: true, message: 'Pull Request successfully merged', pull_request: pullJson(store, repo, pull, origin) });
     }
@@ -345,6 +346,8 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       const message = strArg(args, 'message');
       if (filePath === '' || message === '' || typeof args.content !== 'string') return null;
       const branch = strArg(args, 'branch') || repo.defaultBranch;
+      const blocked = isDirectWriteBlocked(repo, branch);
+      if (blocked !== null) return toolErr(`Protected branch update failed for refs/heads/${branch}: ${blocked}`);
       ensureBranch(store, repo, branch);
       const before = repo.refs.get(branchRef(branch)) ?? '0'.repeat(40);
       const treeSha = tipTree(repo, branchRef(branch)) ?? emptyTreeSha(repo);
@@ -352,6 +355,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       const newTree = setBlobAtPath(repo, treeSha, filePath, blobSha);
       const commitSha = commitTree(repo, branch, newTree, message, forgeAuthor(store));
       store.recordEvent('push', 'pushed', repo.name, { ref: branchRef(branch), before, after: commitSha });
+      dismissStaleReviewsForBranch(store, repo, branch, commitSha);
       return toolOk({ sha: commitSha, commit_sha: commitSha, blob_sha: blobSha, path: filePath, branch, message });
     }
     case 'read_file': {
