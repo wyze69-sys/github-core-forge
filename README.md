@@ -22,8 +22,8 @@ Four protocol surfaces read and write one shared in-memory store, and a logical 
 | Surface | What it speaks |
 |---|---|
 | **Git smart HTTP** | Protocol v2 upload-pack (ls-refs, shallow fetch) and v0 receive-pack pushes — real `git clone`, `fetch`, and `push` against it. |
-| **REST API** | GitHub REST v3 shape: repos, contents, refs, issues, PRs (labels, `mergeable_state`, `merge`/`squash`/`rebase`), checks. |
-| **GraphQL** | GitHub-style GraphQL subset (`viewer`, `repository`, `node`, issues/PRs with `orderBy`, comments/labels, diffs, 5 mutations) with full `ofType` introspection and Relay node ids. |
+| **REST API** | GitHub REST v3 shape: repos, contents, refs, branch protection, issues, PRs (labels, draft, reviews/inline comments, `mergeable_state`, `merge`/`squash`/`rebase`), checks, workflow-run records. |
+| **GraphQL** | GitHub-style GraphQL subset (`viewer`, `repository`, `node`, issues/PRs with `orderBy`, comments/labels, draft/reviews, diffs, 8 mutations) with full `ofType` introspection and Relay node ids. |
 | **MCP** | A Model Context Protocol endpoint over the same store, for agent tooling. |
 
 ## Run it
@@ -110,6 +110,7 @@ github-core-forge import <owner/repo | git-url> [--name <repo>] [--branch <name>
 | Original author, date, and source URL | Yes (provenance footer) | Appended to each imported issue, PR, and comment body (`Originally by @login on YYYY-MM-DD · <url>`). System timestamps stay on the logical clock for determinism. |
 | Issue & PR conversation comments | Yes | Fetched repo-wide; stops cleanly on rate limit with exact count and reset time. |
 | Issue & PR labels | Yes | Original name, color, and description are created once and reused across issues and PRs. |
+| PR `draft` state | Yes | Draft PRs stay open as drafts and reject merges until marked ready for review. |
 | PR head/base branches | Partial | PRs whose head or base branch no longer exists in the mirror are skipped with a warning. |
 | Exact original issue/PR numbers | No | Re-assigned sequentially from `1` (gaps or skipped PRs shift later numbers). |
 | System `user`, assignees, system timestamps | No | Mapped to the forge's viewer login and deterministic logical clock; original author/date live in the provenance footer. |
@@ -130,7 +131,7 @@ github-core-forge snapshot import world.json.gz --url http://localhost:3000
 
 ## MCP tools
 
-`POST /mcp` speaks JSON-RPC 2.0 over streamable HTTP (modern `server/discover` and legacy `initialize` handshakes) with 16 tools operating directly on the shared store. Every repo-taking tool accepts either `owner` + `repo` or a combined `repo: "owner/name"`.
+`POST /mcp` speaks JSON-RPC 2.0 over streamable HTTP (modern `server/discover` and legacy `initialize` handshakes) with 19 tools operating directly on the shared store. Every repo-taking tool accepts either `owner` + `repo` or a combined `repo: "owner/name"`.
 
 - `create_repo` — create a repository owned by the authenticated user.
 - `get_repo` — get a repository by owner and name.
@@ -141,10 +142,13 @@ github-core-forge snapshot import world.json.gz --url http://localhost:3000
 - `create_branch` — create a new branch from an existing branch, ref, or commit sha.
 - `create_issue` — create an issue in a repository.
 - `list_issues` — list issues for a repository, filtered by state.
-- `create_pull_request` — open a pull request from a head branch onto a base branch.
+- `create_pull_request` — open a pull request from a head branch onto a base branch (optional `draft`).
+- `mark_pull_request_ready` — mark a draft pull request as ready for review.
 - `list_pull_requests` — list pull requests for a repository, filtered by state.
 - `get_pull_request` — get a pull request by number, including mergeable state.
 - `merge_pull_request` — merge a pull request into its base branch (optional `merge_method`: `merge` default, `squash`, or `rebase`; optional `expected_head_sha` guard rejects stale merges without mutating state).
+- `create_review` — submit a review (`APPROVE`, `REQUEST_CHANGES`, or `COMMENT`) on a pull request with optional body and inline comments.
+- `list_reviews` — list reviews submitted on a pull request.
 - `add_comment` — add a comment to an issue or pull request by number.
 - `create_check_run` — create or update a check run for a commit sha.
 - `list_check_runs` — list check runs for the commit a branch, ref, or sha resolves to.
@@ -156,6 +160,12 @@ GitHub-shaped CI check runs are stored per repo and keyed by `(name, head_sha)` 
 - `POST /api/v3/repos/{owner}/{repo}/check-runs` — `{name, head_sha, status, conclusion}` (`status` in `queued|in_progress|completed`; `conclusion` required when `completed` and forbidden otherwise, returning `422` on invalid combinations).
 - `GET /api/v3/repos/{owner}/{repo}/commits/{ref}/check-runs` — `{total_count, check_runs}`.
 - `GET /api/v3/repos/{owner}/{repo}/commits/{ref}/status` — combined status (`failure` if any completed run failed or was cancelled, `pending` if any run is queued/in_progress or none exist, else `success`) plus per-run `statuses`.
+- `GET /api/v3/repos/{owner}/{repo}/actions/runs` & `GET .../actions/runs/{id}` — GitHub-shaped workflow-run records derived deterministically from check runs (supports `?head_sha=`, `?status=`, `?event=`). **Permanent boundary:** no workflow YAML parsing, no runners, and no code execution.
+
+## Reviews & Branch Protection
+
+- **PR reviews & inline comments**: `POST`/`GET /pulls/{n}/reviews`, `GET /pulls/{n}/reviews/{id}`, `PUT /pulls/{n}/reviews/{id}/dismissals`, and `GET`/`POST /pulls/{n}/comments` (`path`, `line`, `position`, `side`, `in_reply_to`). Latest non-dismissed `APPROVED`/`CHANGES_REQUESTED` review per author wins.
+- **Branch protection**: `GET`/`PUT`/`DELETE /repos/{owner}/{repo}/branches/{branch}/protection` (also configurable via `/__sandbox/seed` `protections[]`). Supported subset: `required_status_checks` (`strict`, `contexts[]`), `required_pull_request_reviews` (`required_approving_review_count`, `dismiss_stale_reviews`), `enforce_admins` (accepted no-op in single-viewer mode), `allow_force_pushes`, `allow_deletions`, and `restrictions: null`. Enforced across `git-receive-pack`, REST `contents`/`git/refs`, MCP `commit_file`, and PR merges.
 
 ### Agent workflow example (MCP-only)
 

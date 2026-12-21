@@ -10,8 +10,8 @@ Status key: **Supported** = matches documented GitHub behavior in tests · **Par
 |---|---|---|---|
 | Protocol v2 `ls-refs` & `fetch` (clone, pull, shallow) | Git HTTP | Supported | Whole-object packfiles; SHA-1 only. |
 | Protocol v0 `upload-pack` fallback | Git HTTP | Supported | Whole-object packfiles; SHA-1 only. |
-| `receive-pack` push (branches, tags, deletes) | Git HTTP | Supported | Fast-forward checks enforced; handles deep out-of-order delta chains and leading `shallow <oid>` lines. |
-| Ref deletion & non-fast-forward rejection | Git HTTP | Supported | Force push (`--force`) is not special-cased; non-fast-forward returns `ng`. |
+| `receive-pack` push (branches, tags, deletes) | Git HTTP | Supported | Fast-forward checks and branch protection enforced (blocks direct pushes when PR reviews are required, rejects branch deletion when `!allow_deletions`, enforces `allow_force_pushes`); handles deep out-of-order delta chains and leading `shallow <oid>` lines. |
+| Ref deletion & non-fast-forward rejection | Git HTTP | Supported | Unprotected non-fast-forward returns `ng`; protected branches allow force push only when `allow_force_pushes: true` and PR reviews are not required. Dismisses stale approvals when `dismiss_stale_reviews: true`. |
 | LFS, submodules, SSH transport | Git HTTP | Unsupported | HTTP(S) smart protocol only. |
 
 ## Repositories & Contents (`/api/v3/...`)
@@ -21,9 +21,10 @@ Status key: **Supported** = matches documented GitHub behavior in tests · **Par
 | `GET /api/v3`, `/meta`, `/user` | REST | Supported | Single-tenant viewer login adopted from the first owner-named request. |
 | `GET` / `POST /user/repos`, `GET` / `PATCH` / `DELETE /repos/{o}/{r}` | REST | Supported | Single-tenant; no orgs or teams. |
 | `GET /contents/{path}` (file + dir listing) | REST | Supported | Base64 content; reads from branch, ref, or commit SHA. |
-| `PUT /contents/{path}` (create/update) | REST | Supported | Returns `409` when updating an existing file with a mismatched `sha`; returns real commit parents. |
-| `DELETE /contents/{path}` | REST | Supported | Returns `409` when `sha` is supplied and does not match the current blob; returns real commit parents. |
-| `POST /git/refs`, `GET /branches`, `GET /commits` | REST | Supported | Branch listing returns `protected: false`. |
+| `PUT /contents/{path}` (create/update) | REST | Supported | Returns `409` when updating an existing file with a mismatched `sha`, `403` when targeting a protected branch requiring PR reviews; returns real commit parents and dismisses stale PR approvals. |
+| `DELETE /contents/{path}` | REST | Supported | Returns `409` when `sha` is supplied and does not match the current blob, `403` when targeting a protected branch requiring PR reviews; returns real commit parents and dismisses stale PR approvals. |
+| `POST /git/refs`, `GET /branches`, `GET /commits` | REST | Supported | `GET /branches` returns real `protected` boolean. Updating a protected branch requiring PR reviews returns `403`; disallowed force push returns `422`; updating a PR head branch dismisses stale approvals. |
+| `GET` / `PUT` / `DELETE /branches/{branch}/protection` | REST, Sandbox seed | Supported | Subset: `required_status_checks` (`strict`, `contexts[]`), `required_pull_request_reviews` (`required_approving_review_count` 0–6, `dismiss_stale_reviews`), `enforce_admins` (accepted, no-op in single-viewer model), `allow_force_pushes`, `allow_deletions`, `restrictions: null`. Unknown fields or non-null `restrictions` return `422` (`400` in seed). |
 
 ## Issues, Labels & Comments
 
@@ -40,17 +41,20 @@ Status key: **Supported** = matches documented GitHub behavior in tests · **Par
 |---|---|---|---|
 | `GET` / `POST /pulls`, `GET` / `PATCH /pulls/{n}` | REST | Supported | Invalid `state` on `PATCH` returns `422`. Accepts `labels` (auto-creating missing labels with default color `ededed`); `pullJson` returns labels in the same shape as `issueJson`. |
 | Three-dot PR file diff (`GET /pulls/{n}/files`, `additions`, `deletions`, `changed_files`) | REST, GraphQL | Supported | Diffs `mergeBase(base, head) -> head`; falls back to `base` tip when no common ancestor exists. Shared helper used by both REST and GraphQL. |
-| PR `mergeable` / `mergeable_state` | REST, GraphQL | Supported | Emits `dirty`, `blocked`, `behind`, `clean`, and `unknown` with precedence `dirty > blocked > behind > clean` (`unknown` for closed PRs or missing refs). `blocked` means any check run exists on head SHA and combined status is not `success` (branch protection rules are not modeled); `unstable` and `draft` are never emitted. GraphQL exposes `mergeable` and `mergeStateStatus`. |
+| PR `mergeable` / `mergeable_state` | REST, GraphQL | Supported | Emits `draft`, `dirty`, `blocked`, `behind`, `unstable`, `clean`, and `unknown` with precedence `draft > dirty > blocked > behind > unstable > clean` (`unknown` for closed PRs or missing refs). With branch protection: `blocked` = unmet required check or approval (or `CHANGES_REQUESTED`), `unstable` = non-required check failing (merge still allowed), `behind` = out-of-date with base (blocks merge under `strict: true`). Without protection (Phase 11 behavior): `blocked` = any check run exists on head SHA and combined status is not `success`; `unstable` is never emitted. GraphQL exposes `mergeable` and `mergeStateStatus`. |
 | Expected-SHA merge guard | REST, MCP, GraphQL | Supported | REST `sha` mismatch returns `409`; MCP `expected_head_sha` returns `isError: true`; GraphQL `expectedHeadOid` returns a GraphQL error. Applies to all three merge methods; refs, PR state, and events stay unchanged on mismatch. |
-| Merge methods (`merge`, `squash`, `rebase`) | REST, MCP, GraphQL | Supported | Default is `merge` (two-parent merge commit on base, head unchanged). `squash` writes a single commit honoring `commit_title`/`commit_message` (`commitHeadline`/`commitBody` in GraphQL). `rebase` replays head commits deterministically under the logical clock (fast-forwards without rewriting when already based on base tip). Invalid method returns `422` (REST) or error (MCP/GraphQL); conflicts return `405` leaving state unchanged; `pull_request.merged` event records `merge_method`. |
-| Reviews, inline review comments, draft PRs, branch protection rules | REST, GraphQL | Unsupported | Not modeled. |
+| Merge methods (`merge`, `squash`, `rebase`) | REST, MCP, GraphQL | Supported | Default is `merge` (two-parent merge commit on base, head unchanged). `squash` writes a single commit honoring `commit_title`/`commit_message` (`commitHeadline`/`commitBody` in GraphQL). `rebase` replays head commits deterministically under the logical clock (fast-forwards without rewriting when already based on base tip). Invalid method returns `422` (REST) or error (MCP/GraphQL); conflicts, draft PRs, and unmet protection rules return `405` leaving state unchanged; `pull_request.merged` event records `merge_method`. |
+| Draft pull requests | REST, GraphQL, MCP, CLI | Supported | `POST /pulls` accepts `draft: true`; `pullJson` emits real `draft` boolean and `mergeable_state: "draft"`; merges return `405` leaving world unchanged (expected-SHA `409` guard still runs first). REST `PATCH /pulls/{n}` cannot toggle `draft` (mirroring GitHub). Transitions via GraphQL `markPullRequestReadyForReview` / `convertPullRequestToDraft` or MCP `mark_pull_request_ready`; emits `pull_request.ready_for_review` / `converted_to_draft`. Importer preserves `draft`. |
+| Pull request reviews & inline comments | REST, GraphQL, MCP | Supported | `POST`/`GET /pulls/{n}/reviews`, `GET /pulls/{n}/reviews/{id}`, `PUT /pulls/{n}/reviews/{id}/dismissals`, `GET`/`POST /pulls/{n}/comments` (`path`, `line`, `position`, `side`, `in_reply_to`/`in_reply_to_id`). Latest non-dismissed `APPROVED`/`CHANGES_REQUESTED` review per author wins (`COMMENT` does not overwrite). GraphQL exposes `PullRequest.reviews`, `reviewDecision`, and `addPullRequestReview`; MCP exposes `create_review` and `list_reviews`. Emits `pull_request_review.submitted`/`dismissed` and `pull_request_review_comment.created`. Round-trips in snapshots. |
+| Requested reviewer teams, CODEOWNERS, multi-line suggestion blocks | REST, GraphQL | Unsupported | Single-tenant model (no teams/orgs). |
 
 ## Checks API
 
 | Operation | Surface | Status | Known limits |
 |---|---|---|---|
 | `POST /check-runs`, `GET .../commits/{ref}/check-runs`, `GET .../commits/{ref}/status` | REST, MCP | Supported | Keyed by `(name, head_sha)`; strict `status`/`conclusion` validation (`422`); `cancelled` consistently treated as `failure` in combined status. |
-| Check suites, Actions workflows, logs, artifacts | REST | Unsupported | Not modeled. |
+| `GET /actions/runs`, `GET /actions/runs/{id}` | REST | Supported (records only) | Derived deterministically from check runs (`POST /check-runs` or MCP `create_check_run`); supports `?head_sha=`, `?status=`, `?event=`. **Permanent boundary: no workflow execution, no YAML parsing, no runners** (preserves zero-dependency, determinism, and safety). |
+| Check suites, workflow execution, logs, artifacts | REST | Unsupported | Execution is permanently out of scope. |
 
 ## GraphQL (`/api/graphql`)
 
@@ -58,15 +62,15 @@ Status key: **Supported** = matches documented GitHub behavior in tests · **Par
 |---|---|---|---|
 | `__schema` & `__type` introspection | GraphQL | Supported | Models `NON_NULL` and `LIST` `ofType` wrapper chains, scalars, enums, and the `Node` interface; verified by introspection consistency sweep. |
 | `viewer`, `repository`, `node(id:)`, connections/pagination | GraphQL | Supported | Relay global node IDs are deterministic. |
-| `Issue.comments`, `Issue.labels`, `PullRequest` (`labels`, `comments`, `mergeStateStatus`, three-dot diff) | GraphQL | Supported | Shares diff, label, and mergeable-state logic with REST. |
-| Mutations: `createIssue`, `closeIssue`, `createPullRequest`, `mergePullRequest`, `addComment` | GraphQL | Supported | `mergePullRequest` supports `mergeMethod` (`MERGE` default, `SQUASH`, `REBASE`), `expectedHeadOid`, `commitHeadline`, `commitBody`. `addComment` accepts both `Issue` and `PullRequest` node IDs. |
+| `Issue.comments`, `Issue.labels`, `PullRequest` (`labels`, `comments`, `isDraft`, `mergeStateStatus`, `reviewDecision`, `reviews`, three-dot diff) | GraphQL | Supported | Shares diff, label, draft, review, and mergeable-state logic with REST. |
+| Mutations: `createIssue`, `closeIssue`, `createPullRequest`, `mergePullRequest`, `markPullRequestReadyForReview`, `convertPullRequestToDraft`, `addPullRequestReview`, `addComment` | GraphQL | Supported | `mergePullRequest` supports `mergeMethod` (`MERGE` default, `SQUASH`, `REBASE`), `expectedHeadOid`, `commitHeadline`, `commitBody`. `addComment` accepts both `Issue` and `PullRequest` node IDs. |
 | `issues(orderBy:)` / `pullRequests(orderBy:)` | GraphQL | Supported | Honors `CREATED_AT`, `UPDATED_AT` (logical-clock order), and `COMMENTS` (comment count) in `ASC`/`DESC`; unsupported field or direction values return a GraphQL error. |
 
 ## MCP (`/mcp`)
 
 | Operation | Surface | Status | Known limits |
 |---|---|---|---|
-| `server/discover` & `initialize` handshakes, deterministic `tools/list` | MCP | Supported | 16 tools; accepts `repo: "owner/name"` or `owner` + `repo` (errors when conflicting). |
+| `server/discover` & `initialize` handshakes, deterministic `tools/list` | MCP | Supported | 19 tools (including `mark_pull_request_ready`, `create_review`, `list_reviews`); accepts `repo: "owner/name"` or `owner` + `repo` (errors when conflicting). |
 | `merge_pull_request` merge method & expected-SHA guard | MCP | Supported | Optional `merge_method` (`merge` default, `squash`, `rebase`) and `expected_head_sha`; returns tool error without mutating state on invalid method or moved head. |
 
 ## Sandbox Controls & CLI Import
@@ -76,5 +80,5 @@ Status key: **Supported** = matches documented GitHub behavior in tests · **Par
 | `POST /__sandbox/reset`, `/seed`, `GET /events`, `GET`/`POST /snapshot` (v1/v2) | Sandbox HTTP, CLI | Supported | Deterministic logical clock; strict validation; byte-identical round-trip. |
 | Evaluator / agent token separation (`FORGE_EVALUATOR_TOKEN` vs `FORGE_SHOP_TOKEN`) | Sandbox HTTP, CLI | Supported | When `FORGE_EVALUATOR_TOKEN` is set, agent token gets `403` on `/__sandbox/*` while retaining REST/MCP/git access. Single-token behavior unchanged when unset. |
 | `github-core-forge snapshot export --gzip` & auto-detect `import` | CLI | Supported | Deterministic RFC 1952 gzip header (zero flags/mtime, OS `0xff`). |
-| `github-core-forge import` (git mirror, `--branch`, `--depth`, `--max-size`, `--issues[=open\|all]`) | CLI | Supported | Shells out to local `git` (server stays zero-dependency). Recreates issue and PR labels; skips PRs with missing branches with a warning; authors/dates preserved via provenance footer. |
+| `github-core-forge import` (git mirror, `--branch`, `--depth`, `--max-size`, `--issues[=open\|all]`) | CLI | Supported | Shells out to local `git` (server stays zero-dependency). Recreates issue/PR labels and PR `draft` state; skips PRs with missing branches with a warning; authors/dates preserved via provenance footer. |
 | No-git tarball fallback (GitHub `owner/repo` only) | CLI | Partial | Downloads `codeload.github.com` tarball and commits tree onto one branch; loses history, other branches, and tags. |
