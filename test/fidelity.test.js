@@ -646,6 +646,105 @@ describe('fidelity fixes and sweep', () => {
     const snapAfter = await (await fetch(`${url}/__sandbox/snapshot`)).text();
     assert.equal(snapAfter, snapBefore);
   });
+
+  it('computes full PR mergeable_state values and precedence across REST and GraphQL', async () => {
+    const url = server.baseUrl;
+    await fetch(`${url}/__sandbox/reset`, { method: 'POST' });
+    await fetch(`${url}/api/v3/user/repos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'mstate' }),
+    });
+    const base = `${url}/api/v3/repos/viewer/mstate`;
+
+    const init = await putFile(base, 'shared.txt', 'v0\n', 'init');
+    await createBranch(base, 'feat', init.commit.sha);
+    const headTip = (await putFile(base, 'feat.txt', 'f\n', 'feat commit', 'feat')).commit.sha;
+
+    const pr = await (await fetch(`${base}/pulls`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'State PR', head: 'feat', base: 'main' }),
+    })).json();
+
+    const getStates = async (num = pr.number) => {
+      const rest = await (await fetch(`${base}/pulls/${num}`)).json();
+      const g = await gql(url, `{
+        repository(owner: "viewer", name: "mstate") {
+          pullRequest(number: ${num}) { mergeable mergeStateStatus }
+        }
+      }`);
+      assert.equal(g.errors, undefined);
+      return {
+        mergeable: rest.mergeable,
+        state: rest.mergeable_state,
+        gqlMergeable: g.data.repository.pullRequest.mergeable,
+        gqlState: g.data.repository.pullRequest.mergeStateStatus,
+      };
+    };
+
+    const postCheck = async (name, sha, status, conclusion) => {
+      const res = await fetch(`${base}/check-runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name, head_sha: sha, status, ...(conclusion ? { conclusion } : {}) }),
+      });
+      assert.ok(res.status === 200 || res.status === 201);
+    };
+
+    // 1. Up to date, no checks -> clean.
+    assert.deepEqual(await getStates(), { mergeable: true, state: 'clean', gqlMergeable: 'MERGEABLE', gqlState: 'CLEAN' });
+
+    // 2. Non-green checks on up-to-date head -> blocked.
+    await postCheck('ci', headTip, 'queued');
+    assert.deepEqual(await getStates(), { mergeable: true, state: 'blocked', gqlMergeable: 'MERGEABLE', gqlState: 'BLOCKED' });
+
+    await postCheck('ci', headTip, 'in_progress');
+    assert.equal((await getStates()).state, 'blocked');
+
+    await postCheck('ci', headTip, 'completed', 'failure');
+    assert.equal((await getStates()).state, 'blocked');
+
+    await postCheck('ci', headTip, 'completed', 'cancelled');
+    assert.equal((await getStates()).state, 'blocked');
+
+    // All green (success + neutral + skipped) -> clean.
+    await postCheck('ci', headTip, 'completed', 'success');
+    await postCheck('lint', headTip, 'completed', 'neutral');
+    await postCheck('opt', headTip, 'completed', 'skipped');
+    assert.deepEqual(await getStates(), { mergeable: true, state: 'clean', gqlMergeable: 'MERGEABLE', gqlState: 'CLEAN' });
+
+    // 3. Base advances non-conflictingly -> behind.
+    await putFile(base, 'base-only.txt', 'b\n', 'base advance', 'main');
+    assert.deepEqual(await getStates(), { mergeable: true, state: 'behind', gqlMergeable: 'MERGEABLE', gqlState: 'BEHIND' });
+
+    // 4. Precedence: blocked beats behind.
+    await postCheck('ci', headTip, 'completed', 'failure');
+    assert.deepEqual(await getStates(), { mergeable: true, state: 'blocked', gqlMergeable: 'MERGEABLE', gqlState: 'BLOCKED' });
+
+    // 5. Precedence: dirty beats blocked and behind.
+    const sharedSha = (await (await fetch(`${base}/contents/shared.txt`)).json()).sha;
+    await fetch(`${base}/contents/shared.txt`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ branch: 'main', message: 'main conflict', content: Buffer.from('main\n').toString('base64'), sha: sharedSha }),
+    });
+    const dirtyHead = (await (await fetch(`${base}/contents/shared.txt`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ branch: 'feat', message: 'feat conflict', content: Buffer.from('feat\n').toString('base64'), sha: sharedSha }),
+    })).json()).commit.sha;
+    await postCheck('ci', dirtyHead, 'completed', 'failure');
+    assert.deepEqual(await getStates(), { mergeable: false, state: 'dirty', gqlMergeable: 'CONFLICTING', gqlState: 'DIRTY' });
+
+    // 6. Closed PR -> unknown.
+    await fetch(`${base}/pulls/${pr.number}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ state: 'closed' }),
+    });
+    assert.deepEqual(await getStates(), { mergeable: null, state: 'unknown', gqlMergeable: 'UNKNOWN', gqlState: 'UNKNOWN' });
+  });
 });
 
 describe('evaluator and agent token separation', () => {

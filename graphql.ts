@@ -6,7 +6,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { nodeId, type IssueRec, type PullRec, type RepoRec, type Store } from './store.ts';
-import { computePullFileDiffs, performPullMerge, pullMergeable, readBody, sendJson, type MergeMethod } from './rest.ts';
+import { computePullFileDiffs, performPullMerge, pullMergeable, pullMergeableState, readBody, sendJson, type MergeMethod } from './rest.ts';
 
 // ---------------------------------------------------------------- lexer
 
@@ -492,7 +492,7 @@ const SCHEMA_FIELDS: Record<string, string[]> = {
     'author', 'labels', 'comments', 'repository', 'closed',
   ],
   PullRequest: [
-    'id', 'number', 'title', 'body', 'state', 'merged', 'mergeable', 'headRefName',
+    'id', 'number', 'title', 'body', 'state', 'merged', 'mergeable', 'mergeStateStatus', 'headRefName',
     'baseRefName', 'files', 'url', 'createdAt', 'updatedAt',
     'author', 'additions', 'deletions', 'changedFiles', 'repository', 'mergedAt',
   ],
@@ -816,6 +816,7 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
         case 'state': return pull.merged ? 'MERGED' : pull.state.toUpperCase();
         case 'merged': return pull.merged;
         case 'mergeable': return mergeableOf(repo, pull);
+        case 'mergeStateStatus': return pullMergeableState(repo, pull).state.toUpperCase();
         case 'headRefName': return pull.headRef;
         case 'baseRefName': return pull.baseRef;
         case 'url': return `https://forge.local/${store.login()}/${repo.name}/pull/${pull.number}`;

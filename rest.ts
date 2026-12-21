@@ -937,17 +937,37 @@ export function computePullFileDiffs(repo: RepoRec, pull: PullShape): PullFileDi
   return files;
 }
 
-/** True/false mergeability via three-way merge; null when closed or refs are missing. */
-export function pullMergeable(repo: RepoRec, pull: { state: 'open' | 'closed'; headRef: string; baseRef: string }): boolean | null {
-  if (pull.state !== 'open') return null;
+export type MergeableStateValue = 'dirty' | 'blocked' | 'behind' | 'clean' | 'unknown';
+
+/** Compute mergeability and GitHub mergeable_state with precedence dirty > blocked > behind > clean. */
+export function pullMergeableState(
+  repo: RepoRec,
+  pull: { state: 'open' | 'closed'; headRef: string; baseRef: string },
+): { mergeable: boolean | null; state: MergeableStateValue } {
+  if (pull.state !== 'open') return { mergeable: null, state: 'unknown' };
   const headTip = repo.refs.get(branchRef(pull.headRef));
   const baseTip = repo.refs.get(branchRef(pull.baseRef));
-  if (headTip === undefined || baseTip === undefined) return null;
+  if (headTip === undefined || baseTip === undefined) return { mergeable: null, state: 'unknown' };
   const base = mergeBase(repo, baseTip, headTip);
   const baseFiles = base === null ? new Map() : listFiles(repo, tipTree(repo, base) ?? '');
   const headFiles = listFiles(repo, tipTree(repo, headTip) ?? '');
   const targetFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
-  return threeWayMerge(baseFiles, headFiles, targetFiles).conflicts.length === 0;
+  if (threeWayMerge(baseFiles, headFiles, targetFiles).conflicts.length > 0) {
+    return { mergeable: false, state: 'dirty' };
+  }
+  const runs = [...repo.checkRuns.values()].filter((c) => c.headSha === headTip);
+  if (runs.length > 0 && combinedStatusState(runs) !== 'success') {
+    return { mergeable: true, state: 'blocked' };
+  }
+  if (!isAncestor(repo, baseTip, headTip)) {
+    return { mergeable: true, state: 'behind' };
+  }
+  return { mergeable: true, state: 'clean' };
+}
+
+/** True/false mergeability via three-way merge; null when closed or refs are missing. */
+export function pullMergeable(repo: RepoRec, pull: { state: 'open' | 'closed'; headRef: string; baseRef: string }): boolean | null {
+  return pullMergeableState(repo, pull).mergeable;
 }
 
 export function pullJson(store: Store, repo: RepoRec, pull: PullShape, origin: string): Record<string, unknown> {
@@ -955,7 +975,7 @@ export function pullJson(store: Store, repo: RepoRec, pull: PullShape, origin: s
   const stamp = store.peekIso();
   const headSha = repo.refs.get(branchRef(pull.headRef)) ?? '';
   const baseSha = repo.refs.get(branchRef(pull.baseRef)) ?? '';
-  const mergeable = pullMergeable(repo, pull);
+  const { mergeable, state: mergeableState } = pullMergeableState(repo, pull);
   const diffs = computePullFileDiffs(repo, pull);
   const additions = diffs.reduce((sum, f) => sum + f.additions, 0);
   const deletions = diffs.reduce((sum, f) => sum + f.deletions, 0);
@@ -983,7 +1003,7 @@ export function pullJson(store: Store, repo: RepoRec, pull: PullShape, origin: s
     merge_commit_sha: pull.mergeSha,
     merged: pull.merged,
     mergeable,
-    mergeable_state: mergeable === true ? 'clean' : mergeable === false ? 'dirty' : 'unknown',
+    mergeable_state: mergeableState,
     head: side(pull.headRef, headSha),
     base: side(pull.baseRef, baseSha),
     url: `${origin}/api/v3/repos/${login}/${repo.name}/pulls/${pull.number}`,
@@ -1294,6 +1314,16 @@ export function resolveCheckRuns(repo: RepoRec, ref: string): { sha: string; che
   return { sha, checkRuns };
 }
 
+function combinedStatusState(checkRuns: CheckRunRec[]): 'failure' | 'pending' | 'success' {
+  if (checkRuns.some((c) => c.status === 'completed' && (c.conclusion === 'failure' || c.conclusion === 'cancelled'))) {
+    return 'failure';
+  }
+  if (checkRuns.length === 0 || checkRuns.some((c) => c.status !== 'completed')) {
+    return 'pending';
+  }
+  return 'success';
+}
+
 function combinedStatusJson(
   store: Store,
   repo: RepoRec,
@@ -1301,14 +1331,7 @@ function combinedStatusJson(
   checkRuns: CheckRunRec[],
   origin: string,
 ): Record<string, unknown> {
-  let state: 'failure' | 'pending' | 'success';
-  if (checkRuns.some((c) => c.status === 'completed' && (c.conclusion === 'failure' || c.conclusion === 'cancelled'))) {
-    state = 'failure';
-  } else if (checkRuns.length === 0 || checkRuns.some((c) => c.status !== 'completed')) {
-    state = 'pending';
-  } else {
-    state = 'success';
-  }
+  const state = combinedStatusState(checkRuns);
   return {
     state,
     sha,
