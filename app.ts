@@ -63,6 +63,13 @@ async function handle(store: Store, token: string, req: IncomingMessage, res: Se
     return;
   }
 
+  // Sandbox control endpoint (outside GitHub API surface): reset all in-memory state.
+  if (method === 'POST' && path === '/__sandbox/reset') {
+    store.reset();
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
   // The GitHub API root: a 200 with the token's scopes.
   if (method === 'GET' && (path === '/api/v3' || path === '/api/v3/')) {
     sendJson(

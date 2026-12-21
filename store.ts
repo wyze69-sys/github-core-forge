@@ -165,6 +165,16 @@ export class Store {
   listRepos(): RepoRec[] {
     return [...this.repos.values()].sort((a, b) => a.id - b.id);
   }
+
+  /** Restore the store to the exact empty state of a fresh process. */
+  reset(): void {
+    this.repos.clear();
+    this.viewerLogin = null;
+    this.repoIdSeq = 5000;
+    this.tickSeq = 0;
+    this.isoCacheTick = -1;
+    this.isoCacheText = '';
+  }
 }
 
 /** GitHub-style global node id: base64 of "<type>:<id>", deterministic. */
