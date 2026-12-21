@@ -526,10 +526,11 @@ describe('standalone server', () => {
 
     const exp1 = await (await fetch(`${server.baseUrl}/__sandbox/snapshot`)).text();
     const snap1 = JSON.parse(exp1);
-    assert.equal(snap1.version, 1);
+    assert.equal(snap1.version, 2);
     assert.equal(snap1.repos.length, 1);
     assert.equal(snap1.repos[0].pulls.length, 1);
     assert.equal(snap1.repos[0].checkRuns.length, 1);
+    assert.ok(Array.isArray(snap1.events) && snap1.events.length > 0);
 
     await fetch(`${server.baseUrl}/__sandbox/reset`, { method: 'POST' });
     const emptyRepos = await (await fetch(`${server.baseUrl}/api/v3/user/repos`)).json();
@@ -982,6 +983,187 @@ describe('standalone server', () => {
 
     const meta = await (await fetch(`${server.baseUrl}/api/v3/meta`)).json();
     assert.equal(meta.installed_version, pkg.version);
+  });
+
+  it('records deterministic events across surfaces, supports filters, reset, and snapshot v1/v2', async () => {
+    const mcpCall = async (name, args = {}) => {
+      const res = await fetch(`${server.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      });
+      const body = await res.json();
+      assert.equal(body.result?.isError, false, `${name} failed: ${JSON.stringify(body)}`);
+      return body.result.structuredContent;
+    };
+
+    const runWorkflow = async () => {
+      await fetch(`${server.baseUrl}/__sandbox/reset`, { method: 'POST' });
+      await mcpCall('create_repo', { name: 'ev-demo' });
+      const c1 = await mcpCall('commit_file', { repo: 'ev-demo', path: 'README.md', content: 'v1\n', message: 'init' });
+      await mcpCall('create_branch', { repo: 'ev-demo', name: 'feat' });
+      await mcpCall('commit_file', { repo: 'ev-demo', branch: 'feat', path: 'a.txt', content: 'a\n', message: 'feat' });
+      const iss = await mcpCall('create_issue', { repo: 'ev-demo', title: 'Track work' });
+      await mcpCall('add_comment', { repo: 'ev-demo', number: iss.number, body: 'noted' });
+      const pr = await mcpCall('create_pull_request', { repo: 'ev-demo', title: 'Add a', head: 'feat', base: 'main' });
+      await mcpCall('create_check_run', { repo: 'ev-demo', name: 'ci', head_sha: c1.sha, status: 'completed', conclusion: 'success' });
+      await mcpCall('merge_pull_request', { repo: 'ev-demo', pull_number: pr.number });
+      return (await fetch(`${server.baseUrl}/__sandbox/events`)).text();
+    };
+
+    // Same request sequence yields byte-identical events log
+    const raw1 = await runWorkflow();
+    const raw2 = await runWorkflow();
+    assert.equal(raw1, raw2);
+
+    const { events } = JSON.parse(raw1);
+    const pairs = events.map((e) => `${e.type}.${e.action}`);
+    assert.deepEqual(pairs, [
+      'repository.created',
+      'push.pushed',
+      'create.branch',
+      'push.pushed',
+      'issues.opened',
+      'issue_comment.created',
+      'pull_request.opened',
+      'check_run.completed',
+      'push.pushed',
+      'pull_request.merged',
+    ]);
+    assert.deepEqual(events.map((e) => e.seq), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+    // ?since and ?type filters
+    const sinceRes = await (await fetch(`${server.baseUrl}/__sandbox/events?since=8`)).json();
+    assert.deepEqual(sinceRes.events.map((e) => e.seq), [9, 10]);
+    const typeRes = await (await fetch(`${server.baseUrl}/__sandbox/events?type=push`)).json();
+    assert.equal(typeRes.events.length, 3);
+    const badSince = await fetch(`${server.baseUrl}/__sandbox/events?since=-1`);
+    assert.equal(badSince.status, 400);
+
+    // Real git push emits create.branch + push.pushed
+    const tmp = makeTempDir('forge-ev-git-');
+    try {
+      const repoUrl = `${server.baseUrl}/viewer/ev-demo.git`;
+      git(['clone', repoUrl, 'w'], tmp);
+      const w = path.join(tmp, 'w');
+      git(['config', 'user.email', 'test@example.com'], w);
+      git(['config', 'user.name', 'Test'], w);
+      git(['checkout', '-b', 'git-branch'], w);
+      fs.writeFileSync(path.join(w, 'g.txt'), 'from git\n');
+      git(['add', 'g.txt'], w);
+      git(['commit', '-m', 'git push'], w);
+      git(['push', 'origin', 'git-branch'], w);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+    const afterGit = await (await fetch(`${server.baseUrl}/__sandbox/events?since=10`)).json();
+    assert.deepEqual(afterGit.events.map((e) => `${e.type}.${e.action}`), ['create.branch', 'push.pushed']);
+    assert.equal(afterGit.events[0].payload.ref, 'git-branch');
+
+    // Seed starts from a clean log and emits implied events
+    await fetch(`${server.baseUrl}/__sandbox/seed`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        repos: [{
+          name: 'seeded-ev',
+          files: [{ path: 'README.md', content: 'hi\n' }],
+          branches: [{ name: 'b1', files: [{ path: 'x.txt', content: 'x\n' }] }],
+          issues: [{ title: 'Seeded', body: '' }],
+        }],
+      }),
+    });
+    const seededEv = await (await fetch(`${server.baseUrl}/__sandbox/events`)).json();
+    assert.deepEqual(seededEv.events.map((e) => `${e.type}.${e.action}`), [
+      'repository.created',
+      'push.pushed',
+      'create.branch',
+      'push.pushed',
+      'issues.opened',
+    ]);
+
+    // Backward-compatible import of a v1 snapshot fixture (no events / eventSeq)
+    const v2Snap = await (await fetch(`${server.baseUrl}/__sandbox/snapshot`)).json();
+    const v1Snap = {
+      version: 1,
+      viewerLogin: v2Snap.viewerLogin,
+      counters: { repoIdSeq: v2Snap.counters.repoIdSeq, tickSeq: v2Snap.counters.tickSeq },
+      repos: v2Snap.repos,
+    };
+    const v1Imp = await fetch(`${server.baseUrl}/__sandbox/snapshot`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(v1Snap),
+    });
+    assert.equal(v1Imp.status, 200);
+    const v1Ev = await (await fetch(`${server.baseUrl}/__sandbox/events`)).json();
+    assert.deepEqual(v1Ev.events, []);
+  });
+
+  it('handles concurrent multi-agent commits, issues, and mixed bursts without lost updates', async () => {
+    const mcpCall = async (name, args = {}) => {
+      const res = await fetch(`${server.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      });
+      const body = await res.json();
+      assert.equal(body.result?.isError, false, `${name} failed: ${JSON.stringify(body)}`);
+      return body.result.structuredContent;
+    };
+
+    await fetch(`${server.baseUrl}/__sandbox/reset`, { method: 'POST' });
+    await mcpCall('create_repo', { name: 'conc-demo' });
+
+    // 1. 20 concurrent commit_file calls to the same branch (different files)
+    const commitResults = await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        mcpCall('commit_file', {
+          repo: 'conc-demo',
+          path: `file-${String(i).padStart(2, '0')}.txt`,
+          content: `content-${i}\n`,
+          message: `add file-${i}`,
+        })),
+    );
+    assert.equal(commitResults.length, 20);
+    const tree = await mcpCall('list_files', { repo: 'conc-demo' });
+    assert.equal(tree.files.length, 20);
+
+    const commits = await (await fetch(`${server.baseUrl}/api/v3/repos/viewer/conc-demo/commits`)).json();
+    assert.equal(commits.length, 20);
+
+    // Push events form an unbroken linear SHA chain
+    const pushes = (await (await fetch(`${server.baseUrl}/__sandbox/events?type=push`)).json()).events;
+    assert.equal(pushes.length, 20);
+    for (let i = 1; i < pushes.length; i += 1) {
+      assert.equal(pushes[i].payload.before, pushes[i - 1].payload.after);
+    }
+
+    // 2. 20 concurrent issue creations
+    const issues = await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        mcpCall('create_issue', { repo: 'conc-demo', title: `Concurrent issue ${i}` })),
+    );
+    const numbers = issues.map((iss) => iss.number).sort((a, b) => a - b);
+    assert.deepEqual(numbers, Array.from({ length: 20 }, (_, i) => i + 1));
+
+    // 3. Mixed concurrent burst (commits + branch + PR + check runs)
+    const headSha = commits[0].sha;
+    await mcpCall('create_branch', { repo: 'conc-demo', name: 'burst' });
+    await Promise.all([
+      ...Array.from({ length: 5 }, (_, i) =>
+        mcpCall('commit_file', { repo: 'conc-demo', branch: 'burst', path: `b-${i}.txt`, content: `b-${i}\n`, message: `b-${i}` })),
+      mcpCall('create_pull_request', { repo: 'conc-demo', title: 'Burst PR', head: 'burst', base: 'main' }),
+      ...Array.from({ length: 4 }, (_, i) =>
+        mcpCall('create_check_run', { repo: 'conc-demo', name: `check-${i}`, head_sha: headSha, status: 'completed', conclusion: 'success' })),
+    ]);
+
+    const allEvents = (await (await fetch(`${server.baseUrl}/__sandbox/events`)).json()).events;
+    const seqs = allEvents.map((e) => e.seq);
+    assert.equal(new Set(seqs).size, seqs.length);
+    for (let i = 1; i < seqs.length; i += 1) {
+      assert.ok(seqs[i] > seqs[i - 1]);
+    }
   });
 });
 

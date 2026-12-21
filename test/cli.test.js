@@ -128,6 +128,14 @@ describe('CLI client', () => {
     assert.equal(tools.status, 0);
     assert.equal(tools.stdout.trim().split('\n').length, 16);
 
+    const events = runCli(['events', '--url', url, '--json']);
+    assert.equal(events.status, 0, events.stderr);
+    const eventsBody = JSON.parse(events.stdout);
+    assert.ok(Array.isArray(eventsBody.events) && eventsBody.events.length > 0);
+    const pushEvents = runCli(['events', '--type', 'push', '--since', '0', '--url', url]);
+    assert.equal(pushEvents.status, 0, pushEvents.stderr);
+    assert.match(pushEvents.stdout, /push\.pushed/);
+
     // Snapshot export -> reset -> import -> verify.
     const snapFile = path.join(tmp, 'snap.json');
     const exp = runCli(['snapshot', 'export', snapFile, '--url', url]);
