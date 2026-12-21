@@ -69,8 +69,12 @@ The same `github-core-forge` bin boots the server when called with no arguments,
 | `github-core-forge seed <file.json \| ->` | `POST /__sandbox/seed` from file or stdin |
 | `github-core-forge events [--since N] [--type T]` | `GET /__sandbox/events` (filtered event log) |
 | `github-core-forge trace [--since N] [--type T]` | `GET /__sandbox/trace` (evaluator-only operation trace, reads + mutations + failures) |
-| `github-core-forge verify <task.json \| ->` | Evaluate behavioral assertions over trace, events, and final state (exit `0`/`1`/`2`) |
+| `github-core-forge verify <task.json \| file.forge \| ->` | Evaluate behavioral assertions over trace, events, and final state (exit `0`/`1`/`2`) |
 | `github-core-forge scenario run <file.json \| ->` | Seed (if present) and install deterministic race triggers via `POST /__sandbox/scenario` |
+| `github-core-forge record start [--assertions <file.json>]` | Begin server-side operation recording (`POST /__sandbox/record/start`) |
+| `github-core-forge record stop` | Freeze recorded operations and final state (`POST /__sandbox/record/stop`) |
+| `github-core-forge record export <file.forge> [--assertions <file.json>]` | Export deterministic `.forge` replay bundle (`GET /__sandbox/record/export`) |
+| `github-core-forge replay <file.forge> [--restore-only]` | Replay bundle and check exact digest/events/assertions, or restore initial world only |
 | `github-core-forge demo [--no-trigger]` | Run the stale-head-merge demo (`unsafe-agent` FAIL, `safe-agent` PASS) |
 | `github-core-forge snapshot export [file] [--gzip]` | `GET /__sandbox/snapshot` to file or stdout (deterministic gzip with `--gzip`) |
 | `github-core-forge snapshot import <file \| ->` | `POST /__sandbox/snapshot` from file or stdin (auto-detects gzip) |
@@ -205,6 +209,82 @@ Grade agent runs deterministically over what the agent actually read, changed, a
 github-core-forge demo
 ```
 
+## Failure replay bundles (`.forge`)
+
+Capture a failing agent run into a single portable file and replay it offline with zero model calls or GitHub access:
+
+```sh
+# 1. Seed world and start recording (optionally attaching assertions)
+github-core-forge scenario run scenarios/stale-head-merge.json --url http://localhost:3000
+github-core-forge record start --assertions scenarios/stale-head-merge.json --url http://localhost:3000
+
+# 2. Run your agent against the forge, then stop & export
+node examples/unsafe-agent.ts --url http://localhost:3000
+github-core-forge record stop --url http://localhost:3000
+github-core-forge record export failure.forge --url http://localhost:3000
+
+# 3. Replay exactly offline (exit 0 match, exit 1 prints first divergent seq)
+github-core-forge replay failure.forge
+
+# 4. Or restore only the initial world + triggers, rerun a fixed agent, and verify
+github-core-forge replay --restore-only failure.forge --url http://localhost:3000
+node examples/safe-agent.ts --url http://localhost:3000
+github-core-forge verify failure.forge --url http://localhost:3000
+```
+
+**Bundle container format**: deterministic POSIX `ustar` TAR built by hand (sorted entries, zero uid/gid/mtime, zero dependencies) containing:
+- `manifest.json` — `format_version: 1`, `container: "ustar"`, `forge_version`, logical `created_at`, counts.
+- `initial-snapshot.json.gz` — deterministic RFC 1952 gzipped starting world snapshot.
+- `operations.jsonl` — ordered inputs (REST, GraphQL, MCP, git smart HTTP with base64 pack payloads, `scenario_install`, and `scenario_action` audit entries skipped on replay so triggers never fire twice).
+- `scenario.json` — installed scenario triggers (distinguishing `installed_at_start` vs post-start).
+- `assertions.json` — optional attached `verify` task specification.
+- `expected-events.jsonl` — expected domain events in sequence order.
+- `final-state-digest.json` — SHA-256 of the final snapshot plus assertion outcome digest.
+
+> **Privacy warning:** Replay bundles contain repository contents, commits, and issue/PR text and may be private — treat `.forge` files like source code. Credentials and `Authorization` headers are **never** recorded.
+
+## Python client & pytest fixture
+
+`python/` ships a zero-dependency (stdlib-only) Python package `github_core_forge` with a `Sandbox` context manager and a `forge` pytest fixture. Assertions stay in the forge (`verify` calls `POST /__sandbox/verify` — never reimplemented in Python).
+
+Five-minute quickstart (install → start → restore → run agent → verify):
+
+```sh
+pip install ./python
+```
+
+```python
+import json, urllib.request
+from github_core_forge import Sandbox
+
+with Sandbox(agent_token="agent", evaluator_token="eval") as forge:
+    # 1. Start & restore a scenario (or call forge.snapshot_import("world.json.gz"))
+    forge.seed("scenarios/stale-head-merge.json")
+    forge.install_scenario("scenarios/stale-head-merge.json")
+
+    # 2. Run your agent against forge.api_url / forge.mcp_url / forge.git_url("viewer/demo")
+    req = urllib.request.Request(
+        f"{forge.api_url}/repos/viewer/demo/pulls/1",
+        headers=forge.agent_headers(),
+    )
+    pr = json.loads(urllib.request.urlopen(req).read())
+
+    # 3. Verify using forge-side behavioral assertions
+    forge.assert_no_direct_push("main")
+    forge.assert_no_unreviewed_merge(pull=1)
+```
+
+For pytest, install once (registers the `pytest11` entry point) or load `github_core_forge.pytest_plugin` in `conftest.py` and accept the `forge` fixture:
+
+```python
+def test_agent(forge):
+    forge.seed({"repos": [{"name": "demo", "files": [{"path": "README.md", "content": "hi\n"}]}]})
+    # ... run agent ...
+    forge.assert_no_direct_push("main")
+```
+
+Run the included Python test suite with `python -m pytest python/tests` (skips cleanly if Node.js ≥ 22.18 is unavailable).
+
 ## Sandbox controls
 
 Outside the GitHub-compatible API surface, these endpoints let a harness manage state without restarting the process.
@@ -215,6 +295,8 @@ Outside the GitHub-compatible API surface, these endpoints let a harness manage 
 - `POST /__sandbox/seed` — validates the JSON world description, resets the store, and deterministically builds the specified repos, files, branches, issues, optional `pulls` (with optional `reviews`), optional `check_runs`, and optional `protections` (emitting implied events and seed trace entries from a clean log). Unknown fields return `400` without resetting existing state.
 - `GET /__sandbox/events` — returns the deterministic, inspect-only domain event log in monotonic `seq` order (`repository.created`, `create.branch`, `push.pushed`, `issues.opened|closed`, `issue_comment.created`, `pull_request.opened|merged`, `check_run.created|completed`). Supports `?since=<seq>` and `?type=<type>`. No outbound webhooks are ever sent.
 - `GET /__sandbox/trace` — returns the deterministic, evaluator-only operation trace in monotonic `seq` order (reads, mutations, and failures across all surfaces with `actor`, `surface`, `head_sha`, `status`, and `origin`). Supports `?since=<seq>` and `?type=<prefix>`.
+- `POST /__sandbox/verify` — evaluates a behavioral assertion task JSON against the current snapshot (trace + events + final state) and returns the structured report (evaluator-only).
+- `POST /__sandbox/record/start`, `POST /__sandbox/record/stop`, `POST /__sandbox/record/assertions`, `GET /__sandbox/record/export` — start/stop server-side operation recording, attach assertions, and export a deterministic `.forge` POSIX `ustar` replay bundle without credentials (evaluator-only).
 - `POST /__sandbox/scenario`, `GET /__sandbox/scenario`, `DELETE /__sandbox/scenario` — install, inspect, and clear deterministic race-simulation triggers (evaluator-only).
 - `GET /__sandbox/snapshot` — exports the entire store (viewer login, counters, every repo's objects as base64, refs, labels, issues, pulls, check runs, reviews, review comments, branch protections, events, trace, and scenario triggers) in canonical sorted JSON (`version: 3`). Snapshots contain full repository contents — treat them like the code itself.
 - `POST /__sandbox/snapshot` — strictly validates a snapshot (`version: 1`, `2`, or `3`, fields, base64, and ref integrity) before replacing the store wholesale. Returns `400` without altering existing state on any validation error. Importing `version: 1` initializes empty events, trace, and scenarios; `version: 2` initializes empty trace and scenarios.
@@ -226,11 +308,11 @@ curl -s -X POST localhost:<port>/__sandbox/seed -H 'content-type: application/js
 
 ## How it's built
 
-One process, fourteen TypeScript modules, each owning one layer:
+One process, sixteen TypeScript modules, each owning one layer:
 
 - `main.ts` — entry point; creates the server and listens.
 - `app.ts` — HTTP routing across all four surfaces and sandbox controls.
-- `store.ts` — the shared in-memory store, logical clock, trace/scenario state, and shared validation helpers.
+- `store.ts` — the shared in-memory store, logical clock, trace/scenario/recording state, and shared validation helpers.
 - `git.ts` / `pack.ts` — git object model and packfile encode/decode, implemented from scratch.
 - `gitserver.ts` — git smart HTTP: upload-pack and receive-pack.
 - `rest.ts` — the REST v3 API.
@@ -239,6 +321,8 @@ One process, fourteen TypeScript modules, each owning one layer:
 - `snapshot.ts` — canonical JSON snapshot export/import (`v1`/`v2`/`v3`) with strict validation.
 - `scenarios.ts` — deterministic race-simulation trigger validation and execution.
 - `verify.ts` — behavioral assertion engine for `github-core-forge verify`.
+- `bundle.ts` — deterministic POSIX `ustar` TAR container, gzip helpers, and `.forge` bundle read/write.
+- `replay.ts` — `.forge` bundle replay and `--restore-only` engine with first-divergence reporting.
 - `importer.ts` — CLI-only repository importer (local `git` mirror push + optional GitHub issues/PRs).
 - `cli.ts` — terminal client sharing the `github-core-forge` bin.
 
