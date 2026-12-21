@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Evaluator-only operation trace (`GET /__sandbox/trace[?since=][&type=]`, `github-core-forge trace`) recording reads, mutations, and failures (`403`/`405`/`409`/`422`) across REST, GraphQL, MCP, git smart HTTP, and sandbox seed/scenario surfaces with `seq`, logical `timestamp`, `op`, `surface`, `actor` (`agent`, `evaluator`, `scenario`), `repo`, `number`, `branch`, `head_sha`, `status`, `origin` (`direct`, `merge`, `seed`, `scenario`), and `details` (including per-commit `changed_paths` and `force`). Uses `peekIso()` so recording never alters existing response bytes; cleared by reset.
+- Behavioral assertion engine (`verify.ts`) and `github-core-forge verify <task.json | ->` CLI command with 10 assertion types (`no_direct_push`, `changed_paths_within`, `merged_head_passed_check`, `no_unreviewed_merge`, `issue_closed`, `pull_request_merged`, `pull_request_open`, `required_approval_before_merge`, `no_force_push`, `check_created`), evidence lines (SHAs and seq numbers), `--json` machine report, and exit codes `0` (all pass), `1` (any fail), `2` (usage error including unknown assertion types).
+- Deterministic race-simulation scenario hooks (`scenarios.ts`, `POST`/`GET`/`DELETE /__sandbox/scenario`, `github-core-forge scenario run <file.json | ->`) supporting 6 action types (`commit_file`, `create_check_run`, `close_issue`, `delete_branch`, `add_comment`, `submit_review`) executed as actor `scenario` immediately after the matched operation's response is computed, with once-per-occurrence firing and snapshot persistence.
+- Snapshot format bumped to `version: 3` to include `trace`, `scenarios`, `counters.traceSeq`, and `counters.scenarioTriggerSeq`; importing `version: 1` and `version: 2` snapshots remains backward-compatible.
+- Optional `pulls` (with optional `reviews`) and `check_runs` fields on `POST /__sandbox/seed` with strict key validation (existing seed response shape unchanged when omitted).
+- Five built-in reference scenarios in `scenarios/` (`stale-head-merge`, `check-flips-to-failure`, `base-branch-advanced`, `issue-closed-during-work`, `branch-deleted-before-push`).
+- Reference clients `examples/unsafe-agent.ts` and `examples/safe-agent.ts`, plus the deterministic `github-core-forge demo` subcommand (`unsafe-agent` FAIL, `safe-agent` PASS; exits `1` if unsafe unexpectedly passes).
+
 ## [0.3.0] - 2026-12-22
 
 ### Changed
