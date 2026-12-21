@@ -61,7 +61,7 @@ interface ParsedArgs {
   type?: string;
   name?: string;
   branch?: string;
-  issues?: boolean;
+  issues?: 'open' | 'all';
   depth?: number;
   maxSize?: string;
   gzip?: boolean;
@@ -102,6 +102,15 @@ function parseArgs(argv: string[], allowedFlags: Set<string>): ParsedArgs {
     if (arg === '--url') {
       out.url = takeValue(argv, i, '--url').replace(/\/+$/, '');
       i += 1;
+      continue;
+    }
+    if (arg.startsWith('--issues=')) {
+      if (!allowedFlags.has('--issues')) throw new UsageError(`unknown flag: ${arg}`);
+      const val = arg.slice('--issues='.length);
+      if (val !== 'open' && val !== 'all') {
+        throw new UsageError(`invalid --issues: ${val} (expected open or all)`);
+      }
+      out.issues = val;
       continue;
     }
     if (arg.startsWith('--')) {
@@ -161,7 +170,7 @@ function parseArgs(argv: string[], allowedFlags: Set<string>): ParsedArgs {
         continue;
       }
       if (arg === '--issues') {
-        out.issues = true;
+        out.issues = 'all';
         continue;
       }
       if (arg === '--depth') {
@@ -421,6 +430,7 @@ async function run(): Promise<number> {
       throw new UsageError('--issues is only supported for GitHub owner/repo sources');
     }
     const forgeToken = process.env.FORGE_SHOP_TOKEN ?? '';
+    const githubToken = process.env.GITHUB_TOKEN ?? '';
     const result = await importRepo({
       source,
       forgeUrl: parsed.url,
@@ -429,7 +439,11 @@ async function run(): Promise<number> {
       depth: parsed.depth,
       maxSizeBytes,
       forgeToken,
+      githubToken,
     });
+    for (const w of result.warnings ?? []) {
+      process.stderr.write(`warning: ${w}\n`);
+    }
     let issuesSummary: Awaited<ReturnType<typeof importGitHubIssues>> | undefined;
     if (parsed.issues && src.github) {
       const slash = result.repo.indexOf('/');
@@ -441,7 +455,8 @@ async function run(): Promise<number> {
         forgeOwner,
         forgeRepo: result.name,
         forgeBranches: new Set(result.branches),
-        githubToken: process.env.GITHUB_TOKEN ?? '',
+        issueState: parsed.issues,
+        githubToken,
         forgeToken,
       });
       for (const w of issuesSummary.warnings) {

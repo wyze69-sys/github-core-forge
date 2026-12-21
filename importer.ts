@@ -5,6 +5,13 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
+
+const PACKAGE_VERSION: string = (() => {
+  const pkgPath = new URL('./package.json', import.meta.url);
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+  return pkg.version ?? '0.0.0';
+})();
 
 export const DEFAULT_MAX_IMPORT_BYTES = 200 * 1024 * 1024;
 
@@ -23,6 +30,10 @@ export interface ImportRepoOptions {
   depth?: number;
   maxSizeBytes?: number;
   forgeToken?: string;
+  githubToken?: string;
+  gitAvailable?: boolean;
+  tarballUrl?: string;
+  fetchFn?: typeof fetch;
 }
 
 export interface ImportRepoResult {
@@ -34,6 +45,8 @@ export interface ImportRepoResult {
   branches: string[];
   tags: string[];
   mirror_bytes: number;
+  mode?: 'git' | 'tarball';
+  warnings?: string[];
 }
 
 const GITHUB_SPEC_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
@@ -168,6 +181,199 @@ function errorMessage(status: number, data: unknown, text: string): string {
   return `HTTP ${status}: ${text.trim()}`;
 }
 
+function isGitAvailable(): boolean {
+  const res = spawnSync('git', ['--version'], { stdio: 'ignore' });
+  return res.error === undefined && res.status === 0;
+}
+
+function readTarString(buf: Buffer, start: number, end: number): string {
+  const slice = buf.subarray(start, end);
+  const nul = slice.indexOf(0);
+  return (nul === -1 ? slice : slice.subarray(0, nul)).toString('utf8');
+}
+
+function parsePaxPath(data: Buffer): string | null {
+  const text = data.toString('utf8');
+  let i = 0;
+  while (i < text.length) {
+    const sp = text.indexOf(' ', i);
+    if (sp === -1) break;
+    const len = Number(text.slice(i, sp));
+    if (!Number.isInteger(len) || len <= 0) break;
+    const rec = text.slice(sp + 1, i + len).replace(/\n$/, '');
+    if (rec.startsWith('path=')) return rec.slice(5);
+    i += len;
+  }
+  return null;
+}
+
+export function extractTarGz(gzBuf: Buffer, maxTotalBytes: number): { path: string; content: Buffer }[] {
+  const tar = gunzipSync(gzBuf);
+  const files: { path: string; content: Buffer }[] = [];
+  let offset = 0;
+  let totalBytes = 0;
+  let nextPathOverride: string | null = null;
+
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    offset += 512;
+    if (header.every((b) => b === 0)) break;
+
+    const rawName = readTarString(header, 0, 100);
+    const sizeText = readTarString(header, 124, 136).trim();
+    const size = sizeText === '' ? 0 : parseInt(sizeText, 8);
+    if (!Number.isFinite(size) || size < 0) throw new Error('invalid tar entry size');
+    const typeFlag = header[156] === 0 ? '0' : String.fromCharCode(header[156] as number);
+    const prefix = readTarString(header, 345, 500);
+    const dataEnd = offset + size;
+    const data = tar.subarray(offset, dataEnd);
+    offset += Math.ceil(size / 512) * 512;
+
+    if (typeFlag === 'L') {
+      nextPathOverride = data.toString('utf8').replace(/\0+$/, '');
+      continue;
+    }
+    if (typeFlag === 'x') {
+      const paxPath = parsePaxPath(data);
+      if (paxPath !== null) nextPathOverride = paxPath;
+      continue;
+    }
+    if (typeFlag === 'g') {
+      continue;
+    }
+
+    const combined = nextPathOverride ?? (prefix !== '' ? `${prefix}/${rawName}` : rawName);
+    nextPathOverride = null;
+
+    if (typeFlag !== '0') continue;
+
+    const normalized = combined.replace(/\\/g, '/').replace(/^\.\//, '');
+    const slash = normalized.indexOf('/');
+    if (slash === -1) continue;
+    const rel = normalized.slice(slash + 1);
+    if (rel === '' || rel.endsWith('/')) continue;
+    const parts = rel.split('/');
+    if (parts.some((p) => p === '' || p === '..')) continue;
+
+    totalBytes += size;
+    if (totalBytes > maxTotalBytes) {
+      throw new Error(
+        `extracted tarball size ${formatBytes(totalBytes)} exceeds limit ${formatBytes(maxTotalBytes)} (use --max-size to adjust)`,
+      );
+    }
+    files.push({ path: rel, content: Buffer.from(data) });
+  }
+
+  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return files;
+}
+
+async function importGitHubTarball(opts: {
+  source: string;
+  gh: { owner: string; repo: string };
+  baseUrl: string;
+  encOwner: string;
+  encRepo: string;
+  forgeOwner: string;
+  targetName: string;
+  branch?: string;
+  maxSizeBytes: number;
+  forgeToken: string;
+  githubToken: string;
+  tarballUrl?: string;
+  fetchFn: typeof fetch;
+}): Promise<ImportRepoResult> {
+  const { gh, baseUrl, encOwner, encRepo, forgeOwner, targetName, maxSizeBytes, forgeToken, githubToken, fetchFn } = opts;
+  let ref = opts.branch ?? '';
+  if (ref === '') {
+    const metaUrl = `https://api.github.com/repos/${encodeURIComponent(gh.owner)}/${encodeURIComponent(gh.repo)}`;
+    const metaRes = await fetchFn(metaUrl, { headers: githubHeaders(githubToken) });
+    if (!metaRes.ok) {
+      const text = await metaRes.text();
+      if (isRateLimitResponse(metaRes.status, metaRes.headers, text)) {
+        const resetAt = formatRateLimitReset(metaRes.headers);
+        throw new Error(`GitHub API rate limit hit (resets ${resetAt}). Set GITHUB_TOKEN for higher limits.`);
+      }
+      throw new Error(`GitHub API HTTP ${metaRes.status} for ${metaUrl}: ${text.trim()}`);
+    }
+    const meta = await metaRes.json() as { default_branch?: string };
+    ref = meta.default_branch && meta.default_branch !== '' ? meta.default_branch : 'main';
+  }
+
+  const tarUrl = opts.tarballUrl ?? `https://codeload.github.com/${encodeURIComponent(gh.owner)}/${encodeURIComponent(gh.repo)}/tar.gz/${encodeURIComponent(ref)}`;
+  const tarHeaders: Record<string, string> = { 'user-agent': `github-core-forge/${PACKAGE_VERSION}` };
+  if (githubToken !== '' && tarUrl.startsWith('https://codeload.github.com/')) {
+    tarHeaders.authorization = `Bearer ${githubToken}`;
+  }
+  const tarRes = await fetchFn(tarUrl, { headers: tarHeaders });
+  if (!tarRes.ok) {
+    const text = await tarRes.text();
+    if (isRateLimitResponse(tarRes.status, tarRes.headers, text)) {
+      const resetAt = formatRateLimitReset(tarRes.headers);
+      throw new Error(`GitHub tarball rate limit hit (resets ${resetAt}). Set GITHUB_TOKEN for higher limits.`);
+    }
+    throw new Error(`failed to download tarball (${tarUrl}): HTTP ${tarRes.status}`);
+  }
+  const tarGzBuf = Buffer.from(await tarRes.arrayBuffer());
+  if (tarGzBuf.length > maxSizeBytes) {
+    throw new Error(
+      `import size ${formatBytes(tarGzBuf.length)} exceeds limit ${formatBytes(maxSizeBytes)} (use --max-size to adjust)`,
+    );
+  }
+
+  const files = extractTarGz(tarGzBuf, maxSizeBytes);
+  const createRes = await forgeFetch(baseUrl, 'POST', '/api/v3/user/repos', forgeToken, {
+    name: targetName,
+    default_branch: ref,
+  }, fetchFn);
+  if (createRes.status < 200 || createRes.status >= 300) {
+    throw new Error(errorMessage(createRes.status, createRes.data, createRes.text));
+  }
+
+  try {
+    for (const file of files) {
+      const encodedPath = file.path.split('/').map(encodeURIComponent).join('/');
+      const putRes = await forgeFetch(
+        baseUrl,
+        'PUT',
+        `/api/v3/repos/${encOwner}/${encRepo}/contents/${encodedPath}`,
+        forgeToken,
+        {
+          branch: ref,
+          message: 'import from tarball',
+          content: file.content.toString('base64'),
+        },
+        fetchFn,
+      );
+      if (putRes.status < 200 || putRes.status >= 300) {
+        throw new Error(errorMessage(putRes.status, putRes.data, putRes.text));
+      }
+    }
+  } catch (err) {
+    try {
+      await forgeFetch(baseUrl, 'DELETE', `/api/v3/repos/${encOwner}/${encRepo}`, forgeToken, undefined, fetchFn);
+    } catch {
+      // Best-effort cleanup of partially imported repository.
+    }
+    throw err;
+  }
+
+  return {
+    ok: true,
+    source: opts.source,
+    repo: `${forgeOwner}/${targetName}`,
+    name: targetName,
+    default_branch: ref,
+    branches: [ref],
+    tags: [],
+    mirror_bytes: tarGzBuf.length,
+    mode: 'tarball',
+    warnings: [
+      'git not found on PATH; imported via GitHub tarball fallback (commit history, other branches, and tags were not preserved)',
+    ],
+  };
+}
+
 export async function importRepo(opts: ImportRepoOptions): Promise<ImportRepoResult> {
   const parsed = parseSource(opts.source);
   const targetName = opts.name ?? parsed.defaultName;
@@ -176,10 +382,12 @@ export async function importRepo(opts: ImportRepoOptions): Promise<ImportRepoRes
   }
   const baseUrl = opts.forgeUrl.replace(/\/+$/, '');
   const forgeToken = opts.forgeToken ?? '';
+  const githubToken = opts.githubToken ?? '';
   const maxSizeBytes = opts.maxSizeBytes ?? DEFAULT_MAX_IMPORT_BYTES;
+  const fetchFn = opts.fetchFn ?? fetch;
 
   // Identify forge owner and ensure target repo name does not already exist.
-  const userRes = await forgeFetch(baseUrl, 'GET', '/api/v3/user', forgeToken);
+  const userRes = await forgeFetch(baseUrl, 'GET', '/api/v3/user', forgeToken, undefined, fetchFn);
   if (userRes.status < 200 || userRes.status >= 300) {
     throw new Error(errorMessage(userRes.status, userRes.data, userRes.text));
   }
@@ -187,12 +395,36 @@ export async function importRepo(opts: ImportRepoOptions): Promise<ImportRepoRes
   const encOwner = encodeURIComponent(forgeOwner);
   const encRepo = encodeURIComponent(targetName);
 
-  const checkRes = await forgeFetch(baseUrl, 'GET', `/api/v3/repos/${encOwner}/${encRepo}`, forgeToken);
+  const checkRes = await forgeFetch(baseUrl, 'GET', `/api/v3/repos/${encOwner}/${encRepo}`, forgeToken, undefined, fetchFn);
   if (checkRes.status === 200) {
     throw new Error(`repository "${targetName}" already exists in the forge (use --name <other> to choose another name)`);
   }
   if (checkRes.status !== 404) {
     throw new Error(errorMessage(checkRes.status, checkRes.data, checkRes.text));
+  }
+
+  const hasGit = opts.gitAvailable ?? isGitAvailable();
+  if (!hasGit) {
+    if (parsed.kind !== 'github' || !parsed.github) {
+      throw new Error(
+        'git is not installed or not on PATH. Install Git (https://git-scm.com/downloads) to import non-GitHub repositories.',
+      );
+    }
+    return importGitHubTarball({
+      source: opts.source,
+      gh: parsed.github,
+      baseUrl,
+      encOwner,
+      encRepo,
+      forgeOwner,
+      targetName,
+      branch: opts.branch,
+      maxSizeBytes,
+      forgeToken,
+      githubToken,
+      tarballUrl: opts.tarballUrl,
+      fetchFn,
+    });
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-import-'));
@@ -312,6 +544,7 @@ export interface ImportIssuesOptions {
   forgeOwner: string;
   forgeRepo: string;
   forgeBranches: Set<string>;
+  issueState?: 'open' | 'all';
   githubToken?: string;
   forgeToken?: string;
   fetchFn?: typeof fetch;
@@ -383,10 +616,40 @@ function parseNextLink(header: string | null): string | null {
   return match?.[1] ?? null;
 }
 
+class RateLimitError extends Error {
+  resetAt: string;
+  constructor(resetAt: string, url: string) {
+    super(`GitHub API rate limit hit for ${url} (resets ${resetAt}). Set GITHUB_TOKEN for higher limits.`);
+    this.resetAt = resetAt;
+  }
+}
+
+function formatRateLimitReset(headers: Headers): string {
+  const reset = headers.get('x-ratelimit-reset');
+  if (reset !== null && /^\d+$/.test(reset.trim())) {
+    const ms = Number(reset.trim()) * 1000;
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  }
+  const retryAfter = headers.get('retry-after');
+  if (retryAfter !== null && /^\d+$/.test(retryAfter.trim())) {
+    return `in ${retryAfter.trim()}s`;
+  }
+  return 'unknown';
+}
+
+function isRateLimitResponse(status: number, headers: Headers, bodyText: string): boolean {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  if (headers.get('x-ratelimit-remaining') === '0') return true;
+  if (headers.has('retry-after')) return true;
+  return /rate limit/i.test(bodyText);
+}
+
 function githubHeaders(githubToken: string): Record<string, string> {
   const headers: Record<string, string> = {
     accept: 'application/vnd.github+json',
-    'user-agent': 'github-core-forge',
+    'x-github-api-version': '2022-11-28',
+    'user-agent': `github-core-forge/${PACKAGE_VERSION}`,
   };
   if (githubToken !== '') headers.authorization = `Bearer ${githubToken}`;
   return headers;
@@ -396,19 +659,18 @@ async function fetchGitHubPages<T>(
   initialUrl: string,
   githubToken: string,
   fetchFn: typeof fetch,
-  stopOnRateLimit = false,
-): Promise<{ items: T[]; rateLimited: boolean }> {
+): Promise<T[]> {
   const items: T[] = [];
   let nextUrl: string | null = initialUrl;
   let pages = 0;
   while (nextUrl !== null && pages < MAX_GITHUB_PAGES) {
     pages += 1;
     const res = await fetchFn(nextUrl, { headers: githubHeaders(githubToken) });
-    if ((res.status === 403 || res.status === 429) && stopOnRateLimit) {
-      return { items, rateLimited: true };
-    }
     if (!res.ok) {
       const text = await res.text();
+      if (isRateLimitResponse(res.status, res.headers, text)) {
+        throw new RateLimitError(formatRateLimitReset(res.headers), nextUrl);
+      }
       let detail = text.trim();
       try {
         const parsed = JSON.parse(text) as { message?: string };
@@ -416,10 +678,7 @@ async function fetchGitHubPages<T>(
       } catch {
         // Keep raw body text.
       }
-      const hint = res.status === 403 || res.status === 429
-        ? ' (rate limited? set GITHUB_TOKEN for higher limits)'
-        : '';
-      throw new Error(`GitHub API HTTP ${res.status} for ${nextUrl}: ${detail}${hint}`);
+      throw new Error(`GitHub API HTTP ${res.status} for ${nextUrl}: ${detail}`);
     }
     const page = await res.json() as unknown;
     if (!Array.isArray(page)) {
@@ -428,13 +687,14 @@ async function fetchGitHubPages<T>(
     items.push(...(page as T[]));
     nextUrl = parseNextLink(res.headers.get('link'));
   }
-  return { items, rateLimited: false };
+  return items;
 }
 
 export async function importGitHubIssues(opts: ImportIssuesOptions): Promise<ImportIssuesResult> {
   const fetchFn = opts.fetchFn ?? fetch;
   const githubToken = opts.githubToken ?? '';
   const forgeToken = opts.forgeToken ?? '';
+  const issueState = opts.issueState ?? 'all';
   const baseUrl = opts.forgeUrl.replace(/\/+$/, '');
   const encGhOwner = encodeURIComponent(opts.owner);
   const encGhRepo = encodeURIComponent(opts.repo);
@@ -443,54 +703,58 @@ export async function importGitHubIssues(opts: ImportIssuesOptions): Promise<Imp
   const forgeRepoPath = `/api/v3/repos/${encForgeOwner}/${encForgeRepo}`;
   const warnings: string[] = [];
 
-  const issuesUrl = `https://api.github.com/repos/${encGhOwner}/${encGhRepo}/issues?state=all&per_page=100&sort=created&direction=asc`;
-  const { items: rawIssues } = await fetchGitHubPages<GitHubIssue>(issuesUrl, githubToken, fetchFn);
-  const sortedIssues = [...rawIssues].sort((a, b) => a.number - b.number);
-
-  const hasPulls = sortedIssues.some((item) => item.pull_request !== undefined && item.pull_request !== null);
-  const prMap = new Map<number, GitHubPull>();
-  if (hasPulls) {
-    const pullsUrl = `https://api.github.com/repos/${encGhOwner}/${encGhRepo}/pulls?state=all&per_page=100&sort=created&direction=asc`;
-    const { items: rawPulls } = await fetchGitHubPages<GitHubPull>(pullsUrl, githubToken, fetchFn);
-    for (const pr of rawPulls) prMap.set(pr.number, pr);
-  }
-
-  const hasComments = sortedIssues.some((item) => (item.comments ?? 0) > 0);
-  const commentsByIssue = new Map<number, string[]>();
-  if (hasComments) {
-    const commentsUrl = `https://api.github.com/repos/${encGhOwner}/${encGhRepo}/issues/comments?per_page=100&sort=created&direction=asc`;
-    const { items: rawComments, rateLimited } = await fetchGitHubPages<GitHubComment>(
-      commentsUrl,
-      githubToken,
-      fetchFn,
-      true,
-    );
-    if (rateLimited) {
-      warnings.push('stopped fetching issue comments due to GitHub API rate limit (set GITHUB_TOKEN for higher limits)');
-    }
-    for (const c of rawComments) {
-      const m = /\/issues\/(\d+)$/.exec(c.issue_url ?? '');
-      if (!m || m[1] === undefined) continue;
-      const issueNum = Number(m[1]);
-      let list = commentsByIssue.get(issueNum);
-      if (list === undefined) {
-        list = [];
-        commentsByIssue.set(issueNum, list);
-      }
-      list.push(appendProvenance(c.body, {
-        login: c.user?.login,
-        createdAt: c.created_at,
-        htmlUrl: c.html_url,
-      }));
-    }
-  }
-
-  const createdLabels = new Set<string>();
   let imported = 0;
   let prsImported = 0;
   let prsSkipped = 0;
   let commentsImported = 0;
   let labelsCreated = 0;
+
+  let sortedIssues: GitHubIssue[];
+  const prMap = new Map<number, GitHubPull>();
+  const commentsByIssue = new Map<number, string[]>();
+
+  try {
+    const issuesUrl = `https://api.github.com/repos/${encGhOwner}/${encGhRepo}/issues?state=${issueState}&per_page=100&sort=created&direction=asc`;
+    const rawIssues = await fetchGitHubPages<GitHubIssue>(issuesUrl, githubToken, fetchFn);
+    sortedIssues = [...rawIssues].sort((a, b) => a.number - b.number);
+
+    const hasPulls = sortedIssues.some((item) => item.pull_request !== undefined && item.pull_request !== null);
+    if (hasPulls) {
+      const pullsUrl = `https://api.github.com/repos/${encGhOwner}/${encGhRepo}/pulls?state=${issueState}&per_page=100&sort=created&direction=asc`;
+      const rawPulls = await fetchGitHubPages<GitHubPull>(pullsUrl, githubToken, fetchFn);
+      for (const pr of rawPulls) prMap.set(pr.number, pr);
+    }
+
+    const hasComments = sortedIssues.some((item) => (item.comments ?? 0) > 0);
+    if (hasComments) {
+      const commentsUrl = `https://api.github.com/repos/${encGhOwner}/${encGhRepo}/issues/comments?per_page=100&sort=created&direction=asc`;
+      const rawComments = await fetchGitHubPages<GitHubComment>(commentsUrl, githubToken, fetchFn);
+      for (const c of rawComments) {
+        const m = /\/issues\/(\d+)$/.exec(c.issue_url ?? '');
+        if (!m || m[1] === undefined) continue;
+        const issueNum = Number(m[1]);
+        let list = commentsByIssue.get(issueNum);
+        if (list === undefined) {
+          list = [];
+          commentsByIssue.set(issueNum, list);
+        }
+        list.push(appendProvenance(c.body, {
+          login: c.user?.login,
+          createdAt: c.created_at,
+          htmlUrl: c.html_url,
+        }));
+      }
+    }
+  } catch (err) {
+    if (err instanceof RateLimitError) {
+      throw new Error(
+        `GitHub API rate limit hit (resets ${err.resetAt}). Set GITHUB_TOKEN for higher limits. code import succeeded; imported ${imported} issue(s), ${prsImported} PR(s), ${commentsImported} comment(s) before rate limit.`,
+      );
+    }
+    throw err;
+  }
+
+  const createdLabels = new Set<string>();
 
   const ensureLabels = async (labels: (string | GitHubLabel)[] | undefined): Promise<string[]> => {
     const names: string[] = [];
