@@ -46,5 +46,6 @@ fs.mkdirSync(DIST_EXAMPLES_DIR, { recursive: true });
 
 const srcCount = compileDir(SRC_DIR, DIST_DIR, true);
 const examplesCount = compileDir(EXAMPLES_DIR, DIST_EXAMPLES_DIR, false);
+fs.copyFileSync(path.join(EXAMPLES_DIR, 'minimal-agent.mjs'), path.join(DIST_EXAMPLES_DIR, 'minimal-agent.mjs'));
 
-process.stdout.write(`built ${srcCount} src and ${examplesCount} example module(s) into dist/\n`);
+process.stdout.write(`built ${srcCount} src and ${examplesCount} example module(s) (copied minimal-agent.mjs) into dist/\n`);
