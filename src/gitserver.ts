@@ -429,7 +429,7 @@ async function receivePack(store: Store, req: IncomingMessage, res: ServerRespon
       continue;
     }
     const target = readObject(repo, command.newOid);
-    if (target === null || (target.type !== 'commit' && target.type !== 'tag')) {
+    if (target === null || (target.type !== 'commit' && (isBranch || target.type !== 'tag'))) {
       report.push(`ng ${command.ref} bad object`);
       pendingTraces.push({
         op: 'push.pushed',
@@ -495,7 +495,7 @@ async function receivePack(store: Store, req: IncomingMessage, res: ServerRespon
             });
             continue;
           }
-        } else {
+        } else if (!isBranch) {
           report.push(`ng ${command.ref} non-fast-forward`);
           pendingTraces.push({
             op: 'push.pushed',
@@ -510,6 +510,10 @@ async function receivePack(store: Store, req: IncomingMessage, res: ServerRespon
           });
           continue;
         }
+        // Receive-pack has no force flag. Git clients check fast-forwards and
+        // leases before sending an update; the old OID check above guards
+        // against changes since advertisement. Unprotected branches allow
+        // non-fast-forward updates, which are recorded as forced below.
       } else if (protection !== undefined && protection.requiredPullRequestReviews !== null) {
         report.push(`ng ${command.ref} protected branch hook declined: changes must be made through a pull request`);
         pendingTraces.push({
