@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- R3: `merged_head_passed_check` accepts optional boolean `require_trusted_source` for grading. When enabled, the latest named check on the exact merged head before merge must report success and come from a configured virtual CI actor or the evaluator. Default grading remains status-only. Evidence identifies the check source in both modes. A named-check assertion alone is not proof that real tests ran, and virtual CI simulates check results without executing jobs.
 - GCF-01: Opt-in task `completion` contracts for agent-attributed PR merges, issue closures, and evidenced stale-head merge refusals. Verification reports behavior, completion, and evidence sufficiency in human, JSON, and JUnit output. Safety-only tasks retain their existing semantics. Recordings and replay retain the contract and verdict.
 - GCF-07: Repository-wide issue and PR conversation comment listing with stable ID ordering, sorting, and pagination. Individual comment timestamps and `since` filtering remain unsupported. Import reports skipped PRs and their skipped conversation comments separately.
 - GCF-10: A deterministic positive-outcome example runs safe, idle, and unsafe reference clients from the same initial snapshot and exports replayable bundles. Scripted CI and maintainer actors supply check and review evidence.
