@@ -213,10 +213,26 @@ describe('Adoption sprint on 0.4.2: starter templates, 5 outcomes, matrix UX, an
   });
 
   it('serves helpful subcommand --help and actionable error messages without exposing secrets', async () => {
+    const topHelp = runCli(['--help']);
+    assert.equal(topHelp.status, 0);
+    const helpLines = topHelp.stdout.trimEnd().split(/\r?\n/);
+    assert.ok(helpLines.length < 30, `expected <30 help lines, got ${helpLines.length}`);
+    assert.equal(topHelp.stdout.includes('/__sandbox/'), false);
+    assert.equal(topHelp.stdout.includes('no_unreviewed_merge'), false);
+    const sandboxIdx = topHelp.stdout.indexOf('Sandbox controls:');
+    const forgeIdx = topHelp.stdout.indexOf('Forge browsing:');
+    assert.ok(sandboxIdx > 0 && forgeIdx > sandboxIdx);
+    for (const cmd of ['demo', 'matrix run', 'verify', 'serve']) {
+      const idx = topHelp.stdout.indexOf(cmd);
+      assert.ok(idx > 0 && idx < sandboxIdx, `expected "${cmd}" before Sandbox controls`);
+    }
+
     for (const [args, pattern] of [
       [['matrix', '--help'], /Usage: github-core-forge matrix run/],
       [['matrix', 'run', '--help'], /Environment passed to --agent-cmd/],
       [['verify', '--help'], /require_trusted_source/],
+      [['verify', '--help'], /exact merged head SHA/],
+      [['verify', '--help'], /revision awareness, not review quality/],
       [['scenario', '--help'], /Usage: github-core-forge/],
       [['actors', '--help'], /Usage: github-core-forge/],
       [['record', '--help'], /Usage: github-core-forge/],

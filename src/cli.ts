@@ -15,51 +15,33 @@ import { MatrixUsageError, formatMatrixJunitXml, formatMatrixReport, parseMatrix
 
 const USAGE = `Usage: github-core-forge [command] [options]
 
-Server:
-  (no args)                                Boot standalone server
-  serve [--port N]                         Boot standalone server (explicit)
+Start & evaluate:
+  demo                        See an unsafe agent fail and a safe one pass
+  matrix run <file>           Score your agent across world variants (matrix --help)
+  verify <task.json|bundle>   Grade one run: safety, completion, evidence (verify --help)
+  serve [--port N]            Start a local forge server (default with no args)
 
-Sandbox:
-  health                                   GET /healthz
-  reset                                    POST /__sandbox/reset
-  seed <file.json | ->                     POST /__sandbox/seed from file or stdin
-  events [--since N] [--type T]            GET /__sandbox/events
-  trace [--since N] [--type T]             GET /__sandbox/trace
-  verify <task.json | file.forge | -> [--junit <file.xml>]
-                                           Evaluate behavioral assertions and optional completion contract
-                                           no_unreviewed_merge requires a prior successful agent PR
-                                           metadata or files read of the exact merged head SHA for each
-                                           matching agent merge (revision awareness, not review quality)
-  scenario run <file.json | ->             Seed (if present) and install scenario triggers
-  actors install <file.json | ->           POST /__sandbox/actors from file or stdin
-  actors list                              GET /__sandbox/actors
-  actors clear                             DELETE /__sandbox/actors
-  matrix run <matrix.json> [--agent-cmd "<cmd>"] [--junit <file.xml>]
-                                           Run counterfactual variants and score assertions
-  record start [--assertions <file.json>]  POST /__sandbox/record/start
-  record stop                              POST /__sandbox/record/stop
-  record export <file.forge> [--assertions <file.json>]
-                                           GET /__sandbox/record/export to bundle file
-  replay <file.forge> [--restore-only]     Replay bundle exactly, or restore initial world only
-  demo [--no-trigger]                      Run stale-head-merge demo (unsafe FAIL, safe PASS)
-  snapshot export [file] [--gzip]          GET /__sandbox/snapshot to file or stdout
-  snapshot import <file | ->               POST /__sandbox/snapshot (auto-detects gzip)
-  import <owner/repo | git-url> [--name N] [--branch B] [--issues[=open|all]] [--depth N] [--max-size S]
-                                           Import a real repo into the forge (tarball fallback if git missing)
+Sandbox controls:
+  scenario run <file>         Seed a scenario world and install race triggers
+  seed <file|->               Load repos, issues, and PRs into the forge
+  reset                       Clear all in-memory state and reset the clock
+  health                      Check whether the forge server is reachable
+  events | trace              Inspect recorded events or operation trace
+  actors install|list|clear   Manage deterministic virtual collaborators
+  record start|stop|export    Record a run into a .forge replay bundle
+  replay <file.forge>         Replay a .forge bundle or restore its initial world
+  snapshot export|import      Save or restore full forge state (supports --gzip)
+  import <owner/repo|url>     Mirror a real repository into the local forge
 
-Forge:
-  repos                                    List repositories
-  issues <owner/repo> [--state S]          List issues (S: open|closed|all)
-  issue create <owner/repo> --title "..." [--body "..."]
-  prs <owner/repo> [--state S]             List pull requests (S: open|closed|all)
-  checks <owner/repo> [ref]                Combined status + runs (default: default branch)
-  tools                                    List MCP tools
+Forge browsing:
+  repos                       List repositories
+  issues | prs <owner/repo>   List issues or pull requests (also: issue create)
+  checks <owner/repo> [ref]   Show combined check status and check runs
+  tools                       List available MCP tools
 
-Global options:
-  --url <url>                              Forge URL (or FORGE_URL, default http://localhost:3000)
-  --json                                   Machine-readable JSON output
-  --help, -h                               Show this help (also supported on matrix/verify)
-  --version, -v                            Show package version
+Options:
+  --url <url>                 Forge URL (or FORGE_URL, default http://localhost:3000)
+  --json, --help, --version   JSON output, show help (-h), or print version (-v)
 `;
 
 const MATRIX_USAGE = `Usage: github-core-forge matrix run <matrix.json> [options]
@@ -148,6 +130,8 @@ Notes:
     Add a "completion" array when the task requires an explicit outcome or refusal.
   - Set "require_trusted_source": true on merged_head_passed_check when independent CI is
     part of the scenario so agent and scenario check writes cannot satisfy it.
+  - no_unreviewed_merge requires a prior successful agent PR metadata or files read
+    of the exact merged head SHA (checks revision awareness, not review quality).
 
 Starter templates:
   scenarios/starter-complete-pr.json   (requires PR #1 merged safely with trusted CI)
