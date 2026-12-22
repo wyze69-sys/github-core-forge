@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.4.1] - 2026-12-22
 
 ### Fixed
 
@@ -11,6 +11,14 @@ All notable changes to this project are documented here. The format follows [Kee
 - Recording boundary: `actors_install`, `actors_clear`, and `scenario_clear` are now recorded and replayed alongside `scenario_install`; `POST /__sandbox/reset`, `POST /__sandbox/seed`, and `POST /__sandbox/snapshot` return HTTP `409 Conflict` while recording is active.
 - Matrix, demo, and replay internal servers bind loopback (`127.0.0.1`) with fresh per-run `randomBytes(24)` credentials (no hardcoded tokens in `src/`); identical non-empty agent and evaluator credentials are rejected; matrix agent subprocesses receive a strict env allowlist without `FORGE_EVALUATOR_TOKEN`, `FORGE_VARIANT`, or unrelated parent secrets.
 - Rewrote `README.md` quickstart demo-first with explicit `PORT=3000` (bash and PowerShell), checkout CLI paths, seeded-scenario overwrite warning with snapshot backup/restore, safety-vs-completion guidance, recording mutation boundary notes, matrix env hygiene details, and Python `FORGE_BIN` usage; aligned `COMPATIBILITY.md`.
+- GitHub PR import validates source repository identity for both refs and checks the mirrored head SHA when provided, skipping fork PRs and ambiguous or mismatched refs with specific warnings.
+- Push changed-path tracking, PR file diffs, and three-way merges now account for file-mode changes, including executable-bit-only changes in `changed_paths_within` grading.
+- Rebase merges always rewrite head-only commits with new SHAs and deterministic committer metadata, preserving authors and messages, flattening merge history with its recorded resolutions, and checking for conflicts before mutating state.
+- Clarified `no_unreviewed_merge` as a revision-awareness assertion requiring a prior successful agent PR metadata or files read of the exact merged head SHA. Updated documentation and verification output with full SHA and operation evidence.
+
+### Added
+
+- Cross-feature packaging regression test verifies that the npm tarball includes compiled JavaScript entry points and scenario fixtures and excludes TypeScript source.
 
 ## [0.4.0] - 2026-12-22
 
