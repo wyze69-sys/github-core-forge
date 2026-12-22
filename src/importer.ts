@@ -582,6 +582,7 @@ export interface ImportIssuesResult {
   prs_imported: number;
   prs_skipped: number;
   comments_imported: number;
+  comments_skipped: number;
   labels_created: number;
   warnings: string[];
 }
@@ -743,6 +744,7 @@ export async function importGitHubIssues(opts: ImportIssuesOptions): Promise<Imp
   let prsImported = 0;
   let prsSkipped = 0;
   let commentsImported = 0;
+  let commentsSkipped = 0;
   let labelsCreated = 0;
 
   let sortedIssues: GitHubIssue[];
@@ -878,6 +880,7 @@ export async function importGitHubIssues(opts: ImportIssuesOptions): Promise<Imp
       }
       if (skipReason !== undefined) {
         prsSkipped += 1;
+        commentsSkipped += commentsByIssue.get(item.number)?.length ?? 0;
         warnings.push(`skipped PR #${item.number} (${headRef || '?'} -> ${baseRef || '?'}): ${skipReason}`);
         continue;
       }
@@ -958,6 +961,7 @@ export async function importGitHubIssues(opts: ImportIssuesOptions): Promise<Imp
     prs_imported: prsImported,
     prs_skipped: prsSkipped,
     comments_imported: commentsImported,
+    comments_skipped: commentsSkipped,
     labels_created: labelsCreated,
     warnings,
   };

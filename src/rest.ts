@@ -196,7 +196,12 @@ function sendPage<T>(
   const origin = originOf(req);
   const base = `${origin}${url.pathname}`;
   const links: string[] = [];
-  const linkUrl = (p: number): string => `<${base}?per_page=${perPage}&page=${p}>`;
+  const params = new URLSearchParams(url.searchParams);
+  params.set('per_page', String(perPage));
+  const linkUrl = (p: number): string => {
+    params.set('page', String(p));
+    return `<${base}?${params}>`;
+  };
   if (page < totalPages) {
     links.push(`${linkUrl(page + 1)}; rel="next"`, `${linkUrl(totalPages)}; rel="last"`);
   }
@@ -815,6 +820,35 @@ async function routeIssues(
       return true;
     }
     return false;
+  }
+
+  // /issues/comments — repository-wide conversation comments, including PRs.
+  if (parts.length === 5 && parts[4] === 'comments') {
+    if (method !== 'GET') return false;
+    const sort = url.searchParams.get('sort');
+    const direction = url.searchParams.get('direction');
+    if (sort !== null && sort !== 'created' && sort !== 'updated') {
+      validationFailed(res, 'IssueComment', 'sort', 'invalid');
+      return true;
+    }
+    if (sort !== null && direction !== null && direction !== 'asc' && direction !== 'desc') {
+      validationFailed(res, 'IssueComment', 'direction', 'invalid');
+      return true;
+    }
+    if (url.searchParams.has('since')) {
+      validationFailed(res, 'IssueComment', 'since', 'invalid', 'Per-comment timestamps are not stored');
+      return true;
+    }
+    const comments = [...repo.issues.values()].flatMap((issue) =>
+      issue.comments.map((comment) => ({ number: issue.number, comment })),
+    );
+    // Comment IDs are stable across snapshots. Creation/update timestamps are
+    // synthetic, so both sort modes use ID order rather than wall-clock order.
+    comments.sort((a, b) => a.comment.id - b.comment.id || a.number - b.number || a.comment.seq - b.comment.seq);
+    if (sort !== null && direction === 'desc') comments.reverse();
+    sendPage(res, req, url, comments, ({ number, comment }) => commentJson(store, repo, number, comment, origin));
+    store.recordTrace({ op: 'comment.read', surface: 'rest', actor, repo: repo.name, status: 200, details: { count: comments.length } });
+    return true;
   }
 
   const number = Number(parts[4]);

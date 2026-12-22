@@ -982,7 +982,7 @@ async function run(): Promise<number> {
       );
       if (issuesSummary) {
         process.stdout.write(
-          `issues=${issuesSummary.imported}  prs=${issuesSummary.prs_imported}  prs_skipped=${issuesSummary.prs_skipped}  comments=${issuesSummary.comments_imported}  labels=${issuesSummary.labels_created}\n`,
+          `issues=${issuesSummary.imported}  prs=${issuesSummary.prs_imported}  prs_skipped=${issuesSummary.prs_skipped}  comments=${issuesSummary.comments_imported}  comments_skipped=${issuesSummary.comments_skipped}  labels=${issuesSummary.labels_created}\n`,
         );
       }
     }
