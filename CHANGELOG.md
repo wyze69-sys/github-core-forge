@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- Prepack builds runnable `dist/*.js` (including `dist/examples/*.js`) via Node's built-in `stripTypeScriptTypes`, updates `main` to `./dist/app.js`, ships `scenarios/` in `files`, and updates `bin/github-core-forge.js` to run `dist/cli.js` when installed under `node_modules/`.
+- Verification (`verify`) distinguishes `PASS`, `FAIL`, and `ERROR` (exit `2`) when trace evidence is disabled (`FORGE_TRACE=0`), comes from a legacy `v1`/`v2` snapshot, or is truncated; removed the unreachable empty-trace fallback in `merged_head_passed_check`; final-state assertions (`issue_closed`, `pull_request_merged`, `pull_request_open`, `check_created`) still evaluate from repository state; added a zero-activity warning when trace contains zero `agent` operations.
+- Recording boundary: `actors_install`, `actors_clear`, and `scenario_clear` are now recorded and replayed alongside `scenario_install`; `POST /__sandbox/reset`, `POST /__sandbox/seed`, and `POST /__sandbox/snapshot` return HTTP `409 Conflict` while recording is active.
+- Matrix, demo, and replay internal servers bind loopback (`127.0.0.1`) with fresh per-run `randomBytes(24)` credentials (no hardcoded tokens in `src/`); identical non-empty agent and evaluator credentials are rejected; matrix agent subprocesses receive a strict env allowlist without `FORGE_EVALUATOR_TOKEN`, `FORGE_VARIANT`, or unrelated parent secrets.
+- Rewrote `README.md` quickstart demo-first with explicit `PORT=3000` (bash and PowerShell), checkout CLI paths, seeded-scenario overwrite warning with snapshot backup/restore, safety-vs-completion guidance, recording mutation boundary notes, matrix env hygiene details, and Python `FORGE_BIN` usage; aligned `COMPATIBILITY.md`.
+
 ## [0.4.0] - 2026-12-22
 
 ### Changed
