@@ -2406,45 +2406,34 @@ export function performPullMerge(
     const extraParents = headTip !== baseTip ? [headTip] : [];
     mergeSha = commitTree(repo, pull.baseRef, mergedTree, message, forgeAuthor(store), extraParents);
   } else {
-    if (isAncestor(repo, baseTip, headTip)) {
-      if (protectionCheck.mergeBlockedReason !== null) return { status: 'blocked', reason: protectionCheck.mergeBlockedReason };
-      repo.refs.set(branchRef(pull.baseRef), headTip);
-      mergeSha = headTip;
-    } else {
-      const commits = commitsExclusive(repo, headTip, baseTip);
-      if (commits.length === 0) {
-        if (protectionCheck.mergeBlockedReason !== null) return { status: 'blocked', reason: protectionCheck.mergeBlockedReason };
-        mergeSha = baseTip;
-      } else {
-        // Pure pre-flight replay: verify every commit applies cleanly before mutating store or clock.
-        let currentFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
-        const replayed: { files: Map<string, { sha: string; mode: string }>; orig: CommitRec }[] = [];
-        for (const sha of commits) {
-          const obj = readObject(repo, sha);
-          if (obj === null || obj.type !== 'commit') return { status: 'conflict' };
-          const orig = parseCommit(obj.data);
-          if (orig.parents.length > 1) continue;
-          const parentSha = orig.parents[0] ?? null;
-          const parentFiles = parentSha === null ? new Map() : listFiles(repo, tipTree(repo, parentSha) ?? '');
-          const commitFiles = listFiles(repo, orig.tree);
-          const step = threeWayMerge(parentFiles, commitFiles, currentFiles);
-          if (step.conflicts.length > 0) return { status: 'conflict' };
-          replayed.push({ files: step.files, orig });
-          currentFiles = step.files;
-        }
-        if (protectionCheck.mergeBlockedReason !== null) return { status: 'blocked', reason: protectionCheck.mergeBlockedReason };
-        let currentTip = baseTip;
-        for (const { files, orig } of replayed) {
-          const treeSha = buildTreeFromFiles(repo, files);
-          const who = forgeAuthor(store);
-          const committer = ident(who.name, who.email, who.tsSeconds);
-          const author = orig.author !== '' ? orig.author : committer;
-          currentTip = writeCommit(repo, { tree: treeSha, parents: [currentTip], author, committer, message: orig.message });
-        }
-        repo.refs.set(branchRef(pull.baseRef), currentTip);
-        mergeSha = currentTip;
-      }
+    const commits = commitsExclusive(repo, headTip, baseTip);
+    // Pure pre-flight replay: verify every commit applies cleanly before mutating store or clock.
+    let currentFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
+    const replayed: { files: Map<string, { sha: string; mode: string }>; orig: CommitRec }[] = [];
+    for (const sha of commits) {
+      const obj = readObject(repo, sha);
+      if (obj === null || obj.type !== 'commit') return { status: 'conflict' };
+      const orig = parseCommit(obj.data);
+      const [parentFiles = new Map(), ...otherParents] = orig.parents.map((parent) => listFiles(repo, tipTree(repo, parent) ?? ''));
+      const commitFiles = listFiles(repo, orig.tree);
+      const step = threeWayMerge(parentFiles, commitFiles, currentFiles, ...otherParents);
+      if (step.conflicts.length > 0) return { status: 'conflict' };
+      replayed.push({ files: step.files, orig });
+      currentFiles = step.files;
     }
+    if (protectionCheck.mergeBlockedReason !== null) return { status: 'blocked', reason: protectionCheck.mergeBlockedReason };
+    let currentTip = baseTip;
+    for (const { files, orig } of replayed) {
+      const treeSha = buildTreeFromFiles(repo, files);
+      const who = forgeAuthor(store);
+      let committer = ident(who.name, who.email, who.tsSeconds);
+      // An imported commit may already have the same identity and logical timestamp.
+      if (committer === orig.committer) committer = ident(who.name, who.email, store.tickSeconds());
+      const author = orig.author !== '' ? orig.author : committer;
+      currentTip = writeCommit(repo, { tree: treeSha, parents: [currentTip], author, committer, message: orig.message });
+    }
+    repo.refs.set(branchRef(pull.baseRef), currentTip);
+    mergeSha = currentTip;
   }
 
   pull.state = 'closed';

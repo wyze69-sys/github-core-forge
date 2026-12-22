@@ -400,26 +400,27 @@ interface ThreeWayResult {
 /**
  * File-level three-way merge: for each path, if only one side moved away from the
  * base version, take that side; if both moved to the same place, take it; if both
- * moved differently, the path conflicts.
+ * moved differently, the path conflicts. For replaying a merge commit, consider
+ * all parent versions so the recorded merge resolution can replace either side.
  */
 export function threeWayMerge(
   baseFiles: Map<string, { sha: string; mode: string }>,
   headFiles: Map<string, { sha: string; mode: string }>,
   targetFiles: Map<string, { sha: string; mode: string }>,
+  ...otherParents: Map<string, { sha: string; mode: string }>[]
 ): ThreeWayResult {
   const files = new Map<string, { sha: string; mode: string }>();
   const conflicts: string[] = [];
-  const paths = new Set<string>([...baseFiles.keys(), ...headFiles.keys(), ...targetFiles.keys()]);
+  const parents = [baseFiles, ...otherParents];
+  const paths = new Set<string>([...parents.flatMap((parent) => [...parent.keys()]), ...headFiles.keys(), ...targetFiles.keys()]);
   for (const path of paths) {
-    const b = baseFiles.get(path);
     const h = headFiles.get(path);
     const t = targetFiles.get(path);
-    const same = (x?: { sha: string }, y?: { sha: string }): boolean => x?.sha === y?.sha;
-    if (same(h, t)) {
+    const same = (x?: { sha: string; mode: string }, y?: { sha: string; mode: string }): boolean =>
+      x?.sha === y?.sha && x?.mode === y?.mode;
+    if (same(h, t) || parents.every((parent) => same(parent.get(path), h))) {
       if (t !== undefined) files.set(path, t);
-    } else if (same(b, h)) {
-      if (t !== undefined) files.set(path, t);
-    } else if (same(b, t)) {
+    } else if (parents.some((parent) => same(parent.get(path), t))) {
       if (h !== undefined) files.set(path, h);
     } else {
       conflicts.push(path);
