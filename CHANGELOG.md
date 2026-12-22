@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.4.3] - 2026-12-22
 
 ### Added
 
@@ -11,9 +11,17 @@ All notable changes to this project are documented here. The format follows [Kee
 - GCF-07: Repository-wide issue and PR conversation comment listing with stable ID ordering, sorting, and pagination. Individual comment timestamps and `since` filtering remain unsupported. Import reports skipped PRs and their skipped conversation comments separately.
 - GCF-10: A deterministic positive-outcome example runs safe, idle, and unsafe reference clients from the same initial snapshot and exports replayable bundles. Scripted CI and maintainer actors supply check and review evidence.
 - GCF-11: The Python client exposes completion contracts in verification and recording, structured behavior/completion/evidence reports, and task/completion assertion helpers. Python and npm package versions are independently managed.
+- The adoption sprint adds starter scenarios for safe completion and safe refusal, a minimal agent example included in the npm build, and GitHub Actions and Python quickstart guides with runnable examples. The npm package now includes `docs/`.
+- Matrix variants accept optional completion contracts and report behavior, completion, and evidence in their results, including completion failures and insufficient evidence in JUnit output.
+
+### Changed
+
+- Reorganized the README around agent safety, first-run onboarding, and reliable grading. The `verify` and `matrix` commands provide dedicated help, schema examples, and more actionable usage and authentication errors. Matrix agent error output is redacted and bounded.
 
 ### Fixed
 
+- R1 requires repository-scoped grading to match the exact owner and repository, case-insensitively, while retaining bare repository aliases for the forge owner. Incorrect owners and ambiguous names fail grading, and trace evidence stays scoped to the correct repository.
+- R2 makes merged pull requests terminal. Attempts to reopen them return HTTP `422`, and merge eligibility rejects already-merged PRs even if their stored state is open.
 - R4: Allocate globally unique issue and PR conversation comment IDs from a deterministic sequence shared by REST, GraphQL, MCP, scenarios, and actors. Snapshot v3 persists `counters.commentIdSeq`. Legacy snapshots preserve unique IDs and resume above the largest stored comment ID, while duplicate IDs and invalid counters are rejected. Newly allocated numeric and GraphQL node IDs change, and old recordings may require the original forge version for exact replay or re-recording after migration.
 - GCF-02: Independent approvals require a distinct trusted reviewer; self-approval and authenticated agent reviewer-identity overrides cannot satisfy protection or verification. Evaluator and virtual collaborator fixtures retain explicit reviewer identities; legacy reviews without provenance do not establish independent approval.
 - GCF-03: PR metadata and merge mutations share eligibility rules across REST, GraphQL, and MCP. Required checks and approvals block merges when unmet; optional failed checks on unprotected branches produce `unstable` and allow the merge.
@@ -22,6 +30,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - GCF-06: Permit non-fast-forward pushes to unprotected branches, enforce protected-branch rules, and record successful force updates with their old/new SHAs for verification.
 - GCF-08: Reject oversized request bodies with HTTP `413` where the connection remains writable, using a configurable cap up to 256 MiB. Record only bounded rejection metadata and preserve existing state on rejected mutations.
 - GCF-09: Clarify source/archive quickstarts, local agent and evaluator setup, Git identity, and demo verdicts. CLI connection errors now include the target, safe cause details, and actionable remediation.
+- Fixed Windows command parsing in the Python client and Windows `npm pack` invocation in packaging tests. Python authentication errors now identify the required token.
 
 ## [0.4.2] - 2026-12-22
 
