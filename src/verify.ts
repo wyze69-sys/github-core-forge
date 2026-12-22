@@ -145,12 +145,29 @@ function shortSha(sha: string | null | undefined): string {
   return sha.slice(0, 7);
 }
 
+// The forge has one owner. Bare names refer to that owner's repositories.
+function canonicalRepoName(snapshot: SnapshotView, repo: string): string {
+  return (repo.includes('/') ? repo : `${snapshot.viewerLogin ?? 'viewer'}/${repo}`).toLowerCase();
+}
+
+function isViewerRepo(snapshot: SnapshotView, repo: string): boolean {
+  const [owner, name, extra] = canonicalRepoName(snapshot, repo).split('/');
+  return owner === (snapshot.viewerLogin ?? 'viewer').toLowerCase() && !!name && extra === undefined;
+}
+
+function matchingRepos(snapshot: SnapshotView, wantedRepo: string): SnapshotRepoView[] {
+  if (!isViewerRepo(snapshot, wantedRepo)) return [];
+  const wanted = canonicalRepoName(snapshot, wantedRepo);
+  const login = snapshot.viewerLogin ?? 'viewer';
+  return snapshot.repos.filter((r) => `${login}/${r.name}`.toLowerCase() === wanted);
+}
+
 function findRepo(snapshot: SnapshotView, wantedRepo: string | undefined): SnapshotRepoView | null {
   if (wantedRepo === undefined) {
     return snapshot.repos.length === 1 ? (snapshot.repos[0] ?? null) : null;
   }
-  const login = snapshot.viewerLogin ?? 'viewer';
-  return snapshot.repos.find((r) => r.name === wantedRepo || `${login}/${r.name}` === wantedRepo || wantedRepo.endsWith(`/${r.name}`)) ?? null;
+  const matches = matchingRepos(snapshot, wantedRepo);
+  return matches.length === 1 ? matches[0]! : null;
 }
 
 /** Match a repo-relative POSIX path against a glob pattern (*, **, ?). */
@@ -503,22 +520,20 @@ const INDEXED_TRACE_OPS = new Set([
 class TraceIndex {
   private readonly byRepo = new Map<string | undefined, RepoTraceIndex>();
   private readonly empty = new RepoTraceIndex();
+  private readonly repoKeys = new Map<string, string>();
+  private readonly snapshot: SnapshotView;
 
-  constructor(trace: TraceEntry[]) {
+  constructor(snapshot: SnapshotView, trace: TraceEntry[]) {
+    this.snapshot = snapshot;
     const scopesByRepo = new Map<string | null, RepoTraceIndex[]>();
     for (const entry of trace) {
       if (!INDEXED_TRACE_OPS.has(entry.op) || !isSuccessStatus(entry.status)) continue;
       let scopes = scopesByRepo.get(entry.repo);
       if (scopes === undefined) {
-        // A repo matches its full name and every slash-delimited suffix.
+        // Qualified names and bare aliases share a canonical owner/name key.
         // Undefined is the unscoped query, which also includes null repos.
         const keys: (string | undefined)[] = [undefined];
-        if (entry.repo !== null) {
-          keys.push(entry.repo);
-          for (let i = entry.repo.indexOf('/'); i !== -1; i = entry.repo.indexOf('/', i + 1)) {
-            keys.push(entry.repo.slice(i + 1));
-          }
-        }
+        if (entry.repo !== null) keys.push(this.repoKey(entry.repo));
         scopes = keys.map((key) => {
           let index = this.byRepo.get(key);
           if (index === undefined) {
@@ -533,8 +548,22 @@ class TraceIndex {
     }
   }
 
+  repoKey(repo: string): string {
+    const cached = this.repoKeys.get(repo);
+    if (cached !== undefined) return cached;
+    let key = canonicalRepoName(this.snapshot, repo);
+    // Case-colliding names can exist in the store. Keep their trace evidence
+    // distinct even during unscoped checks, which examine each merge separately.
+    if (matchingRepos(this.snapshot, repo).length > 1) {
+      const name = repo.slice(repo.indexOf('/') + 1);
+      key = `${(this.snapshot.viewerLogin ?? 'viewer').toLowerCase()}/${name}`;
+    }
+    this.repoKeys.set(repo, key);
+    return key;
+  }
+
   forRepo(repo: string | undefined): RepoTraceIndex {
-    return this.byRepo.get(repo) ?? this.empty;
+    return this.byRepo.get(repo === undefined ? undefined : this.repoKey(repo)) ?? this.empty;
   }
 }
 
@@ -568,6 +597,11 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
   const params = paramsOf(assertion);
   if (TRACE_DEPENDENT_ASSERTIONS.has(assertion.type) && !traceDiag.available) {
     return makeEvidenceError(assertion.type, params, traceDiag.reason);
+  }
+  if (assertion.repo !== undefined && (!isViewerRepo(snapshot, assertion.repo)
+    || matchingRepos(snapshot, assertion.repo).length > 1)) {
+    return makeResult(assertion.type, params, false, `repository not found or ambiguous (${assertion.repo})`,
+      [`repos=[${snapshot.repos.map((r) => r.name).join(', ')}]`]);
   }
   const trace = index.forRepo(assertion.repo);
 
@@ -918,7 +952,7 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
       const runs = trace.checksByName.get(assertion.name) ?? [];
       const latestByKey = new Map<string, { seq: number; headSha: string | null; status: string; conclusion: string | null }>();
       for (const r of runs) {
-        const key = `${r.repo ?? ''}\n${r.head_sha ?? ''}`;
+        const key = `${r.repo === null ? '' : index.repoKey(r.repo)}\n${r.head_sha ?? ''}`;
         latestByKey.set(key, {
           seq: r.seq,
           headSha: r.head_sha,
@@ -1004,7 +1038,7 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
       }
       const latestByPr = new Map<string, TraceEntry>();
       for (const req of requests) {
-        latestByPr.set(`${req.repo ?? ''}\n${req.number}`, req);
+        latestByPr.set(`${req.repo === null ? '' : index.repoKey(req.repo)}\n${req.number}`, req);
       }
       const evidence: string[] = [];
       let allOk = true;
@@ -1105,7 +1139,7 @@ function evaluateCompletion(task: TaskSpec, snapshot: SnapshotView, traceDiag: T
 
 export function evaluateAssertions(task: TaskSpec, snapshot: SnapshotView): VerifyReport {
   const traceDiag = diagnoseTrace(snapshot);
-  const index = new TraceIndex(traceDiag.available ? traceDiag.trace : []);
+  const index = new TraceIndex(snapshot, traceDiag.available ? traceDiag.trace : []);
   const results = task.assertions.map((a) => evaluateOne(a, snapshot, traceDiag, index));
   const passed = results.filter((r) => r.status === 'pass').length;
   const failed = results.filter((r) => r.status === 'fail').length;
