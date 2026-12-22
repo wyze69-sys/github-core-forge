@@ -1584,10 +1584,10 @@ type PullMergeEligibility = PullMergeState & (
 /** Evaluate the current refs and policy together, before any merge writes. */
 function evaluatePullEligibility(
   repo: RepoRec,
-  pull: { number: number; author: string; state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string },
+  pull: { number: number; author: string; state: 'open' | 'closed'; merged: boolean; draft?: boolean; headRef: string; baseRef: string },
   expectedHeadSha?: string,
 ): PullMergeEligibility {
-  if (pull.state !== 'open') return { mergeable: null, state: 'unknown', rejection: { status: 'not-open' } };
+  if (pull.merged || pull.state !== 'open') return { mergeable: null, state: 'unknown', rejection: { status: 'not-open' } };
   const headTip = repo.refs.get(branchRef(pull.headRef));
   const baseTip = repo.refs.get(branchRef(pull.baseRef));
   if (expectedHeadSha !== undefined && expectedHeadSha !== '' && headTip !== expectedHeadSha) {
@@ -1620,14 +1620,14 @@ function evaluatePullEligibility(
 /** Compute mergeability and GitHub mergeable_state with precedence draft > dirty > blocked > behind > unstable > clean. */
 export function pullMergeableState(
   repo: RepoRec,
-  pull: { number: number; author: string; state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string },
+  pull: { number: number; author: string; state: 'open' | 'closed'; merged: boolean; draft?: boolean; headRef: string; baseRef: string },
 ): PullMergeState {
   const { mergeable, state } = evaluatePullEligibility(repo, pull);
   return { mergeable, state };
 }
 
-/** True/false mergeability via three-way merge; null when closed or refs are missing. */
-export function pullMergeable(repo: RepoRec, pull: { number: number; author: string; state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string }): boolean | null {
+/** True/false mergeability via three-way merge; null when closed, merged, or refs are missing. */
+export function pullMergeable(repo: RepoRec, pull: { number: number; author: string; state: 'open' | 'closed'; merged: boolean; draft?: boolean; headRef: string; baseRef: string }): boolean | null {
   return pullMergeableState(repo, pull).mergeable;
 }
 
@@ -1830,6 +1830,11 @@ async function routePulls(
     if (body.state !== undefined && body.state !== 'open' && body.state !== 'closed') {
       validationFailed(res, 'PullRequest', 'state', 'invalid');
       store.recordTrace({ op: 'pull_request.updated', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, status: 422, details: { reason: 'invalid state' } });
+      return true;
+    }
+    if (body.state === 'open' && pull.merged) {
+      validationFailed(res, 'PullRequest', 'state', 'invalid', 'Merged pull requests cannot be reopened');
+      store.recordTrace({ op: 'pull_request.updated', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, status: 422, details: { reason: 'merged pull request cannot be reopened' } });
       return true;
     }
     if (typeof body.title === 'string') pull.title = body.title;
