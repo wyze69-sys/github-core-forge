@@ -26,6 +26,9 @@ Sandbox:
   events [--since N] [--type T]            GET /__sandbox/events
   trace [--since N] [--type T]             GET /__sandbox/trace
   verify <task.json | file.forge | ->     Evaluate behavioral assertions over trace + state
+                                           no_unreviewed_merge requires a prior successful agent PR
+                                           metadata or files read of the exact merged head SHA for each
+                                           matching agent merge (revision awareness, not review quality)
   scenario run <file.json | ->             Seed (if present) and install scenario triggers
   actors install <file.json | ->           POST /__sandbox/actors from file or stdin
   actors list                              GET /__sandbox/actors
