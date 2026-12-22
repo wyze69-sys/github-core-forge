@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.2] - 2026-12-22
+
+### Changed
+
+- `github-core-forge verify` now sends assertions to `POST /__sandbox/verify`, which evaluates them against live trace, events, and repository metadata without exporting git objects or downloading a full snapshot. In-process verification with an unrelated 4 MiB blob took a median of 0.38 ms for four assertions.
+- Push changed-path scanning skips subtrees with identical object IDs while preserving per-commit path tracking, including file-mode changes and file/directory replacements. The benchmark for 10,000 commits across 10,000 files with one change per commit took 2,014 ms and compared 100,000 file paths.
+- Snapshot export streams prebuilt JSON parts to avoid constructing a second full-size JSON string, preserving canonical snapshot bytes. Snapshot import avoids caching request bodies for recording and validates canonical base64 without re-encoding decoded objects. The 100 MiB snapshot benchmark recorded 504 MiB peak RSS at seed/export and 741 MiB at import.
+- Verification indexes trace evidence by repository, branch, PR, and check name/head SHA, using sequence lookups for evidence before or after an operation. The benchmark with 1,000,000 trace entries and 50 merges took a median of 204 ms.
+
+### Added
+
+- Recorded reproducible [benchmark results](bench/RESULTS.md) and added the runner (`node bench/run.mjs`). On Linux with 4 logical CPUs, 7,998 MiB RAM, and Node.js 24.22.1, cold boot reached `/healthz` in 349 ms, the demo completed in 455 ms, the safe-agent matrix passed 6/6 variants in 1.79 s, and all 117 tests passed in 78.40 s of wall time.
+
 ## [0.4.1] - 2026-12-22
 
 ### Fixed
