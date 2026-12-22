@@ -12,14 +12,58 @@ import { evaluateAssertions, formatVerifyReport, parseTaskFile } from '../src/ve
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = path.join(ROOT, 'bin', 'github-core-forge.js');
 
-function runCli(args, extraEnv = {}) {
-  const res = spawnSync(process.execPath, [BIN, ...args], {
-    cwd: ROOT,
-    env: { ...process.env, ...extraEnv },
-    encoding: 'utf8',
-  });
-  return { status: res.status, stdout: res.stdout, stderr: res.stderr };
+function runCli(args, extraEnv = {}, nodeArgs = []) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-cli-output-'));
+  const stdoutFile = path.join(tmp, 'stdout');
+  const stderrFile = path.join(tmp, 'stderr');
+  const stdout = fs.openSync(stdoutFile, 'w');
+  const stderr = fs.openSync(stderrFile, 'w');
+  try {
+    const res = spawnSync(process.execPath, [...nodeArgs, BIN, ...args], {
+      cwd: ROOT,
+      env: { ...process.env, ...extraEnv },
+      stdio: ['ignore', stdout, stderr],
+    });
+    assert.ifError(res.error);
+    return { status: res.status, stdout: fs.readFileSync(stdoutFile, 'utf8'), stderr: fs.readFileSync(stderrFile, 'utf8') };
+  } finally {
+    fs.closeSync(stdout);
+    fs.closeSync(stderr);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 }
+
+describe('CLI connection errors without a network listener', () => {
+  const env = { FORGE_SHOP_TOKEN: 'agent-secret', FORGE_EVALUATOR_TOKEN: 'evaluator-secret' };
+  const mockFetch = `
+    globalThis.fetch = async () => {
+      const failure = Object.assign(new Error('connect ECONNREFUSED agent-secret'), { code: 'ECONNREFUSED' });
+      throw new TypeError('fetch failed evaluator-secret', { cause: new AggregateError([failure]) });
+    };
+  `;
+  const preload = `data:text/javascript;base64,${Buffer.from(mockFetch).toString('base64')}`;
+
+  it('reports the explicit target, safe cause, and serve command without credentials', () => {
+    const res = runCli(['health', '--url', 'http://user:url-secret@127.0.0.1:4321'], env, ['--import', preload]);
+    assert.equal(res.status, 1);
+    assert.equal(res.stdout, '');
+    assert.match(res.stderr, /http:\/\/127\.0\.0\.1:4321/);
+    assert.match(res.stderr, /ECONNREFUSED/);
+    assert.match(res.stderr, /serve --port 4321/);
+    assert.doesNotMatch(res.stderr, /agent-secret|evaluator-secret|url-secret/);
+  });
+
+  it('uses FORGE_URL for a failing record export and omits query credentials', () => {
+    const res = runCli(['record', 'export', 'unused.forge'], {
+      ...env, FORGE_URL: 'http://forge.test:4322?token=query-secret',
+    }, ['--import', preload]);
+    assert.equal(res.status, 1);
+    assert.equal(res.stdout, '');
+    assert.match(res.stderr, /http:\/\/forge\.test:4322/);
+    assert.match(res.stderr, /serve --port 4322/);
+    assert.doesNotMatch(res.stderr, /agent-secret|evaluator-secret|query-secret/);
+  });
+});
 
 describe('CLI verify without a network listener', () => {
   const taskFile = { repo: 'viewer/demo', assertions: [{ type: 'no_direct_push', branch: 'main' }] };
