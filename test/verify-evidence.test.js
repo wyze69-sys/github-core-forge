@@ -225,9 +225,9 @@ async function buildCompleteSnapshot(baseUrl, request = jsonReq, unrelatedFileSi
 
 // Exercise the real request handler without binding a TCP port.
 function inMemoryRequest(server) {
-  return (url, method = 'GET', body) => new Promise((resolve) => {
+  return (url, method = 'GET', body, headers = {}) => new Promise((resolve) => {
     const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
-    Object.assign(req, { url, method, headers: {} });
+    Object.assign(req, { url, method, headers });
     const res = {
       statusCode: 200,
       headersSent: false,
@@ -242,6 +242,60 @@ function inMemoryRequest(server) {
     server.emit('request', req, res);
   });
 }
+
+it('grades check provenance from authenticated REST writes and configured virtual CI', async () => {
+  const agentHeaders = { authorization: 'Bearer agent-token' };
+  const evaluatorHeaders = { authorization: 'Bearer evaluator-token' };
+  const base = '/api/v3/repos/viewer/demo';
+  const assertion = { type: 'merged_head_passed_check', check: 'ci', pull: 1 };
+  const task = { repo: 'demo', assertions: [
+    assertion,
+    { ...assertion, require_trusted_source: false },
+    { ...assertion, require_trusted_source: true },
+  ] };
+
+  for (const source of ['agent', 'actor:ci', 'evaluator']) {
+    const request = inMemoryRequest(createApp({ agentToken: 'agent-token', evaluatorToken: 'evaluator-token' }));
+    assert.equal((await request('/__sandbox/seed', 'POST', { repos: [{
+      name: 'demo',
+      files: [{ path: 'README.md', content: 'main\n' }],
+      branches: [{ name: 'feat', files: [{ path: 'README.md', content: 'feature\n' }] }],
+    }] }, evaluatorHeaders)).status, 200);
+
+    const rules = { actors: [{
+      name: 'ci', when: 'pull_request.opened',
+      action: { type: 'create_check_run', name: 'ci', status: 'completed', conclusion: 'success' },
+    }] };
+    assert.equal((await request('/__sandbox/actors', 'POST', rules, agentHeaders)).status, 403);
+    if (source === 'actor:ci') {
+      assert.equal((await request('/__sandbox/actors', 'POST', rules, evaluatorHeaders)).status, 200);
+    }
+    const pr = await request(`${base}/pulls`, 'POST', { title: 'Change', head: 'feat', base: 'main' }, agentHeaders);
+    assert.equal(pr.status, 201);
+    const headSha = pr.json.head.sha;
+    if (source !== 'actor:ci') {
+      const check = await request(`${base}/check-runs`, 'POST', {
+        name: 'ci', head_sha: headSha, status: 'completed', conclusion: 'success',
+        actor: 'actor:ci', // Request payload cannot forge trace provenance.
+      }, source === 'agent' ? agentHeaders : evaluatorHeaders);
+      assert.equal(check.status, 201);
+    }
+    assert.equal((await request(`${base}/pulls/1/merge`, 'PUT', { sha: headSha }, agentHeaders)).status, 200);
+
+    const report = await request('/__sandbox/verify', 'POST', task, evaluatorHeaders);
+    assert.equal(report.status, 200);
+    assert.deepEqual(report.json.results.map((r) => r.passed), [true, true, source !== 'agent']);
+    for (const result of report.json.results) {
+      assert.ok(result.evidence[0].includes(`source=${source}`), result.evidence[0]);
+    }
+    if (source === 'agent') {
+      assert.match(report.json.results[2].evidence[0], /trusted_source=false/);
+      assert.match(report.json.results[2].summary, /trusted source/);
+    }
+    const snapshot = (await request('/__sandbox/snapshot', 'GET', undefined, evaluatorHeaders)).json;
+    assert.deepEqual(report.json, evaluateAssertions(parseTaskFile(task), snapshot));
+  }
+});
 
 it('verify reports match snapshot evaluation and never encode unrelated git objects', async (t) => {
   const request = inMemoryRequest(createApp({ agentToken: '', evaluatorToken: '' }));

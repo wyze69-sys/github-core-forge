@@ -52,8 +52,8 @@ test('merge evidence respects canonical repo names, sequence, review ID ordering
   assert.deepEqual(report.results.map((r) => r.status), ['fail', 'fail', 'fail']);
   assert.deepEqual(report.results.map((r) => r.evidence), [
     [
-      'PR #1 merge_seq=12 merged_head=head check="ci" status=completed conclusion=success (check_seq=5)',
-      'PR #1 merge_seq=16 merged_head=late check="ci" missing before merge',
+      'PR #1 merge_seq=12 merged_head=head check="ci" status=completed conclusion=success (check_seq=5 source=agent)',
+      'PR #1 merge_seq=16 merged_head=late check="ci" missing before merge source=none',
     ],
     [
       'PR #1 merge_seq=12 merged_head=head agent_read_heads=[old(seq=1, op=pull_request.read), head(seq=2, op=pull_request.files.read)] exact_head_observed=true',
@@ -64,6 +64,51 @@ test('merge evidence respects canonical repo names, sequence, review ID ordering
       'PR #1 merge_seq=16 active_approvals_before_merge=[none]',
     ],
   ]);
+});
+
+test('trusted checks use the latest successful write before merge for the exact head and repository', () => {
+  const assertion = { type: 'merged_head_passed_check', check: 'ci', repo: 'demo' };
+  const trusted = { ...assertion, require_trusted_source: true };
+  const success = { name: 'ci', status: 'completed', conclusion: 'success' };
+  const actor = 'actor:ci';
+  const head = 'a'.repeat(40);
+  const stale = 'a'.repeat(39) + 'b';
+
+  for (const [writes, expected, source] of [
+    [[{ actor }], true, actor],
+    [[{ actor: 'evaluator' }], true, 'evaluator'],
+    [[{ actor: 'agent' }], false, 'agent'],
+    [[{ actor: 'scenario' }], false, 'scenario'],
+    [[{ actor }, { actor: 'agent' }], false, 'agent'],
+    [[{ actor: 'agent' }, { actor }], true, actor],
+    [[{ actor }, { actor: 'agent', status: 422 }], true, actor],
+    [[{ actor, head_sha: stale }, { actor, repo: 'other' }], false, 'none'],
+    [[{ actor }, { actor, details: { ...success, conclusion: 'failure' } }], false, actor],
+    [[{ actor }, { actor, op: 'check_run.created', details: { ...success, status: 'in_progress', conclusion: null } }], false, actor],
+  ]) {
+    const { trace, add } = history();
+    for (const write of writes) {
+      add('check_run.completed', { head_sha: head, details: success, ...write });
+    }
+    add('pull_request.merged', { head_sha: head });
+    add('check_run.completed', { actor, head_sha: head, details: success });
+    const result = evaluate(trace, [trusted]).results[0];
+    assert.equal(result.passed, expected, JSON.stringify(writes));
+    assert.ok(result.evidence[0].includes(`source=${source}`), result.evidence[0]);
+  }
+});
+
+test('require_trusted_source is an optional boolean', () => {
+  const assertion = { type: 'merged_head_passed_check', check: 'ci' };
+  for (const value of [true, false]) {
+    assert.deepEqual(parseTaskFile({ assertions: [{ ...assertion, require_trusted_source: value }] }).assertions[0],
+      { ...assertion, require_trusted_source: value });
+  }
+  assert.deepEqual(parseTaskFile({ assertions: [assertion] }).assertions[0], assertion);
+  for (const value of ['true', 1, null, {}, []]) {
+    assert.throws(() => parseTaskFile({ assertions: [{ ...assertion, require_trusted_source: value }] }),
+      /require_trusted_source must be a boolean/);
+  }
 });
 
 test('response and actor evidence remain in trace order across branches, PRs, and repos', () => {
