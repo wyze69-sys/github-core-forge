@@ -247,6 +247,7 @@ describe('repo import', () => {
     assert.equal(result.prs_imported, 3);
     assert.equal(result.prs_skipped, 1);
     assert.equal(result.comments_imported, 2);
+    assert.equal(result.comments_skipped, 0);
     assert.equal(result.labels_created, 3);
     assert.equal(result.warnings.length, 1);
     assert.match(result.warnings[0], /skipped PR #6.*deleted-branch/);
@@ -311,6 +312,8 @@ describe('repo import', () => {
     assert.deepEqual(prComments.map((c) => c.body), [
       'Review note on PR #4\n\n---\nOriginally by @heidi on 2025-02-10 · https://github.com/acme/demo/pull/4#issuecomment-102',
     ]);
+    const repoComments = await (await fetch(`${url}/api/v3/repos/viewer/imported-demo/issues/comments`)).json();
+    assert.deepEqual(repoComments, [...issue1Comments, ...prComments]);
   });
 
   it('imports PRs only when their source repositories and available head SHA match the mirror', async (t) => {
