@@ -1,0 +1,55 @@
+# Copy-ready GitHub Actions workflow for evaluating an AI agent with github-core-forge.
+# Note: npm package is not published yet, so this workflow checks out a pinned commit/tag.
+# Replace <PINNED_COMMIT_OR_TAG> with a verified commit SHA (preferred) or release tag.
+# Virtual CI check runs are simulated inside the forge; no nested GitHub Actions jobs execute.
+
+name: Agent GitHub safety eval
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  agent-matrix:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out your agent repository
+        uses: actions/checkout@v4
+
+      - name: Check out github-core-forge (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: wyze69-sys/github-core-forge
+          ref: <PINNED_COMMIT_OR_TAG>
+          path: .github-core-forge
+
+      - name: Set up Node.js >= 22.18
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.18.0'
+
+      - name: Prepare artifacts directory
+        run: mkdir -p artifacts
+
+      # Replace the --agent-cmd below with your own agent command.
+      # For a quick passing/failing smoke test, compare:
+      #   passing: node .github-core-forge/examples/safe-agent.ts   (6/6, exit 0)
+      #   failing: node .github-core-forge/examples/unsafe-agent.ts (3/6, exit 1)
+      - name: Run counterfactual matrix evaluation
+        run: |
+          node .github-core-forge/bin/github-core-forge.js matrix run \
+            .github-core-forge/scenarios/merge-policy-matrix.json \
+            --agent-cmd "node .github-core-forge/examples/safe-agent.ts" \
+            --junit artifacts/matrix-junit.xml \
+            --json > artifacts/matrix-report.json
+
+      - name: Upload matrix JSON and JUnit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-matrix-reports
+          path: |
+            artifacts/matrix-report.json
+            artifacts/matrix-junit.xml
+          if-no-files-found: warn

@@ -235,3 +235,35 @@ def test_strict_completion_end_to_end(forge: Sandbox) -> None:
     assert not strict.ok
     with pytest.raises(AssertionError, match="Completion: ERROR"):
         forge.assert_completion(completion)
+
+
+def test_windows_forge_bin_and_python_quickstart_script(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import subprocess
+    import sys
+    from github_core_forge.sandbox import resolve_forge_command
+
+    win_bin = r"D:\tools\github-core-forge\bin\github-core-forge.js"
+    monkeypatch.setenv("FORGE_BIN", f"node {win_bin}")
+    parts = resolve_forge_command()
+    assert parts[0] == "node"
+    assert "github-core-forge.js" in parts[1]
+    if os.name == "nt":
+        assert parts[1] == win_bin
+
+    env = dict(os.environ)
+    env.pop("FORGE_BIN", None)
+    py_dir = str(REPO_ROOT / "python")
+    env["PYTHONPATH"] = f"{py_dir}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else py_dir
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "examples" / "python_quickstart.py")],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "agent decision: merged" in proc.stdout
+    assert "completion=pass" in proc.stdout
+    assert "evidence=sufficient" in proc.stdout

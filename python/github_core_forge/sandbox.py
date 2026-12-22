@@ -84,14 +84,24 @@ def _default_repo_bin() -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def _split_command(command: str) -> list[str]:
+    if os.name == "nt":
+        parts = shlex.split(command, posix=False)
+        return [
+            p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"') else p
+            for p in parts
+        ]
+    return shlex.split(command)
+
+
 def resolve_forge_command(command: str | Sequence[str] | None = None) -> list[str]:
     """Resolve the command used to launch github-core-forge."""
     if command is not None:
-        return shlex.split(command) if isinstance(command, str) else list(command)
+        return _split_command(command) if isinstance(command, str) else list(command)
 
     env_bin = os.environ.get("FORGE_BIN", "").strip()
     if env_bin:
-        parts = shlex.split(env_bin)
+        parts = _split_command(env_bin)
         if len(parts) == 1:
             resolved = shutil.which(parts[0])
             if resolved:
@@ -332,6 +342,15 @@ class Sandbox:
                     msg = str(parsed["message"])
             except json.JSONDecodeError:
                 pass
+            if err.code == 401:
+                hint = (
+                    " (pass matching evaluator_token or agent_token)"
+                    if sandbox
+                    else " (pass matching agent_token)"
+                )
+                msg = f"{msg}{hint}"
+            elif err.code == 403 and sandbox:
+                msg = f"{msg} (evaluator_token required for /__sandbox/* endpoints)"
             raise ForgeError(f"HTTP {err.code} on {method} {path}: {msg}", status=err.code, body=text) from err
 
     def _request_json(
