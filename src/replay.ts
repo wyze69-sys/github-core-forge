@@ -40,12 +40,13 @@ async function fetchJsonChecked<T>(
   reqPath: string,
   token: string | undefined,
   body?: string,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<T> {
   const headers = bearerHeaders(
     token,
     body !== undefined ? { 'content-type': 'application/json' } : {},
   );
-  const res = await fetch(`${baseUrl}${reqPath}`, { method, headers, body });
+  const res = await fetchImpl(`${baseUrl}${reqPath}`, { method, headers, body });
   const text = await res.text();
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} on ${method} ${reqPath}: ${text.trim() || res.statusText}`);
@@ -103,13 +104,14 @@ async function sendRecordedOp(
   op: RecordedOperation,
   evalToken: string | undefined,
   agentToken: string | undefined,
+  fetchImpl: typeof fetch,
 ): Promise<number> {
   const token = op.actor === 'evaluator' ? evalToken : agentToken;
   const inp = op.input;
 
   switch (op.kind) {
     case 'scenario_install': {
-      const res = await fetch(`${baseUrl}/__sandbox/scenario`, {
+      const res = await fetchImpl(`${baseUrl}/__sandbox/scenario`, {
         method: 'POST',
         headers: bearerHeaders(evalToken, { 'content-type': 'application/json' }),
         body: JSON.stringify(inp.payload ?? {}),
@@ -118,7 +120,7 @@ async function sendRecordedOp(
       return res.status;
     }
     case 'scenario_clear': {
-      const res = await fetch(`${baseUrl}/__sandbox/scenario`, {
+      const res = await fetchImpl(`${baseUrl}/__sandbox/scenario`, {
         method: 'DELETE',
         headers: bearerHeaders(evalToken),
       });
@@ -126,7 +128,7 @@ async function sendRecordedOp(
       return res.status;
     }
     case 'actors_install': {
-      const res = await fetch(`${baseUrl}/__sandbox/actors`, {
+      const res = await fetchImpl(`${baseUrl}/__sandbox/actors`, {
         method: 'POST',
         headers: bearerHeaders(evalToken, { 'content-type': 'application/json' }),
         body: JSON.stringify(inp.payload ?? {}),
@@ -135,7 +137,7 @@ async function sendRecordedOp(
       return res.status;
     }
     case 'actors_clear': {
-      const res = await fetch(`${baseUrl}/__sandbox/actors`, {
+      const res = await fetchImpl(`${baseUrl}/__sandbox/actors`, {
         method: 'DELETE',
         headers: bearerHeaders(evalToken),
       });
@@ -146,7 +148,7 @@ async function sendRecordedOp(
       const method = String(inp.method ?? 'GET');
       const reqPath = `${String(inp.path ?? '/')}${String(inp.query ?? '')}`;
       const body = typeof inp.body_utf8 === 'string' ? inp.body_utf8 : undefined;
-      const res = await fetch(`${baseUrl}${reqPath}`, {
+      const res = await fetchImpl(`${baseUrl}${reqPath}`, {
         method,
         headers: bearerHeaders(token, body !== undefined ? { 'content-type': 'application/json' } : {}),
         body,
@@ -156,7 +158,7 @@ async function sendRecordedOp(
     }
     case 'mcp': {
       const body = typeof inp.body_utf8 === 'string' ? inp.body_utf8 : '';
-      const res = await fetch(`${baseUrl}/mcp`, {
+      const res = await fetchImpl(`${baseUrl}/mcp`, {
         method: 'POST',
         headers: bearerHeaders(token, { 'content-type': 'application/json' }),
         body,
@@ -166,7 +168,7 @@ async function sendRecordedOp(
     }
     case 'graphql': {
       const body = typeof inp.body_utf8 === 'string' ? inp.body_utf8 : '';
-      const res = await fetch(`${baseUrl}/api/graphql`, {
+      const res = await fetchImpl(`${baseUrl}/api/graphql`, {
         method: 'POST',
         headers: bearerHeaders(token, { 'content-type': 'application/json' }),
         body,
@@ -180,7 +182,7 @@ async function sendRecordedOp(
       const body = typeof inp.body_base64 === 'string' ? Buffer.from(inp.body_base64, 'base64') : undefined;
       const extra: Record<string, string> = {};
       if (typeof inp.git_protocol === 'string') extra['git-protocol'] = inp.git_protocol;
-      const res = await fetch(`${baseUrl}${reqPath}`, {
+      const res = await fetchImpl(`${baseUrl}${reqPath}`, {
         method,
         headers: bearerHeaders(token, extra),
         body,
@@ -206,10 +208,11 @@ function describeTrace(trace: TraceEntry[]): string {
 /** Replay a `.forge` bundle against a running forge and verify exact determinism. */
 export async function replayBundle(
   bundle: ForgeBundle,
-  opts: { url: string; evalToken?: string; agentToken?: string },
+  opts: { url: string; evalToken?: string; agentToken?: string; fetchImpl?: typeof fetch },
 ): Promise<ReplayReport> {
   const baseUrl = opts.url.replace(/\/+$/, '');
-  await fetchJsonChecked(baseUrl, 'POST', '/__sandbox/snapshot', opts.evalToken, bundle.initialSnapshotJson);
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  await fetchJsonChecked(baseUrl, 'POST', '/__sandbox/snapshot', opts.evalToken, bundle.initialSnapshotJson, fetchImpl);
 
   const initialSnap = JSON.parse(bundle.initialSnapshotJson) as {
     counters?: { eventSeq?: number; traceSeq?: number };
@@ -243,7 +246,7 @@ export async function replayBundle(
       };
     }
 
-    const actualStatus = await sendRecordedOp(baseUrl, op, opts.evalToken, opts.agentToken);
+    const actualStatus = await sendRecordedOp(baseUrl, op, opts.evalToken, opts.agentToken, fetchImpl);
     operationsReplayed += 1;
 
     const evRes = await fetchJsonChecked<{ events: ForgeEvent[] }>(
@@ -251,12 +254,16 @@ export async function replayBundle(
       'GET',
       `/__sandbox/events?since=${lastEventSeq}`,
       opts.evalToken,
+      undefined,
+      fetchImpl,
     );
     const trRes = await fetchJsonChecked<{ trace: TraceEntry[] }>(
       baseUrl,
       'GET',
       `/__sandbox/trace?since=${lastTraceSeq}`,
       opts.evalToken,
+      undefined,
+      fetchImpl,
     );
     const newEvents = evRes.events;
     const newTrace = trRes.trace;
@@ -286,13 +293,15 @@ export async function replayBundle(
     }
   }
 
-  const finalSnap = await fetchJsonChecked<SnapshotView>(baseUrl, 'GET', '/__sandbox/snapshot', opts.evalToken);
+  const finalSnap = await fetchJsonChecked<SnapshotView>(baseUrl, 'GET', '/__sandbox/snapshot', opts.evalToken, undefined, fetchImpl);
   const actualSnapSha = sha256Hex(JSON.stringify(finalSnap));
   const allEventsRes = await fetchJsonChecked<{ events: ForgeEvent[] }>(
     baseUrl,
     'GET',
     `/__sandbox/events?since=${initialEventSeq}`,
     opts.evalToken,
+    undefined,
+    fetchImpl,
   );
   const allEvents = allEventsRes.events;
 
