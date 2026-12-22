@@ -927,7 +927,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
       }
       if (found === null) throw new FieldError('subject not found for addComment');
       const comment = {
-        id: found.repo.id * 1000000 + found.issue.number * 1000 + found.issue.comments.length + 1,
+        id: store.nextCommentId(),
         body: String(input.body ?? ''),
         seq: nextSeq(found.repo),
       };

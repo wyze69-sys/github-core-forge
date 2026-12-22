@@ -539,7 +539,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       const issue = repo.issues.get(number);
       if (issue === undefined) return toolErr(`Issue or pull request not found: ${number}`);
       const comment = {
-        id: repo.id * 1000000 + issue.number * 1000 + issue.comments.length + 1,
+        id: store.nextCommentId(),
         body: args.body,
         seq: issue.comments.length + 1,
       };

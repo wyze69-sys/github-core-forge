@@ -441,7 +441,7 @@ function executeScenarioAction(store: Store, trigger: ScenarioTriggerRec): void 
         return;
       }
       const comment = {
-        id: repo.id * 1000000 + issue.number * 1000 + issue.comments.length + 1,
+        id: store.nextCommentId(),
         body: action.body,
         seq: issue.comments.length + 1,
       };

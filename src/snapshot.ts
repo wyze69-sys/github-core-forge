@@ -43,7 +43,7 @@ function decodeBase64Strict(raw: unknown, label: string): Buffer | string {
 interface ParsedSnapshot {
   version: 1 | 2 | 3;
   viewerLogin: string | null;
-  counters: { repoIdSeq: number; tickSeq: number; eventSeq: number; traceSeq: number; scenarioTriggerSeq: number; actorRuleSeq: number };
+  counters: ReturnType<Store['getCounters']>;
   repos: RepoRec[];
   events: ForgeEvent[];
   trace: TraceEntry[];
@@ -272,11 +272,15 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
   if (raw.viewerLogin !== null && typeof raw.viewerLogin !== 'string') return 'snapshot.viewerLogin must be a string or null';
   if (!isRecord(raw.counters)) return 'snapshot.counters must be an object';
   const counterAllowed = version === 3
-    ? ['repoIdSeq', 'tickSeq', 'eventSeq', 'traceSeq', 'scenarioTriggerSeq', 'actorRuleSeq']
+    ? ['repoIdSeq', 'commentIdSeq', 'tickSeq', 'eventSeq', 'traceSeq', 'scenarioTriggerSeq', 'actorRuleSeq']
     : (version === 2 ? ['repoIdSeq', 'tickSeq', 'eventSeq'] : ['repoIdSeq', 'tickSeq']);
   const cErr = checkKeys(raw.counters, counterAllowed, 'snapshot.counters');
   if (cErr !== null) return cErr;
   if (!isNonNegInt(raw.counters.repoIdSeq)) return 'snapshot.counters.repoIdSeq must be a non-negative integer';
+  const commentIdSeq = raw.counters.commentIdSeq;
+  if (commentIdSeq !== undefined && (!isNonNegInt(commentIdSeq) || !Number.isSafeInteger(commentIdSeq))) {
+    return 'snapshot.counters.commentIdSeq must be a non-negative safe integer';
+  }
   if (!isNonNegInt(raw.counters.tickSeq)) return 'snapshot.counters.tickSeq must be a non-negative integer';
   const eventSeq = version >= 2 ? raw.counters.eventSeq : 0;
   if (!isNonNegInt(eventSeq)) return 'snapshot.counters.eventSeq must be a non-negative integer';
@@ -291,6 +295,8 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
   const repos: RepoRec[] = [];
   const seenNames = new Set<string>();
   const seenIds = new Set<number>();
+  const seenCommentIds = new Set<number>();
+  let maxCommentId = 0;
 
   for (let i = 0; i < raw.repos.length; i += 1) {
     const r = raw.repos[i];
@@ -392,7 +398,10 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
         if (!isRecord(cm)) return `${cmLabel} must be an object`;
         const cmErr = checkKeys(cm, ['id', 'body', 'seq'], cmLabel);
         if (cmErr !== null) return cmErr;
-        if (!isNonNegInt(cm.id)) return `${cmLabel}.id must be a non-negative integer`;
+        if (!isNonNegInt(cm.id) || !Number.isSafeInteger(cm.id)) return `${cmLabel}.id must be a non-negative safe integer`;
+        if (seenCommentIds.has(cm.id)) return `duplicate issue comment id ${cm.id} at ${cmLabel}`;
+        seenCommentIds.add(cm.id);
+        maxCommentId = Math.max(maxCommentId, cm.id);
         if (typeof cm.body !== 'string') return `${cmLabel}.body must be a string`;
         if (!isNonNegInt(cm.seq)) return `${cmLabel}.seq must be a non-negative integer`;
         comments.push({ id: cm.id, body: cm.body, seq: cm.seq });
@@ -787,10 +796,15 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
     }
   }
 
+  // Older snapshots have no global comment counter. Preserve their IDs and
+  // continue allocating above the largest imported ID.
+  if (commentIdSeq !== undefined && commentIdSeq < maxCommentId) {
+    return 'snapshot.counters.commentIdSeq must be at least the largest issue comment id';
+  }
   return {
     version,
     viewerLogin: raw.viewerLogin,
-    counters: { repoIdSeq: raw.counters.repoIdSeq, tickSeq: raw.counters.tickSeq, eventSeq, traceSeq, scenarioTriggerSeq, actorRuleSeq },
+    counters: { repoIdSeq: raw.counters.repoIdSeq, commentIdSeq: commentIdSeq ?? maxCommentId, tickSeq: raw.counters.tickSeq, eventSeq, traceSeq, scenarioTriggerSeq, actorRuleSeq },
     repos,
     events,
     trace,

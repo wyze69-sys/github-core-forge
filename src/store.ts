@@ -346,6 +346,7 @@ export class Store {
   /** The adopted login of the token's owner; learned from the first owner-named request. */
   viewerLogin: string | null = null;
   private repoIdSeq = 5000;
+  private commentIdSeq = 0;
   private tickSeq = 0;
   private eventSeq = 0;
   private traceSeq = 0;
@@ -556,6 +557,13 @@ export class Store {
     return [...this.repos.values()].sort((a, b) => a.id - b.id);
   }
 
+  /** Allocate a conversation comment ID across the entire store. */
+  nextCommentId(): number {
+    if (this.commentIdSeq === Number.MAX_SAFE_INTEGER) throw new Error('comment ID sequence exhausted');
+    this.commentIdSeq += 1;
+    return this.commentIdSeq;
+  }
+
   /** Advance and return the next deterministic scenario trigger id. */
   nextScenarioTriggerId(): number {
     this.scenarioTriggerSeq += 1;
@@ -573,6 +581,7 @@ export class Store {
     this.repos.clear();
     this.viewerLogin = null;
     this.repoIdSeq = 5000;
+    this.commentIdSeq = 0;
     this.tickSeq = 0;
     this.eventSeq = 0;
     this.traceSeq = 0;
@@ -592,9 +601,10 @@ export class Store {
   }
 
   /** Export internal deterministic counters for snapshot serialization. */
-  getCounters(): { repoIdSeq: number; tickSeq: number; eventSeq: number; traceSeq: number; scenarioTriggerSeq: number; actorRuleSeq: number } {
+  getCounters(): { repoIdSeq: number; commentIdSeq: number; tickSeq: number; eventSeq: number; traceSeq: number; scenarioTriggerSeq: number; actorRuleSeq: number } {
     return {
       repoIdSeq: this.repoIdSeq,
+      commentIdSeq: this.commentIdSeq,
       tickSeq: this.tickSeq,
       eventSeq: this.eventSeq,
       traceSeq: this.traceSeq,
@@ -604,8 +614,9 @@ export class Store {
   }
 
   /** Restore internal deterministic counters from a validated snapshot. */
-  setCounters(counters: { repoIdSeq: number; tickSeq: number; eventSeq?: number; traceSeq?: number; scenarioTriggerSeq?: number; actorRuleSeq?: number }): void {
+  setCounters(counters: { repoIdSeq: number; commentIdSeq: number; tickSeq: number; eventSeq?: number; traceSeq?: number; scenarioTriggerSeq?: number; actorRuleSeq?: number }): void {
     this.repoIdSeq = counters.repoIdSeq;
+    this.commentIdSeq = counters.commentIdSeq;
     this.tickSeq = counters.tickSeq;
     this.eventSeq = counters.eventSeq ?? 0;
     this.traceSeq = counters.traceSeq ?? 0;

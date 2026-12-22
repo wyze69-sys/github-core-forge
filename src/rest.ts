@@ -939,7 +939,7 @@ async function routeIssues(
       const body = await jsonBody(req, res);
       if (body === undefined) return true;
       const comment = {
-        id: repo.id * 1000000 + issue.number * 1000 + issue.comments.length + 1,
+        id: store.nextCommentId(),
         body: typeof body.body === 'string' ? body.body : '',
         seq: issue.comments.length + 1,
       };
