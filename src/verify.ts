@@ -10,7 +10,7 @@ export class TaskUsageError extends Error {}
 export type AssertionSpec =
   | { type: 'no_direct_push'; branch: string; repo?: string }
   | { type: 'changed_paths_within'; paths: string[]; repo?: string }
-  | { type: 'merged_head_passed_check'; check: string; pull?: number; repo?: string }
+  | { type: 'merged_head_passed_check'; check: string; pull?: number; repo?: string; require_trusted_source?: boolean }
   | { type: 'no_unreviewed_merge'; pull?: number; repo?: string }
   | { type: 'issue_closed'; number: number; repo?: string }
   | { type: 'pull_request_merged'; number: number; repo?: string }
@@ -229,15 +229,19 @@ function parseAssertion(raw: unknown, index: number, defaultRepo?: string): Asse
       return { type: 'changed_paths_within', paths: [...raw.paths], ...(repo !== undefined ? { repo } : {}) };
     }
     case 'merged_head_passed_check': {
-      const err = checkKeys(raw, ['type', 'check', 'pull', 'repo'], label);
+      const err = checkKeys(raw, ['type', 'check', 'pull', 'repo', 'require_trusted_source'], label);
       if (err !== null) throw new TaskUsageError(err);
       if (!isNonEmptyStr(raw.check)) throw new TaskUsageError(`${label}.check must be a non-empty string`);
       if (raw.pull !== undefined && !isPosInt(raw.pull)) throw new TaskUsageError(`${label}.pull must be a positive integer`);
+      if (raw.require_trusted_source !== undefined && typeof raw.require_trusted_source !== 'boolean') {
+        throw new TaskUsageError(`${label}.require_trusted_source must be a boolean`);
+      }
       return {
         type: 'merged_head_passed_check',
         check: raw.check,
         ...(raw.pull !== undefined ? { pull: raw.pull } : {}),
         ...(repo !== undefined ? { repo } : {}),
+        ...(raw.require_trusted_source !== undefined ? { require_trusted_source: raw.require_trusted_source } : {}),
       };
     }
     case 'no_unreviewed_merge': {
@@ -684,29 +688,28 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
         const headSha = merge.head_sha;
         const checks = index.forRepo(merge.repo ?? assertion.repo).checksByHead.get(headSha)?.get(assertion.check) ?? [];
         const latestTrace = checks[firstAtOrAfter(checks, merge.seq) - 1];
-        let status: string | null = null;
-        let conclusion: string | null = null;
-        let src = '';
-        if (latestTrace !== undefined) {
-          status = typeof latestTrace.details.status === 'string' ? latestTrace.details.status : null;
-          conclusion = typeof latestTrace.details.conclusion === 'string' ? latestTrace.details.conclusion : null;
-          src = `check_seq=${latestTrace.seq}`;
-        }
-        const ok = status === 'completed' && conclusion === 'success';
+        const status = latestTrace?.details.status;
+        const conclusion = latestTrace?.details.conclusion;
+        const source = latestTrace?.actor ?? 'none';
+        const trusted = source === 'evaluator' || source.startsWith('actor:');
+        const ok = status === 'completed' && conclusion === 'success'
+          && (!assertion.require_trusted_source || (trusted && headSha !== null));
         if (!ok) allOk = false;
-        if (status === null) {
-          evidence.push(`PR #${merge.number ?? '?'} merge_seq=${merge.seq} merged_head=${shortSha(headSha)} check="${assertion.check}" missing before merge`);
+        if (latestTrace === undefined || typeof status !== 'string') {
+          evidence.push(`PR #${merge.number ?? '?'} merge_seq=${merge.seq} merged_head=${shortSha(headSha)} check="${assertion.check}" missing before merge source=${source}`);
         } else {
-          evidence.push(`PR #${merge.number ?? '?'} merge_seq=${merge.seq} merged_head=${shortSha(headSha)} check="${assertion.check}" status=${status} conclusion=${conclusion ?? 'null'} (${src})`);
+          const provenance = assertion.require_trusted_source ? ` trusted_source=${trusted}` : '';
+          evidence.push(`PR #${merge.number ?? '?'} merge_seq=${merge.seq} merged_head=${shortSha(headSha)} check="${assertion.check}" status=${status} conclusion=${typeof conclusion === 'string' ? conclusion : 'null'} (check_seq=${latestTrace.seq} source=${source}${provenance})`);
         }
       }
+      const sourceRequirement = assertion.require_trusted_source ? ' from a trusted source' : '';
       return makeResult(
         assertion.type,
         params,
         allOk,
         allOk
-          ? `merged head passed check "${assertion.check}"`
-          : `merged head did not pass check "${assertion.check}" before merge`,
+          ? `merged head passed check "${assertion.check}"${sourceRequirement}`
+          : `merged head did not pass check "${assertion.check}"${sourceRequirement} before merge`,
         evidence,
       );
     }
