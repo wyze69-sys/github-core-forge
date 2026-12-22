@@ -289,7 +289,9 @@ export function changedPathsForPush(repo: RepoRec, before: string, after: string
     const parentTree = rec.parents[0] !== undefined ? tipTree(repo, rec.parents[0]) : null;
     const parentFiles = parentTree === null ? new Map<string, { sha: string; mode: string }>() : listFiles(repo, parentTree);
     for (const p of new Set([...parentFiles.keys(), ...commitFiles.keys()])) {
-      if (parentFiles.get(p)?.sha !== commitFiles.get(p)?.sha) changed.add(p);
+      const parentFile = parentFiles.get(p);
+      const commitFile = commitFiles.get(p);
+      if (parentFile?.sha !== commitFile?.sha || parentFile?.mode !== commitFile?.mode) changed.add(p);
     }
   }
   return [...changed].sort();
