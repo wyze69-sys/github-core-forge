@@ -283,8 +283,47 @@ function authHeaders(hasBody: boolean, token = clientToken()): Record<string, st
   return headers;
 }
 
+// Fetch errors can contain credentials, URLs, or request data. Only report
+// known connection codes and a sanitized base URL, never the raw error.
+function connectionError(baseUrl: string, err: unknown): Error {
+  const cause = (err as { cause?: { code?: string; errors?: { code?: string }[] } })?.cause;
+  const code = cause?.code ?? cause?.errors?.[0]?.code;
+  const safeCodes = new Set([
+    'ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT',
+    'EACCES', 'EPERM', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_SOCKET', 'ERR_INVALID_URL', 'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT',
+  ]);
+  const reason = code && safeCodes.has(code) ? ` (${code})` : '';
+  let target = 'the configured Forge URL';
+  let port = '3000';
+  try {
+    const url = new URL(baseUrl);
+    if (url.protocol === 'http:' || url.protocol === 'https:') {
+      target = url.origin + (url.pathname === '/' ? '' : url.pathname);
+      port = url.port || (url.protocol === 'https:' ? '443' : '80');
+    }
+  } catch {
+    // An invalid URL may contain secrets. Do not echo it.
+  }
+  for (const token of [process.env.FORGE_SHOP_TOKEN, process.env.FORGE_EVALUATOR_TOKEN, process.env.GITHUB_TOKEN]) {
+    if (token) {
+      target = target.replaceAll(token, '[redacted]').replaceAll(encodeURIComponent(token), '[redacted]');
+    }
+  }
+  return new Error(`Cannot connect to Forge at ${target}${reason}. Check --url or FORGE_URL and that the server is running. ` +
+    `To start a local server, run: github-core-forge serve --port ${port} (from a checkout: node bin/github-core-forge.js serve --port ${port}).`);
+}
+
+async function forgeFetch(baseUrl: string, reqPath: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(`${baseUrl}${reqPath}`, init);
+  } catch (err) {
+    throw connectionError(baseUrl, err);
+  }
+}
+
 async function request(baseUrl: string, method: string, reqPath: string, rawBody?: string, token?: string): Promise<unknown> {
-  const res = await fetch(`${baseUrl}${reqPath}`, {
+  const res = await forgeFetch(baseUrl, reqPath, {
     method,
     headers: authHeaders(rawBody !== undefined, token),
     body: rawBody,
@@ -679,7 +718,7 @@ async function run(): Promise<number> {
         const rawText = await readInput(parsed.assertions);
         await request(parsed.url, 'POST', '/__sandbox/record/assertions', rawText, sandboxToken());
       }
-      const res = await fetch(`${parsed.url}/__sandbox/record/export`, {
+      const res = await forgeFetch(parsed.url, '/__sandbox/record/export', {
         method: 'GET',
         headers: authHeaders(false, sandboxToken()),
       });
