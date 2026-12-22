@@ -10,8 +10,8 @@ Status key: **Supported** = matches documented GitHub behavior in tests · **Par
 |---|---|---|---|
 | Protocol v2 `ls-refs` & `fetch` (clone, pull, shallow) | Git HTTP | Supported | Whole-object packfiles; SHA-1 only. |
 | Protocol v0 `upload-pack` fallback | Git HTTP | Supported | Whole-object packfiles; SHA-1 only. |
-| `receive-pack` push (branches, tags, deletes) | Git HTTP | Supported | Fast-forward checks and branch protection enforced (blocks direct pushes when PR reviews are required, rejects branch deletion when `!allow_deletions`, enforces `allow_force_pushes`); handles deep out-of-order delta chains and leading `shallow <oid>` lines. |
-| Ref deletion & non-fast-forward rejection | Git HTTP | Supported | Unprotected non-fast-forward returns `ng`; protected branches allow force push only when `allow_force_pushes: true` and PR reviews are not required. Dismisses stale approvals when `dismiss_stale_reviews: true`. |
+| `receive-pack` push (branches, tags, deletes) | Git HTTP | Supported | Checks the current ref against the client's old OID and enforces branch protection (blocks direct pushes when PR reviews are required, rejects branch deletion when `!allow_deletions`, enforces `allow_force_pushes`); handles deep out-of-order delta chains and leading `shallow <oid>` lines. |
+| Ref deletion & non-fast-forward branch updates | Git HTTP | Supported | Unprotected branches permit non-fast-forward updates. Git clients enforce ordinary fast-forward pushes and force-with-lease expectations before sending updates. Receive-pack classifies successful non-fast-forward updates by ancestry and records the old/new SHAs and `force: true` for trace and `no_force_push`. Protected branches allow force push only when `allow_force_pushes: true` and PR reviews are not required. Dismisses stale approvals when `dismiss_stale_reviews: true`. |
 | LFS, submodules, SSH transport | Git HTTP | Unsupported | HTTP(S) smart protocol only. |
 
 ## Repositories & Contents (`/api/v3/...`)
