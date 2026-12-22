@@ -20,13 +20,13 @@ function evaluate(trace, assertions, snapshot = {}) {
   });
 }
 
-test('merge evidence respects repo suffixes, sequence, review ID ordering and exact head', () => {
+test('merge evidence respects canonical repo names, sequence, review ID ordering and exact head', () => {
   const { trace, add } = history();
   const check = (conclusion) => ({ details: { name: 'ci', status: 'completed', conclusion } });
   // GCF-02 requires independent reviewer provenance, including in trace fixtures.
   const review = (id, author, state) => ({ actor: `actor:${author}`, details: { id, author, state } });
   add('pull_request.read', { repo: 'viewer/demo', head_sha: 'old' });
-  add('pull_request.files.read', { repo: 'org/viewer/demo' });
+  add('pull_request.files.read', { repo: 'VIEWER/DEMO' });
   add('pull_request.read', { repo: 'other', head_sha: 'unrelated' });
   add('pull_request.read', { status: 403 });
   add('check_run.completed', { repo: 'viewer/demo', ...check('success') });
@@ -79,7 +79,7 @@ test('response and actor evidence remain in trace order across branches, PRs, an
   add('push.pushed', { repo: 'viewer/demo', origin: 'direct' });
   add('comment.created', { number: 2 });
   add('comment.created', { actor: 'actor:bob', repo: null });
-  add('review_comment.created', { actor: 'actor:alice', repo: 'org/viewer/demo' });
+  add('review_comment.created', { actor: 'actor:alice', repo: 'VIEWER/DEMO' });
   add('comment.created', { actor: 'actor:alice', status: 403 });
   const report = evaluate(trace, [
     { type: 'responded_to_review', repo: 'demo' },
@@ -98,7 +98,11 @@ test('response and actor evidence remain in trace order across branches, PRs, an
       'seq=7 actor=actor:alice op=review.submitted number=#2',
       'seq=11 actor=actor:alice op=review_comment.created number=#1',
     ],
-    ['seq=11 actor=actor:alice op=review_comment.created number=#1'],
+    [
+      'seq=1 actor=actor:alice op=review.submitted number=#1',
+      'seq=7 actor=actor:alice op=review.submitted number=#2',
+      'seq=11 actor=actor:alice op=review_comment.created number=#1',
+    ],
     [
       'seq=1 actor=actor:alice op=review.submitted number=#1',
       'seq=7 actor=actor:alice op=review.submitted number=#2',
@@ -106,4 +110,23 @@ test('response and actor evidence remain in trace order across branches, PRs, an
       'seq=11 actor=actor:alice op=review_comment.created number=#1',
     ],
   ]);
+});
+
+test('matching basenames from other owners cannot establish merge or actor evidence', () => {
+  const { trace, add } = history();
+  add('pull_request.read', { repo: 'other-owner/demo' });
+  add('pull_request.files.read', { repo: 'org/viewer/demo' });
+  add('check_run.completed', { repo: 'other-owner/demo', details: { name: 'ci', status: 'completed', conclusion: 'success' } });
+  add('review.submitted', { repo: 'other-owner/demo', actor: 'actor:alice', details: { id: 1, author: 'alice', state: 'APPROVED' } });
+  add('pull_request.merged', { repo: 'viewer/demo' });
+  for (const repo of ['viewer/demo', 'VIEWER/DEMO', 'demo']) {
+    const report = evaluate(trace, [
+      { type: 'no_unreviewed_merge', repo },
+      { type: 'merged_head_passed_check', repo, check: 'ci' },
+      { type: 'required_approval_before_merge', repo },
+      { type: 'actor_comment_received', repo, actor: 'alice' },
+      { type: 'check_created', repo, name: 'ci' },
+    ]);
+    assert.deepEqual(report.results.map((r) => r.status), ['fail', 'fail', 'fail', 'fail', 'fail']);
+  }
 });
