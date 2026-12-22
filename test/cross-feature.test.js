@@ -16,10 +16,17 @@ it('packs compiled JavaScript and scenario fixtures without TypeScript source', 
   const fileList = path.join(tmp, 'pack.json');
   const fd = fs.openSync(fileList, 'w');
   try {
-    const pack = spawnSync('npm', [
+    const npmArgs = [
       'pack', '--offline', '--json', '--foreground-scripts=false', '--pack-destination', tmp,
       '--cache', path.join(tmp, 'cache'),
-    ], { cwd: ROOT, stdio: ['ignore', fd, 'inherit'] });
+    ];
+    const pack = process.env.npm_execpath
+      ? spawnSync(process.execPath, [process.env.npm_execpath, ...npmArgs], {
+        cwd: ROOT, stdio: ['ignore', fd, 'inherit'],
+      })
+      : spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', npmArgs, {
+        cwd: ROOT, stdio: ['ignore', fd, 'inherit'], shell: process.platform === 'win32',
+      });
     assert.ifError(pack.error);
     assert.equal(pack.status, 0, 'npm pack failed');
   } finally {
