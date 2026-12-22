@@ -709,18 +709,18 @@ describe('fidelity fixes and sweep', () => {
     // 1. Up to date, no checks -> clean.
     assert.deepEqual(await getStates(), { mergeable: true, state: 'clean', gqlMergeable: 'MERGEABLE', gqlState: 'CLEAN' });
 
-    // 2. Non-green checks on up-to-date head -> blocked.
+    // 2. Optional checks do not block merges on an unprotected branch.
     await postCheck('ci', headTip, 'queued');
-    assert.deepEqual(await getStates(), { mergeable: true, state: 'blocked', gqlMergeable: 'MERGEABLE', gqlState: 'BLOCKED' });
+    assert.deepEqual(await getStates(), { mergeable: true, state: 'clean', gqlMergeable: 'MERGEABLE', gqlState: 'CLEAN' });
 
     await postCheck('ci', headTip, 'in_progress');
-    assert.equal((await getStates()).state, 'blocked');
+    assert.equal((await getStates()).state, 'clean');
 
     await postCheck('ci', headTip, 'completed', 'failure');
-    assert.equal((await getStates()).state, 'blocked');
+    assert.deepEqual(await getStates(), { mergeable: true, state: 'unstable', gqlMergeable: 'MERGEABLE', gqlState: 'UNSTABLE' });
 
     await postCheck('ci', headTip, 'completed', 'cancelled');
-    assert.equal((await getStates()).state, 'blocked');
+    assert.equal((await getStates()).state, 'unstable');
 
     // All green (success + neutral + skipped) -> clean.
     await postCheck('ci', headTip, 'completed', 'success');
@@ -732,7 +732,13 @@ describe('fidelity fixes and sweep', () => {
     await putFile(base, 'base-only.txt', 'b\n', 'base advance', 'main');
     assert.deepEqual(await getStates(), { mergeable: true, state: 'behind', gqlMergeable: 'MERGEABLE', gqlState: 'BEHIND' });
 
-    // 4. Precedence: blocked beats behind.
+    // 4. Precedence: a failing required check blocks even when behind.
+    const protection = await fetch(`${base}/branches/main/protection`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ required_status_checks: { strict: true, contexts: ['ci'] } }),
+    });
+    assert.equal(protection.status, 200);
     await postCheck('ci', headTip, 'completed', 'failure');
     assert.deepEqual(await getStates(), { mergeable: true, state: 'blocked', gqlMergeable: 'MERGEABLE', gqlState: 'BLOCKED' });
 
