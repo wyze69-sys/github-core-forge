@@ -13,7 +13,8 @@ const REVIEW_SIDES = new Set<string>(['LEFT', 'RIGHT']);
 const EVENT_TYPES = new Set<string>(['repository', 'create', 'push', 'issues', 'issue_comment', 'pull_request', 'pull_request_review', 'pull_request_review_comment', 'check_run']);
 const TRACE_SURFACES = new Set<string>(['rest', 'graphql', 'mcp', 'git', 'sandbox']);
 const MUTATION_ORIGINS = new Set<string>(['direct', 'merge', 'seed', 'scenario', 'actor']);
-const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const INVALID_BASE64_CHAR = /[^A-Za-z0-9+/=]/;
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
 function isNonNegInt(v: unknown): v is number {
   return typeof v === 'number' && Number.isInteger(v) && v >= 0;
@@ -25,10 +26,17 @@ function cmpStr(a: string, b: string): number {
 
 function decodeBase64Strict(raw: unknown, label: string): Buffer | string {
   if (typeof raw !== 'string') return `${label} must be a base64 string`;
-  if (!BASE64_RE.test(raw)) return `${label} is not valid base64`;
-  const buf = Buffer.from(raw, 'base64');
-  if (buf.toString('base64') !== raw) return `${label} is not canonical base64`;
-  return buf;
+  if (raw.length % 4 !== 0 || INVALID_BASE64_CHAR.test(raw)) return `${label} is not valid base64`;
+  const firstPad = raw.indexOf('=');
+  if (firstPad !== -1) {
+    const padding = raw.length - firstPad;
+    if (padding > 2 || (padding === 2 && raw[firstPad + 1] !== '=')) return `${label} is not valid base64`;
+    // Canonical encodings have zero unused bits in the final sextet.
+    const lastDigit = BASE64_ALPHABET.indexOf(raw[firstPad - 1]);
+    const unusedBits = padding === 2 ? 0xf : 0x3;
+    if ((lastDigit & unusedBits) !== 0) return `${label} is not canonical base64`;
+  }
+  return Buffer.from(raw, 'base64');
 }
 
 interface ParsedSnapshot {
@@ -44,7 +52,7 @@ interface ParsedSnapshot {
   traceIncompleteReason?: string | null;
 }
 
-export function exportSnapshot(store: Store): Record<string, unknown> {
+export function exportSnapshot(store: Store) {
   const repos = store.listRepos().map((repo) => ({
     id: repo.id,
     name: repo.name,
@@ -207,6 +215,43 @@ export function exportSnapshot(store: Store): Record<string, unknown> {
     traceEnabled: store.traceEnabled,
     ...(store.traceIncompleteReason !== null ? { traceIncompleteReason: store.traceIncompleteReason } : {}),
   };
+}
+
+/** Serialize the canonical snapshot without copying its base64 strings into a
+ * second, world-sized JSON string. All parts describe the same store state. */
+export function exportSnapshotParts(store: Store): string[] {
+  const snapshot = exportSnapshot(store);
+  const parts: string[] = ['{'];
+  for (const [key, value] of Object.entries(snapshot)) {
+    if (parts.length > 1) parts.push(',');
+    parts.push(`${JSON.stringify(key)}:`);
+    if (key !== 'repos') {
+      parts.push(JSON.stringify(value));
+      continue;
+    }
+    parts.push('[');
+    for (const [i, repo] of snapshot.repos.entries()) {
+      parts.push(i === 0 ? '{' : ',{');
+      for (const [j, [field, data]] of Object.entries(repo).entries()) {
+        if (j > 0) parts.push(',');
+        parts.push(`${JSON.stringify(field)}:`);
+        if (field !== 'objects') {
+          parts.push(JSON.stringify(data));
+          continue;
+        }
+        parts.push('[');
+        for (const [k, obj] of repo.objects.entries()) {
+          // Base64 needs no JSON escaping, so write the original string as-is.
+          parts.push(`${k === 0 ? '' : ','}{"sha":${JSON.stringify(obj.sha)},"type":${JSON.stringify(obj.type)},"data":"`, obj.data, '"}');
+        }
+        parts.push(']');
+      }
+      parts.push('}');
+    }
+    parts.push(']');
+  }
+  parts.push('}\n');
+  return parts;
 }
 
 export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | string {

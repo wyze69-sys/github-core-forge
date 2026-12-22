@@ -4,12 +4,12 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { CHECK_CONCLUSIONS, CHECK_STATUSES, PACKAGE_VERSION, Store, checkKeys, isRecord, type BranchProtectionRec, type CheckConclusion, type CheckStatus, type RecordedOpKind, type TraceActor } from './store.ts';
-import { routeRest, sendJson, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, getRecordedBody, parseBranchProtectionPayload, resetRequestSeq, submitPullReview, upsertCheckRun, JSON_TYPE } from './rest.ts';
+import { routeRest, sendJson, sendJsonParts, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, getRecordedBody, parseBranchProtectionPayload, resetRequestSeq, submitPullReview, upsertCheckRun, JSON_TYPE } from './rest.ts';
 import { branchRef, commitTree, emptyTreeSha, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 import { routeMcp } from './mcp.ts';
 import { routeGit } from './gitserver.ts';
 import { routeGraphql } from './graphql.ts';
-import { applySnapshot, exportSnapshot, parseSnapshot } from './snapshot.ts';
+import { applySnapshot, exportSnapshot, exportSnapshotParts, parseSnapshot } from './snapshot.ts';
 import { installScenario, parseScenarioPayload, runScenarioTriggers } from './scenarios.ts';
 import { drainActorEvents, installActors, parseActorsPayload } from './actors.ts';
 import { BUNDLE_FORMAT_VERSION, buildBundleTar, sha256Hex } from './bundle.ts';
@@ -817,13 +817,13 @@ async function handle(
   }
 
   if (method === 'GET' && path === '/__sandbox/snapshot') {
-    sendJson(res, 200, exportSnapshot(store));
+    sendJsonParts(res, 200, exportSnapshotParts(store));
     return;
   }
 
   if (method === 'POST' && path === '/__sandbox/snapshot') {
     if (rejectDuringRecording(store, res, 'import a snapshot')) return;
-    const body = await jsonBody(req, res);
+    const body = await jsonBody(req, res, false);
     if (body === undefined) return;
     const parsed = parseSnapshot(body);
     if (typeof parsed === 'string') {

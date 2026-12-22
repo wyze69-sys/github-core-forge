@@ -28,13 +28,28 @@ function nextRequestId(): string {
 
 export function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
   const text = body === null ? '' : `${JSON.stringify(body)}\n`;
+  writeJsonHead(res, status, Buffer.byteLength(text), headers);
+  res.end(text);
+}
+
+export function sendJsonParts(res: ServerResponse, status: number, parts: string[]): void {
+  writeJsonHead(res, status, parts.reduce((length, part) => length + Buffer.byteLength(part), 0));
+  // In-memory response adapters may only support sending the body through end().
+  if (typeof res.write !== 'function') {
+    res.end(parts.join(''));
+    return;
+  }
+  for (const part of parts) res.write(part);
+  res.end();
+}
+
+function writeJsonHead(res: ServerResponse, status: number, length: number, headers: Record<string, string> = {}): void {
   res.writeHead(status, {
     'content-type': JSON_TYPE,
-    'content-length': Buffer.byteLength(text),
+    'content-length': length,
     'x-github-request-id': nextRequestId(),
     ...headers,
   });
-  res.end(text);
 }
 
 function sendEmpty(res: ServerResponse, status: number): void {
@@ -66,7 +81,7 @@ export function getRecordedBody(req: IncomingMessage): Buffer | undefined {
 }
 
 /** Read a whole request body (packfiles and contents can be sizeable) with a hard cap. */
-export function readBody(req: IncomingMessage, cap = 256 * 1024 * 1024): Promise<Buffer> {
+export function readBody(req: IncomingMessage, cap = 256 * 1024 * 1024, cacheForRecording = true): Promise<Buffer> {
   const cached = recordedBodies.get(req);
   if (cached !== undefined) return Promise.resolve(cached);
   return new Promise((resolve, reject) => {
@@ -75,6 +90,7 @@ export function readBody(req: IncomingMessage, cap = 256 * 1024 * 1024): Promise
     req.on('data', (chunk: Buffer) => {
       total += chunk.length;
       if (total > cap) {
+        chunks.length = 0;
         reject(new Error('body too large'));
         req.destroy();
         return;
@@ -83,16 +99,20 @@ export function readBody(req: IncomingMessage, cap = 256 * 1024 * 1024): Promise
     });
     req.on('end', () => {
       const buf = Buffer.concat(chunks);
-      recordedBodies.set(req, buf);
+      chunks.length = 0;
+      if (cacheForRecording) recordedBodies.set(req, buf);
       resolve(buf);
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      chunks.length = 0;
+      reject(err);
+    });
   });
 }
 
 /** Parse a JSON body; returns undefined after answering 400 when the body is malformed. */
-export async function jsonBody(req: IncomingMessage, res: ServerResponse): Promise<Record<string, unknown> | undefined> {
-  const raw = await readBody(req);
+export async function jsonBody(req: IncomingMessage, res: ServerResponse, cacheForRecording = true): Promise<Record<string, unknown> | undefined> {
+  const raw = await readBody(req, undefined, cacheForRecording);
   if (raw.length === 0) return {};
   try {
     const parsed: unknown = JSON.parse(raw.toString('utf8'));
