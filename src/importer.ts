@@ -579,10 +579,16 @@ interface GitHubIssue {
   html_url?: string;
 }
 
+interface GitHubPullRef {
+  ref?: string;
+  sha?: string;
+  repo?: { full_name?: string } | null;
+}
+
 interface GitHubPull {
   number: number;
-  head?: { ref?: string };
-  base?: { ref?: string };
+  head?: GitHubPullRef;
+  base?: GitHubPullRef;
   state?: string;
   draft?: boolean;
   merged_at?: string | null;
@@ -703,6 +709,7 @@ export async function importGitHubIssues(opts: ImportIssuesOptions): Promise<Imp
   const encForgeOwner = encodeURIComponent(opts.forgeOwner);
   const encForgeRepo = encodeURIComponent(opts.forgeRepo);
   const forgeRepoPath = `/api/v3/repos/${encForgeOwner}/${encForgeRepo}`;
+  const sourceRepo = `${opts.owner}/${opts.repo}`.toLowerCase();
   const warnings: string[] = [];
 
   let imported = 0;
@@ -806,26 +813,49 @@ export async function importGitHubIssues(opts: ImportIssuesOptions): Promise<Imp
     }
   };
 
+  let mirrorBranchShas: Map<string, string> | undefined;
   for (const item of sortedIssues) {
     const isPull = item.pull_request !== undefined && item.pull_request !== null;
     if (isPull) {
       const pr = prMap.get(item.number);
       const headRef = pr?.head?.ref ?? '';
       const baseRef = pr?.base?.ref ?? '';
-      if (
-        !pr ||
-        headRef === '' ||
-        baseRef === '' ||
-        headRef === baseRef ||
-        !opts.forgeBranches.has(headRef) ||
-        !opts.forgeBranches.has(baseRef)
-      ) {
+      const headRepo = pr?.head?.repo?.full_name;
+      const baseRepo = pr?.base?.repo?.full_name;
+      let skipReason: string | undefined;
+      if (!pr) {
+        skipReason = 'missing source PR metadata';
+      } else if (!headRepo || !baseRepo) {
+        skipReason = `missing source repository (${!headRepo ? 'head' : 'base'})`;
+      } else if (headRepo.toLowerCase() !== sourceRepo) {
+        skipReason = `fork origin (head repository ${headRepo})`;
+      } else if (baseRepo.toLowerCase() !== sourceRepo) {
+        skipReason = `base repository mismatch (${baseRepo})`;
+      } else if (!headRef || !baseRef || !opts.forgeBranches.has(headRef) || !opts.forgeBranches.has(baseRef)) {
+        skipReason = 'branch not found in mirror';
+      } else if (headRef === baseRef) {
+        skipReason = 'head and base refer to the same branch';
+      } else if (pr.head?.sha) {
+        if (mirrorBranchShas === undefined) {
+          const res = await forgeFetch(baseUrl, 'GET', `${forgeRepoPath}/branches`, forgeToken, undefined, fetchFn);
+          if (res.status !== 200) throw new Error(errorMessage(res.status, res.data, res.text));
+          const branches = res.data as { name: string; commit: { sha: string } }[];
+          mirrorBranchShas = new Map(branches.map((branch) => [branch.name, branch.commit.sha]));
+        }
+        const mirroredHead = mirrorBranchShas.get(headRef);
+        if (!mirroredHead || !mirrorBranchShas.has(baseRef)) {
+          skipReason = 'branch not found in mirror';
+        } else if (pr.head.sha !== mirroredHead) {
+          skipReason = `head SHA mismatch (source ${pr.head.sha}, mirror ${mirroredHead})`;
+        }
+      }
+      if (skipReason !== undefined) {
         prsSkipped += 1;
-        warnings.push(`skipped PR #${item.number} (${headRef || '?'} -> ${baseRef || '?'}): branch not found in mirror`);
+        warnings.push(`skipped PR #${item.number} (${headRef || '?'} -> ${baseRef || '?'}): ${skipReason}`);
         continue;
       }
       const labelNames = await ensureLabels(item.labels);
-      const isDraft = pr.draft === true || item.draft === true;
+      const isDraft = pr?.draft === true || item.draft === true;
       const prBody = appendProvenance(item.body, {
         login: item.user?.login,
         createdAt: item.created_at,

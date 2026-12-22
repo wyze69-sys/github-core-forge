@@ -313,6 +313,74 @@ describe('repo import', () => {
     ]);
   });
 
+  it('imports PRs only when their source repositories and available head SHA match the mirror', async (t) => {
+    const url = server.baseUrl;
+    const repo = 'pr-source-mirror';
+    const repoUrl = `${url}/api/v3/repos/viewer/${repo}`;
+    const summary = await importRepo({ source: bareRepoUrl, forgeUrl: url, name: repo });
+    const headSha = git(['rev-parse', 'refs/heads/feature'], bareRepoDir).trim();
+    const otherSha = git(['rev-parse', 'refs/heads/main'], bareRepoDir).trim();
+    const source = { full_name: 'acme/demo' };
+    const head = { ref: 'feature', sha: headSha, repo: source };
+    const base = { ref: 'main', sha: otherSha, repo: source };
+    const cases = [
+      ['same-named fork head', { ...head, repo: { full_name: 'contributor/demo' } }, base, 'fork origin (head repository contributor/demo)'],
+      ['deleted source repository', { ...head, repo: null }, base, 'missing source repository (head)'],
+      ['missing base repository', head, { ref: 'main' }, 'missing source repository (base)'],
+      ['different base repository', head, { ...base, repo: { full_name: 'other/demo' } }, 'base repository mismatch (other/demo)'],
+      ['missing branch', { ...head, ref: 'deleted-branch' }, base, 'branch not found in mirror'],
+      ['mismatched head SHA', { ...head, sha: otherSha }, base, `head SHA mismatch (source ${otherSha}, mirror ${headSha})`],
+      ['same head and base', head, head, 'head and base refer to the same branch'],
+      ['valid same-repository PR', { ...head, repo: { full_name: 'Acme/Demo' } }, base, null],
+    ];
+
+    for (const [name, prHead, prBase, reason] of cases) {
+      await t.test(name, async () => {
+        const item = {
+          number: 1, title: name, body: 'PR body', state: 'open',
+          labels: ['enhancement'], comments: 0, user: { login: 'alice' },
+          created_at: '2025-02-03T00:00:00Z', html_url: 'https://github.com/acme/demo/pull/1',
+          pull_request: {},
+        };
+        const mockFetch = async (input, init) => {
+          const target = String(input);
+          if (target.startsWith('https://api.github.com/')) {
+            if (target.includes('/issues?')) return Response.json([item]);
+            if (target.includes('/pulls?')) {
+              return Response.json([{ number: 1, head: prHead, base: prBase, draft: true }]);
+            }
+            throw new Error(`unexpected GitHub request: ${target}`);
+          }
+          return fetch(input, init);
+        };
+        const result = await importGitHubIssues({
+          owner: 'acme', repo: 'demo', forgeUrl: url, forgeOwner: 'viewer', forgeRepo: repo,
+          forgeBranches: new Set(summary.branches), fetchFn: mockFetch,
+        });
+        const pulls = await (await fetch(`${repoUrl}/pulls?state=all`)).json();
+        if (reason !== null) {
+          assert.equal(result.prs_imported, 0);
+          assert.equal(result.prs_skipped, 1);
+          assert.equal(result.labels_created, 0);
+          assert.deepEqual(result.warnings, [`skipped PR #1 (${prHead.ref} -> ${prBase.ref}): ${reason}`]);
+          assert.deepEqual(pulls, []);
+          return;
+        }
+        assert.equal(result.prs_imported, 1);
+        assert.equal(result.prs_skipped, 0);
+        assert.deepEqual(result.warnings, []);
+        assert.equal(pulls.length, 1);
+        const [pull] = pulls;
+        assert.equal(pull.number, 1);
+        assert.equal(pull.head.sha, headSha);
+        assert.equal(pull.base.sha, otherSha);
+        assert.equal(pull.draft, true);
+        assert.deepEqual(pull.labels.map((label) => label.name), ['enhancement']);
+        assert.equal(pull.body, 'PR body\n\n---\nOriginally by @alice on 2025-02-03 · https://github.com/acme/demo/pull/1');
+      });
+    }
+  });
+
   it('supports --issues=open and stops cleanly on GitHub API rate limit with reset time and count', async () => {
     const url = server.baseUrl;
     const requestedUrls = [];
