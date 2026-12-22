@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { createApp } from '../src/app.ts';
+import { parseBundleTar } from '../src/bundle.ts';
 import { importGitHubIssues } from '../src/importer.ts';
+import { replayBundle } from '../src/replay.ts';
 
 const repo = '/api/v3/repos/viewer/demo';
 const listing = `${repo}/issues/comments`;
@@ -19,15 +21,20 @@ function client() {
     const res = {
       headersSent: false,
       writeHead(status, headers) {
-        this.status = status;
+        this.status = this.statusCode = status;
         this.headers = headers;
         this.headersSent = true;
       },
       write(chunk) { chunks.push(chunk); return true; },
       end(chunk = '') {
         chunks.push(chunk);
+        if (this.headers['content-type'] === 'application/x-tar') {
+          setImmediate(() => resolve({ status: this.status, bytes: Buffer.concat(chunks.map((part) => Buffer.from(part))) }));
+          return;
+        }
         const text = chunks.join('');
-        resolve({ status: this.status, headers: this.headers, text, json: text ? JSON.parse(text) : null });
+        // Let the request handler finish recording after it sends the response.
+        setImmediate(() => resolve({ status: this.status, headers: this.headers, text, json: text ? JSON.parse(text) : null }));
       },
     };
     server.emit('request', req, res);
@@ -49,6 +56,144 @@ async function seed(request) {
   assert.equal(seeded.status, 200, seeded.text);
 }
 
+test('comment IDs are globally unique past 1000 comments and survive snapshot round-trip', async () => {
+  const request = client();
+  await seed(request);
+  const comments = [];
+  for (let n = 0; n < 1001; n += 1) {
+    const result = await request('POST', `${repo}/issues/1/comments`, { body: String(n) });
+    assert.equal(result.status, 201);
+    comments.push(result.json);
+  }
+  for (const path of [`${repo}/issues/2`, `${repo}/issues/3`, '/api/v3/repos/viewer/other/issues/1']) {
+    const result = await request('POST', `${path}/comments`, { body: path });
+    assert.equal(result.status, 201);
+    comments.push(result.json);
+  }
+  assert.equal(new Set(comments.map((c) => c.id)).size, comments.length);
+  assert.equal(new Set(comments.map((c) => c.node_id)).size, comments.length);
+  assert.deepEqual(comments.map((c) => c.id), comments.map((_, i) => comments[0].id + i));
+
+  const before = await request('GET', '/__sandbox/snapshot', undefined, 'eval');
+  assert.equal((await request('POST', '/__sandbox/reset', undefined, 'eval')).status, 200);
+  assert.equal((await request('POST', '/__sandbox/snapshot', before.json, 'eval')).status, 200);
+  assert.equal((await request('GET', '/__sandbox/snapshot', undefined, 'eval')).text, before.text);
+  const restored = await request('GET', `${repo}/issues/1/comments`);
+  assert.deepEqual(restored.json.map((c) => [c.id, c.node_id]), comments.slice(0, 1001).map((c) => [c.id, c.node_id]));
+  const next = await request('POST', `${repo}/issues/2/comments`, { body: 'after restore' });
+  assert.equal(next.status, 201);
+  assert.equal(next.json.id, comments.at(-1).id + 1);
+});
+
+test('snapshot imports reject duplicate comment IDs across issues, PRs and repositories', async () => {
+  const request = client();
+  await seed(request);
+  for (const path of [`${repo}/issues/1`, `${repo}/issues/2`, `${repo}/issues/3`, '/api/v3/repos/viewer/other/issues/1']) {
+    assert.equal((await request('POST', `${path}/comments`, { body: path })).status, 201);
+  }
+  const before = await request('GET', '/__sandbox/snapshot', undefined, 'eval');
+  for (const [repoIndex, issueIndex] of [[0, 0], [0, 1], [0, 2], [2, 0]]) {
+    const duplicate = structuredClone(before.json);
+    const first = duplicate.repos[0].issues[0].comments[0];
+    const target = duplicate.repos[repoIndex].issues[issueIndex].comments;
+    if (repoIndex === 0 && issueIndex === 0) target.push({ ...first, seq: 2 });
+    else target[0].id = first.id;
+    if (repoIndex === 2) delete duplicate.counters.commentIdSeq;
+    const rejected = await request('POST', '/__sandbox/snapshot', duplicate, 'eval');
+    assert.equal(rejected.status, 400, rejected.text);
+    assert.match(rejected.text, /duplicate.*comment id/i);
+    assert.equal((await request('GET', '/__sandbox/snapshot', undefined, 'eval')).text, before.text);
+  }
+});
+
+test('legacy snapshots preserve comment IDs and restore a safe allocation counter', async () => {
+  const request = client();
+  await seed(request);
+  assert.equal((await request('POST', `${repo}/issues/1/comments`, { body: 'legacy' })).status, 201);
+  const before = await request('GET', '/__sandbox/snapshot', undefined, 'eval');
+  const legacy = structuredClone(before.json);
+  const legacyId = 5000001001;
+  legacy.repos[0].issues[0].comments[0].id = legacyId;
+  delete legacy.counters.commentIdSeq;
+  const v1 = { version: 1, viewerLogin: legacy.viewerLogin, repos: legacy.repos,
+    counters: { repoIdSeq: legacy.counters.repoIdSeq, tickSeq: legacy.counters.tickSeq } };
+  const v2 = { ...v1, version: 2, events: legacy.events,
+    counters: { ...v1.counters, eventSeq: legacy.counters.eventSeq } };
+  for (const snapshot of [v1, v2, legacy]) {
+    assert.equal((await request('POST', '/__sandbox/snapshot', snapshot, 'eval')).status, 200);
+    const existing = await request('GET', `${repo}/issues/1/comments`);
+    assert.equal(existing.json[0].id, legacyId);
+    assert.equal(existing.json[0].node_id, Buffer.from(`IssueComment:${legacyId}`).toString('base64'));
+    const next = await request('POST', `${repo}/issues/2/comments`, { body: 'new' });
+    assert.equal(next.json.id, legacyId + 1);
+  }
+
+  const current = await request('GET', '/__sandbox/snapshot', undefined, 'eval');
+  for (const badCounter of [legacyId, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const invalid = structuredClone(current.json);
+    invalid.counters.commentIdSeq = badCounter;
+    assert.equal((await request('POST', '/__sandbox/snapshot', invalid, 'eval')).status, 400);
+    assert.equal((await request('GET', '/__sandbox/snapshot', undefined, 'eval')).text, current.text);
+  }
+  const last = await request('POST', '/api/v3/repos/viewer/other/issues/1/comments', { body: 'deleted' });
+  assert.equal((await request('DELETE', '/api/v3/repos/viewer/other')).status, 204);
+  const deleted = await request('GET', '/__sandbox/snapshot', undefined, 'eval');
+  assert.equal((await request('POST', '/__sandbox/snapshot', deleted.json, 'eval')).status, 200);
+  const afterDeletion = await request('POST', `${repo}/issues/1/comments`, { body: 'after deletion' });
+  assert.equal(afterDeletion.json.id, last.json.id + 1);
+});
+
+test('comment allocation is deterministic across seed and replay of all creation paths', async () => {
+  const request = client();
+  await seed(request);
+  const first = await request('POST', `${repo}/issues/1/comments`, { body: 'initial' });
+  await seed(request);
+  assert.equal((await request('POST', `${repo}/issues/1/comments`, { body: 'initial' })).text, first.text);
+  assert.equal((await request('POST', '/__sandbox/record/start', {}, 'eval')).status, 200);
+  assert.equal((await request('POST', '/__sandbox/scenario', {
+    name: 'comment-trigger', triggers: [{ after: 'issue.read', match: { number: 2 },
+      action: { type: 'add_comment', repo: 'viewer/demo', number: 2, body: 'scenario' } }],
+  }, 'eval')).status, 200);
+  assert.equal((await request('POST', '/__sandbox/actors', {
+    actors: [{ name: 'bot', when: 'issue_comment.created', match: { contains: 'ping' },
+      action: { type: 'add_comment', body: 'actor' } }],
+  }, 'eval')).status, 200);
+  const rest = await request('POST', `${repo}/issues/1/comments`, { body: 'ping' });
+  assert.equal(rest.status, 201);
+  const pull = await request('GET', `${repo}/pulls/3`);
+  const gql = await request('POST', '/api/graphql', {
+    query: 'mutation($input: AddCommentInput!) { addComment(input: $input) { commentEdge { node { id } } } }',
+    variables: { input: { subjectId: pull.json.node_id, body: 'graphql' } },
+  });
+  assert.equal(gql.json.errors, undefined);
+  const mcp = await request('POST', '/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'add_comment', arguments: { repo: 'viewer/other', number: 1, body: 'mcp' } } });
+  assert.equal(mcp.json.result.isError, false);
+  assert.equal((await request('GET', `${repo}/issues/2`)).status, 200);
+  const final = await request('GET', '/__sandbox/snapshot', undefined, 'eval');
+  const comments = final.json.repos.flatMap((r) => r.issues.flatMap((i) => i.comments)).sort((a, b) => a.id - b.id);
+  assert.deepEqual(comments.map((c) => c.body), ['initial', 'ping', 'actor', 'graphql', 'mcp', 'scenario']);
+  assert.deepEqual(comments.map((c) => c.id), comments.map((_, i) => first.json.id + i));
+  assert.equal(gql.json.data.addComment.commentEdge.node.id, Buffer.from(`IssueComment:${comments[3].id}`).toString('base64'));
+  assert.equal(mcp.json.result.structuredContent.id, comments[4].id);
+  assert.equal((await request('POST', '/__sandbox/record/stop', {}, 'eval')).status, 200);
+  const exported = await request('GET', '/__sandbox/record/export', undefined, 'eval');
+  assert.equal(exported.status, 200);
+  const replayed = client();
+  const report = await replayBundle(parseBundleTar(exported.bytes), {
+    url: 'http://forge.local', agentToken: 'agent', evalToken: 'eval',
+    fetchImpl: async (input, init) => {
+      const url = new URL(input);
+      const token = new Headers(init.headers).get('authorization')?.replace('Bearer ', '');
+      const result = await replayed(init.method, url.pathname + url.search,
+        init.body === undefined ? undefined : JSON.parse(init.body), token);
+      return new Response(result.text, { status: result.status, headers: result.headers });
+    },
+  });
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.equal((await replayed('GET', '/__sandbox/snapshot', undefined, 'eval')).text, final.text);
+});
+
 test('repo-wide comments are the ordered union of issue and PR conversation comments', async () => {
   const request = client();
   await seed(request);
@@ -65,6 +210,7 @@ test('repo-wide comments are the ordered union of issue and PR conversation comm
     assert.equal(perIssue.status, 200);
     expected.push(...perIssue.json);
   }
+  expected.sort((a, b) => a.id - b.id);
   assert.equal(expected.length, 4);
   const all = await request('GET', listing);
   assert.equal(all.status, 200, all.text);
