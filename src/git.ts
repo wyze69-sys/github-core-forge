@@ -3,6 +3,7 @@
 // Map in store.ts; this file is the pure machinery over them.
 
 import { createHash } from 'node:crypto';
+import { assertGitPath } from './git-path.ts';
 import type { GitObject, RepoRec } from './store.ts';
 
 type ObjectType = GitObject['type'];
@@ -14,6 +15,7 @@ export function hashObject(type: ObjectType, data: Buffer): string {
   return createHash('sha1').update(header).update(data).digest('hex');
 }
 
+/** Store raw Git object bytes. Incoming paths and trees are validated at entry points. */
 export function writeObject(repo: RepoRec, type: ObjectType, data: Buffer): string {
   const sha = hashObject(type, data);
   if (!repo.objects.has(sha)) repo.objects.set(sha, { type, data });
@@ -51,7 +53,7 @@ function buildTree(entries: TreeEntry[]): Buffer {
   const sorted = [...entries].sort((a, b) => {
     const ka = a.mode === '40000' ? `${a.name}/` : a.name;
     const kb = b.mode === '40000' ? `${b.name}/` : b.name;
-    return ka < kb ? -1 : ka > kb ? 1 : 0;
+    return Buffer.compare(Buffer.from(ka), Buffer.from(kb));
   });
   const parts: Buffer[] = [];
   for (const entry of sorted) {
@@ -177,6 +179,7 @@ export function blobAtPath(repo: RepoRec, treeSha: string, path: string): string
  * creating intermediate trees as needed. The input tree is never mutated.
  */
 export function setBlobAtPath(repo: RepoRec, treeSha: string | null, path: string, blobSha: string): string {
+  assertGitPath(path);
   const parts = path.split('/');
   const entries: TreeEntry[] = treeSha === null ? [] : parseTree(readObject(repo, treeSha)?.data ?? Buffer.alloc(0));
   const head = parts[0] as string;
@@ -199,6 +202,7 @@ export function setBlobAtPath(repo: RepoRec, treeSha: string | null, path: strin
 
 /** Return a new tree sha with `path` removed; null when the path did not exist. */
 export function removeAtPath(repo: RepoRec, treeSha: string, path: string): string | null {
+  assertGitPath(path);
   const parts = path.split('/');
   const obj = readObject(repo, treeSha);
   if (obj === null || obj.type !== 'tree') return null;
@@ -368,6 +372,14 @@ export function buildTreeFromFiles(repo: RepoRec, files: Map<string, { sha: stri
     files: { name: string; sha: string; mode: string }[];
     dirs: Map<string, Node>;
   }
+  // Check the entire input before emitting any subtree.
+  for (const path of files.keys()) {
+    assertGitPath(path);
+    const parts = path.split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      if (files.has(parts.slice(0, i).join('/'))) throw new Error(`Conflicting Git file and directory: ${path}`);
+    }
+  }
   const root: Node = { files: [], dirs: new Map() };
   for (const [path, info] of files) {
     const parts = path.split('/');
@@ -459,6 +471,15 @@ export function threeWayMerge(
       if (h !== undefined) files.set(path, h);
     } else {
       conflicts.push(path);
+    }
+  }
+  for (const path of files.keys()) {
+    const parts = path.split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      if (files.has(parts.slice(0, i).join('/'))) {
+        conflicts.push(path);
+        break;
+      }
     }
   }
   return { files, conflicts };

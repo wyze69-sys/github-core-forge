@@ -11,6 +11,7 @@ import {
   type CommitRec,
 } from './git.ts';
 
+import { gitPathError } from './git-path.ts';
 import { activeReviewDecisions, isIndependentReviewer, resolveReviewIdentity, reviewerId } from './reviews.ts';
 
 export const JSON_TYPE = 'application/json; charset=utf-8';
@@ -637,7 +638,13 @@ async function routeRepoSub(
 
   // /contents/{path...} — read, write and delete files through the git store.
   if (sub === 'contents') {
-    const filePath = parts.slice(4).map((p) => decodeURIComponent(p)).join('/');
+    let filePath: string;
+    try {
+      filePath = parts.slice(4).map((p) => decodeURIComponent(p)).join('/');
+    } catch {
+      validationFailed(res, 'Content', 'path', 'invalid', 'Malformed URL encoding');
+      return true;
+    }
     return routeContents(store, req, res, url, repo, filePath, actor);
   }
 
@@ -927,6 +934,14 @@ async function routeContents(
   const method = req.method ?? 'GET';
   const origin = originOf(req);
   const login = store.login();
+
+  if (method === 'PUT' || method === 'DELETE') {
+    const error = gitPathError(filePath);
+    if (error !== null) {
+      validationFailed(res, 'Content', 'path', 'invalid', error);
+      return true;
+    }
+  }
 
   if (method === 'GET') {
     const refParam = url.searchParams.get('ref') ?? repo.defaultBranch;

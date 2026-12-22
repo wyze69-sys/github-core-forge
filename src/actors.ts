@@ -18,6 +18,7 @@ import {
   type Store,
   type TraceActor,
 } from './store.ts';
+import { gitPathError } from './git-path.ts';
 import { branchRef, commitTree, emptyTreeSha, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 import { dismissStaleReviewsForBranch, ensureBranch, forgeAuthor, submitPullReview, upsertCheckRun } from './rest.ts';
 import { matchGlob } from './verify.ts';
@@ -150,6 +151,8 @@ export function parseActorAction(raw: unknown, label: string): ActorActionSpec |
       if (raw.repo !== undefined && !isNonEmptyStr(raw.repo)) return `${label}.repo must be a non-empty string`;
       if (raw.branch !== undefined && !isNonEmptyStr(raw.branch)) return `${label}.branch must be a non-empty string`;
       if (!isNonEmptyStr(raw.path)) return `${label}.path must be a non-empty string`;
+      const pathError = gitPathError(raw.path);
+      if (pathError !== null) return `${label}.path: ${pathError}`;
       if (typeof raw.content !== 'string') return `${label}.content must be a string`;
       if (raw.message !== undefined && typeof raw.message !== 'string') return `${label}.message must be a string`;
       return {

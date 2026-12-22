@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
+import { assertGitPath, treePathError } from './git-path.ts';
 
 const PACKAGE_VERSION: string = (() => {
   const pkgPath = new URL('../package.json', import.meta.url);
@@ -142,6 +143,31 @@ function runGit(args: string[], opts: { cwd?: string; allowFail?: boolean } = {}
   return { status, stdout, stderr };
 }
 
+/** Inspect every mirrored tree, including historical and unreachable objects. */
+function auditMirrorTrees(mirrorDir: string): void {
+  const listing = runGit(['-C', mirrorDir, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname) %(objecttype)']);
+  const trees = listing.stdout.split('\n').filter((line) => line.endsWith(' tree')).map((line) => line.split(' ')[0]);
+  for (let i = 0; i < trees.length; i += 256) {
+    const batch = trees.slice(i, i + 256);
+    const result = spawnSync('git', ['-C', mirrorDir, 'cat-file', '--batch'], {
+      input: `${batch.join('\n')}\n`, maxBuffer: 64 * 1024 * 1024,
+    });
+    if (result.error || result.status !== 0) throw new Error('Failed to inspect imported Git trees');
+    let offset = 0;
+    for (const sha of batch) {
+      const end = result.stdout.indexOf(0x0a, offset);
+      const header = result.stdout.subarray(offset, end).toString('ascii').split(' ');
+      const size = Number(header[2]);
+      if (end < offset || header[0] !== sha || header[1] !== 'tree' || !Number.isSafeInteger(size) || size < 0 || end + 1 + size >= result.stdout.length) {
+        throw new Error(`Failed to inspect imported Git tree ${sha}`);
+      }
+      const error = treePathError(result.stdout.subarray(end + 1, end + 1 + size));
+      if (error !== null) throw new Error(`Imported tree ${sha}: ${error}`);
+      offset = end + 2 + size;
+    }
+  }
+}
+
 function forgeAuthArgs(forgeToken: string): string[] {
   return forgeToken !== '' ? ['-c', `http.extraHeader=Authorization: Bearer ${forgeToken}`] : [];
 }
@@ -247,13 +273,12 @@ export function extractTarGz(gzBuf: Buffer, maxTotalBytes: number): { path: stri
 
     if (typeFlag !== '0') continue;
 
-    const normalized = combined.replace(/\\/g, '/').replace(/^\.\//, '');
-    const slash = normalized.indexOf('/');
-    if (slash === -1) continue;
-    const rel = normalized.slice(slash + 1);
-    if (rel === '' || rel.endsWith('/')) continue;
-    const parts = rel.split('/');
-    if (parts.some((p) => p === '' || p === '..')) continue;
+    // GitHub tarballs have one top-level directory. Validate both the
+    // wrapper and the relative file name before dropping the wrapper.
+    assertGitPath(combined);
+    const slash = combined.indexOf('/');
+    if (slash === -1) throw new Error('Invalid tarball: missing top-level directory');
+    const rel = combined.slice(slash + 1);
 
     totalBytes += size;
     if (totalBytes > maxTotalBytes) {
@@ -446,6 +471,8 @@ export async function importRepo(opts: ImportRepoOptions): Promise<ImportRepoRes
         `import size ${formatBytes(mirrorBytes)} exceeds limit ${formatBytes(maxSizeBytes)} (use --max-size or --depth to adjust)`,
       );
     }
+
+    auditMirrorTrees(mirrorDir);
 
     // 3. Read default branch and refs from the mirror.
     const sym = runGit(['-C', mirrorDir, 'symbolic-ref', '--short', 'HEAD'], { allowFail: true });

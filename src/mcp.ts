@@ -6,6 +6,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { PACKAGE_VERSION, Store, type RepoRec, type TraceActor, type TraceInput } from './store.ts';
 import { MERGE_METHODS, checkRunJson, commentJson, dismissStaleReviewsForBranch, ensureBranch, forgeAuthor, isDirectWriteBlocked, issueJson, performPullMerge, pullReviewPolicy, pullJson, readBody, repoJson, resolveCheckRuns, reviewCommentJson, reviewJson, setPullDraftState, submitPullReview, upsertCheckRun, type MergeMethod } from './rest.ts';
+import { gitPathError } from './git-path.ts';
 import { blobAtPath, branchRef, commitTree, emptyTreeSha, listFiles, readObject, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 
 const SERVER_INFO = { name: 'github-core-forge', version: PACKAGE_VERSION };
@@ -389,6 +390,8 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       return out;
     }
     case 'commit_file': {
+      const pathError = gitPathError(args.path);
+      if (pathError !== null) return toolErr(pathError);
       const resolved = repoArg(store, args);
       if ('error' in resolved) return toolErr(resolved.error);
       const repo = resolved.repo;

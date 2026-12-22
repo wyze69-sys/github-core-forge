@@ -5,6 +5,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Store, RepoRec, TraceActor, TraceInput } from './store.ts';
+import { treePathError } from './git-path.ts';
 import { changedPathsForPush, isAncestor, readObject, resolveCommit } from './git.ts';
 import {
   PKT_DELIM, PKT_FLUSH, ZERO_OID, collectClosure, parsePacketStream, parsePackets,
@@ -345,6 +346,11 @@ async function receivePack(store: Store, req: IncomingMessage, res: ServerRespon
   if (rest.length > 0) {
     try {
       const objects = readPack(rest);
+      for (const [sha, obj] of objects) {
+        if (obj.type !== 'tree') continue;
+        const error = treePathError(obj.data);
+        if (error !== null) throw new Error(`tree ${sha}: ${error}`);
+      }
       for (const [sha, obj] of objects) {
         if (!repo.objects.has(sha)) repo.objects.set(sha, obj);
       }

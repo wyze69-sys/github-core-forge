@@ -5,6 +5,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { CHECK_CONCLUSIONS, CHECK_STATUSES, PACKAGE_VERSION, Store, checkKeys, isRecord, type BranchProtectionRec, type CheckConclusion, type CheckStatus, type RecordedOpKind, type TraceActor } from './store.ts';
 import { routeRest, sendJson, sendJsonParts, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, getRecordedBody, parseBranchProtectionPayload, resetRequestSeq, submitPullReview, upsertCheckRun, JSON_TYPE } from './rest.ts';
+import { gitPathError } from './git-path.ts';
 import { branchRef, commitTree, emptyTreeSha, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 import { routeMcp } from './mcp.ts';
 import { routeGit } from './gitserver.ts';
@@ -32,7 +33,9 @@ function parseSeedFiles(raw: unknown, label: string): SeedFile[] | string {
     if (!isRecord(item)) return `${label}[${i}] must be an object`;
     const err = checkKeys(item, ['path', 'content'], `${label}[${i}]`);
     if (err !== null) return err;
-    if (typeof item.path !== 'string' || item.path === '') return `${label}[${i}].path must be a non-empty string`;
+    if (typeof item.path !== 'string') return `${label}[${i}].path must be a string`;
+    const pathError = gitPathError(item.path);
+    if (pathError !== null) return `${label}[${i}].path: ${pathError}`;
     if (typeof item.content !== 'string') return `${label}[${i}].content must be a string`;
     files.push({ path: item.path, content: item.content });
   }
@@ -484,7 +487,7 @@ async function handle(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
-  const path = pathOf(req);
+  let path = pathOf(req);
   const method = req.method ?? 'GET';
   const url = new URL(req.url ?? '/', 'http://entry');
 
@@ -528,6 +531,28 @@ async function handle(
   const actor: TraceActor = isSandbox
     ? 'evaluator'
     : (evaluatorToken !== '' && authHeader === `Bearer ${evaluatorToken}` ? 'evaluator' : 'agent');
+
+  // WHATWG URL parsing resolves dot segments and backslashes, while REST's
+  // route splitter drops empty segments. Inspect the original contents target
+  // before either can change the identity of a file or repository.
+  if (method === 'PUT' || method === 'DELETE') {
+    const rawPath = (req.url ?? '/').split('?', 1)[0] ?? '';
+    const contentsRoute = /^\/api\/v3\/+repos\/+[^/]+\/+[^/]+\/+contents(?:\/(.*))?$/s;
+    const rawContents = contentsRoute.exec(rawPath);
+    if (rawContents !== null || contentsRoute.test(path)) {
+      let error: string | null;
+      try {
+        error = rawContents === null ? 'Invalid Git path: noncanonical contents URL' : gitPathError(decodeURIComponent(rawContents[1] ?? ''));
+      } catch {
+        error = 'Invalid Git path: malformed URL encoding';
+      }
+      if (error !== null) {
+        sendJson(res, 422, { message: error });
+        return;
+      }
+      path = rawPath;
+    }
+  }
 
   // Sandbox control endpoints (outside GitHub API surface).
   if (method === 'POST' && path === '/__sandbox/reset') {

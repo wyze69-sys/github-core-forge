@@ -3,6 +3,7 @@
 // so export -> reset -> import -> export is byte-identical.
 
 import { CHECK_CONCLUSIONS, CHECK_STATUSES, checkKeys, isRecord, isValidActorName, isValidTraceActor, type ActorActionSpec, type ActorMatchSpec, type ActorRuleRec, type BranchProtectionRec, type CheckConclusion, type CheckRunRec, type CheckStatus, type EventType, type ForgeEvent, type GitObject, type IssueCommentRec, type IssueRec, type LabelRec, type MutationOrigin, type PullRec, type PullReviewCommentRec, type PullReviewRec, type RepoRec, type ReviewCommentSide, type ReviewState, type ScenarioActionSpec, type ScenarioMatchSpec, type ScenarioTriggerRec, type Store, type TraceActor, type TraceEntry, type TraceSurface } from './store.ts';
+import { treePathError } from './git-path.ts';
 import { parseScenarioAction, parseScenarioMatch } from './scenarios.ts';
 import { parseActorAction, parseActorMatch } from './actors.ts';
 
@@ -332,6 +333,10 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
       if (typeof o.type !== 'string' || !OBJECT_TYPES.has(o.type)) return `${oLabel}.type must be blob, tree, commit, or tag`;
       const decoded = decodeBase64Strict(o.data, `${oLabel}.data`);
       if (typeof decoded === 'string') return decoded;
+      if (o.type === 'tree') {
+        const error = treePathError(decoded);
+        if (error !== null) return `${oLabel}: ${error}`;
+      }
       objects.set(o.sha, { type: o.type as GitObject['type'], data: decoded });
     }
 
