@@ -6,6 +6,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, before, after } from 'node:test';
 import { startServer } from './helpers.js';
+import { buildBundleTar } from '../src/bundle.ts';
+import { evaluateAssertions, formatVerifyReport, parseTaskFile } from '../src/verify.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = path.join(ROOT, 'bin', 'github-core-forge.js');
@@ -18,6 +20,86 @@ function runCli(args, extraEnv = {}) {
   });
   return { status: res.status, stdout: res.stdout, stderr: res.stderr };
 }
+
+describe('CLI verify without a network listener', () => {
+  const taskFile = { repo: 'viewer/demo', assertions: [{ type: 'no_direct_push', branch: 'main' }] };
+  const task = parseTaskFile(taskFile);
+  const snapshot = { version: 3, viewerLogin: 'viewer', repos: [], trace: [], traceEnabled: true };
+  let tmp;
+
+  before(() => { tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forge-cli-verify-')); });
+  after(() => { fs.rmSync(tmp, { recursive: true, force: true }); });
+
+  function runVerify(input, report, ...args) {
+    const mockFetch = `
+      import assert from 'node:assert/strict';
+      let requests = 0;
+      globalThis.fetch = async (url, options) => {
+        assert.equal(++requests, 1);
+        assert.equal(url, 'http://forge.test/__sandbox/verify');
+        assert.equal(options.method, 'POST');
+        assert.equal(options.headers.authorization, 'Bearer evaluator-test');
+        assert.equal(options.headers['content-type'], 'application/json');
+        assert.deepEqual(JSON.parse(options.body), ${JSON.stringify(task)});
+        return Response.json(${JSON.stringify(report)});
+      };
+    `;
+    const preload = `data:text/javascript;base64,${Buffer.from(mockFetch).toString('base64')}`;
+    const file = path.join(tmp, Buffer.isBuffer(input) ? 'task.forge' : 'task.json');
+    fs.writeFileSync(file, input);
+    const stdoutFile = path.join(tmp, 'stdout');
+    const stderrFile = path.join(tmp, 'stderr');
+    const stdout = fs.openSync(stdoutFile, 'w');
+    const stderr = fs.openSync(stderrFile, 'w');
+    try {
+      const res = spawnSync(process.execPath, ['--import', preload, BIN, 'verify', file, '--url', 'http://forge.test', ...args], {
+        cwd: ROOT,
+        env: { ...process.env, FORGE_EVALUATOR_TOKEN: 'evaluator-test', FORGE_SHOP_TOKEN: 'agent-test' },
+        stdio: ['ignore', stdout, stderr],
+      });
+      assert.ifError(res.error);
+      return { status: res.status, stdout: fs.readFileSync(stdoutFile, 'utf8'), stderr: fs.readFileSync(stderrFile, 'utf8') };
+    } finally {
+      fs.closeSync(stdout);
+      fs.closeSync(stderr);
+    }
+  }
+
+  it('posts the parsed task and preserves JSON and human output for exit codes 0, 1, and 2', () => {
+    const reports = [
+      evaluateAssertions(task, snapshot),
+      evaluateAssertions(task, {
+        ...snapshot,
+        trace: [{ seq: 1, op: 'push.pushed', actor: 'agent', origin: 'direct', status: 200,
+          branch: 'main', repo: 'viewer/demo', surface: 'git', head_sha: 'a'.repeat(40) }],
+      }),
+      evaluateAssertions(task, { ...snapshot, traceEnabled: false }),
+    ];
+    for (const [code, report] of reports.entries()) {
+      const json = runVerify(JSON.stringify(taskFile), report, '--json');
+      assert.equal(json.status, code, json.stderr);
+      assert.deepEqual(JSON.parse(json.stdout), report);
+      const human = runVerify(JSON.stringify(taskFile), report);
+      assert.equal(human.status, code, human.stderr);
+      assert.equal(human.stdout, formatVerifyReport(report));
+    }
+  });
+
+  it('posts parsed assertions from a .forge bundle', () => {
+    const bundle = buildBundleTar({
+      manifest: { format_version: 1, container: 'ustar', forge_version: '0.4.1', created_at: '2024-01-01T00:00:00.000Z',
+        operations_count: 0, events_count: 0, has_assertions: true },
+      initialSnapshotJson: JSON.stringify(snapshot),
+      operations: [], scenarios: [], assertions: taskFile, expectedEvents: [],
+      finalStateDigest: { algorithm: 'sha256', snapshot_sha256: 'a'.repeat(64), events_count: 0, trace_count: 0,
+        assertions_ok: null, assertions_digest: null },
+    });
+    const report = evaluateAssertions(task, snapshot);
+    const res = runVerify(bundle, report, '--json');
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(JSON.parse(res.stdout), report);
+  });
+});
 
 describe('CLI client', () => {
   let server;

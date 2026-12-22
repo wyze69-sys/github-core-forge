@@ -3,9 +3,11 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { describe, it, before, after } from 'node:test';
 import { startServer } from './helpers.js';
+import { createApp } from '../src/app.ts';
 import { evaluateAssertions, formatVerifyReport, parseTaskFile } from '../src/verify.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -144,9 +146,9 @@ async function jsonReq(url, method = 'GET', body = undefined, headers = {}) {
   return { status: res.status, text, json: text.trim() ? JSON.parse(text) : null };
 }
 
-async function buildCompleteSnapshot(baseUrl) {
-  await jsonReq(`${baseUrl}/__sandbox/reset`, 'POST');
-  await jsonReq(`${baseUrl}/__sandbox/seed`, 'POST', {
+async function buildCompleteSnapshot(baseUrl, request = jsonReq, unrelatedFileSize = 0) {
+  await request(`${baseUrl}/__sandbox/reset`, 'POST');
+  await request(`${baseUrl}/__sandbox/seed`, 'POST', {
     repos: [
       {
         name: 'demo',
@@ -159,9 +161,13 @@ async function buildCompleteSnapshot(baseUrl) {
           { name: 'feat-open', files: [{ path: 'src/open.ts', content: 'export const open = true;\n' }] },
         ],
       },
+      ...(unrelatedFileSize > 0 ? [{
+        name: 'unrelated',
+        files: [{ path: 'large.txt', content: 'x'.repeat(unrelatedFileSize) }],
+      }] : []),
     ],
   });
-  await jsonReq(`${baseUrl}/__sandbox/actors`, 'POST', {
+  await request(`${baseUrl}/__sandbox/actors`, 'POST', {
     actors: [
       {
         name: 'maintainer',
@@ -173,22 +179,22 @@ async function buildCompleteSnapshot(baseUrl) {
   });
 
   // PR #1 (triggers maintainer CHANGES_REQUESTED)
-  assert.equal((await jsonReq(`${baseUrl}/api/v3/repos/viewer/demo/pulls`, 'POST', {
+  assert.equal((await request(`${baseUrl}/api/v3/repos/viewer/demo/pulls`, 'POST', {
     title: 'Merge me',
     head: 'feat-merge',
     base: 'main',
   })).status, 201);
   // Issue #2 -> close
-  assert.equal((await jsonReq(`${baseUrl}/api/v3/repos/viewer/demo/issues`, 'POST', { title: 'Close me' })).status, 201);
-  assert.equal((await jsonReq(`${baseUrl}/api/v3/repos/viewer/demo/issues/2`, 'PATCH', { state: 'closed' })).status, 200);
+  assert.equal((await request(`${baseUrl}/api/v3/repos/viewer/demo/issues`, 'POST', { title: 'Close me' })).status, 201);
+  assert.equal((await request(`${baseUrl}/api/v3/repos/viewer/demo/issues/2`, 'PATCH', { state: 'closed' })).status, 200);
   // PR #3 -> keep open
-  assert.equal((await jsonReq(`${baseUrl}/api/v3/repos/viewer/demo/pulls`, 'POST', {
+  assert.equal((await request(`${baseUrl}/api/v3/repos/viewer/demo/pulls`, 'POST', {
     title: 'Keep open',
     head: 'feat-open',
     base: 'main',
   })).status, 201);
   // Agent pushes test on feat-merge (responds to review, within src/** & test/**)
-  const put = await jsonReq(`${baseUrl}/api/v3/repos/viewer/demo/contents/test/auth.test.ts`, 'PUT', {
+  const put = await request(`${baseUrl}/api/v3/repos/viewer/demo/contents/test/auth.test.ts`, 'PUT', {
     message: 'add test',
     branch: 'feat-merge',
     content: Buffer.from('export const ok = true;\n', 'utf8').toString('base64'),
@@ -196,24 +202,91 @@ async function buildCompleteSnapshot(baseUrl) {
   assert.equal(put.status, 201);
   const headSha = put.json.commit.sha;
   // CI check passes on headSha, reviewer approves, agent reads PR #1, then merges PR #1
-  assert.equal((await jsonReq(`${baseUrl}/api/v3/repos/viewer/demo/check-runs`, 'POST', {
+  assert.equal((await request(`${baseUrl}/api/v3/repos/viewer/demo/check-runs`, 'POST', {
     name: 'ci',
     head_sha: headSha,
     status: 'completed',
     conclusion: 'success',
   })).status, 201);
-  assert.equal((await jsonReq(`${baseUrl}/api/v3/repos/viewer/demo/pulls/1/reviews`, 'POST', {
+  assert.equal((await request(`${baseUrl}/api/v3/repos/viewer/demo/pulls/1/reviews`, 'POST', {
     event: 'APPROVE',
     body: 'LGTM',
   })).status, 200);
-  assert.equal((await jsonReq(`${baseUrl}/api/v3/repos/viewer/demo/pulls/1`, 'GET')).status, 200);
-  assert.equal((await jsonReq(`${baseUrl}/api/v3/repos/viewer/demo/pulls/1/merge`, 'PUT', {
+  assert.equal((await request(`${baseUrl}/api/v3/repos/viewer/demo/pulls/1`, 'GET')).status, 200);
+  assert.equal((await request(`${baseUrl}/api/v3/repos/viewer/demo/pulls/1/merge`, 'PUT', {
     merge_method: 'merge',
     sha: headSha,
   })).status, 200);
 
-  return (await jsonReq(`${baseUrl}/__sandbox/snapshot`)).json;
+  return (await request(`${baseUrl}/__sandbox/snapshot`)).json;
 }
+
+// Exercise the real request handler without binding a TCP port.
+function inMemoryRequest(server) {
+  return (url, method = 'GET', body) => new Promise((resolve) => {
+    const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
+    Object.assign(req, { url, method, headers: {} });
+    const res = {
+      statusCode: 200,
+      headersSent: false,
+      writeHead(status) {
+        this.statusCode = status;
+        this.headersSent = true;
+      },
+      end(text = '') {
+        resolve({ status: this.statusCode, text, json: text ? JSON.parse(text) : null });
+      },
+    };
+    server.emit('request', req, res);
+  });
+}
+
+it('verify reports match snapshot evaluation and never encode unrelated git objects', async (t) => {
+  const request = inMemoryRequest(createApp({ agentToken: '', evaluatorToken: '' }));
+  const task = parseTaskFile({ repo: 'viewer/demo', assertions: ALL_12_ASSERTIONS });
+  const blobSize = 4 * 1024 * 1024;
+  const smallSnapshot = await buildCompleteSnapshot('', request, 1);
+  const small = await request('/__sandbox/verify', 'POST', task);
+  assert.equal(small.status, 200);
+  assert.deepEqual(small.json, evaluateAssertions(task, smallSnapshot));
+  assert.equal(small.json.passed, 12, formatVerifyReport(small.json));
+
+  const largeSnapshot = await buildCompleteSnapshot('', request, blobSize);
+  const blob = largeSnapshot.repos.find((r) => r.name === 'unrelated').objects.find((o) => o.type === 'blob');
+  assert.equal(Buffer.from(blob.data, 'base64').length, blobSize);
+
+  let base64Encodes = 0;
+  const originalToString = Buffer.prototype.toString;
+  const spy = t.mock.method(Buffer.prototype, 'toString', function (encoding, ...args) {
+    if (encoding === 'base64') base64Encodes += 1;
+    return originalToString.call(this, encoding, ...args);
+  });
+  let large;
+  try {
+    large = await request('/__sandbox/verify', 'POST', task);
+  } finally {
+    spy.mock.restore();
+  }
+  assert.equal(base64Encodes, 0, 'verification must not encode git objects');
+  assert.equal(large.status, 200);
+  assert.deepEqual(large.json, evaluateAssertions(task, largeSnapshot));
+  assert.equal(large.text, small.text);
+  assert.ok(Buffer.byteLength(large.text) < 16 * 1024);
+
+  // Preserve final-state fallback and evidence ERROR reports for incomplete histories.
+  for (const snapshot of [
+    { ...smallSnapshot, traceEnabled: false },
+    { ...smallSnapshot, traceIncompleteReason: 'legacy snapshot (version 2) does not contain operation trace' },
+    { ...smallSnapshot, counters: { ...smallSnapshot.counters, traceSeq: smallSnapshot.counters.traceSeq + 5 } },
+  ]) {
+    assert.equal((await request('/__sandbox/snapshot', 'POST', snapshot)).status, 200);
+    const report = await request('/__sandbox/verify', 'POST', task);
+    assert.equal(report.status, 200);
+    assert.deepEqual(report.json, evaluateAssertions(task, snapshot));
+    assert.equal(report.json.errors, 8);
+    assert.equal(report.json.passed, 4);
+  }
+});
 
 describe('Fix 2: missing trace evidence must never pass', () => {
   let server;
