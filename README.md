@@ -159,16 +159,18 @@ node bin/github-core-forge.js import <owner/repo | git-url> [--name <repo>] [--b
 |---|---|---|
 | Commits, trees, blobs, branches, tags, default branch | Yes (with `git`) | Full mirror, single branch with `--branch`, or shallow history with `--depth N`; verified via `ls-remote`. |
 | Commit history, other branches, tags (tarball fallback) | No | When `git` is missing, only the single branch tree is committed as an initial snapshot. |
-| Issue & PR titles, bodies, open/closed state | Yes | Recreated in ascending number order (`--issues=open` imports open items only). |
+| Issue & PR titles, bodies, open/closed state | Partial | Retained items are recreated in ascending number order (`--issues=open` imports open items only). PRs may be skipped. |
 | Original author, date, and source URL | Yes (provenance footer) | Appended to each imported issue, PR, and comment body (`Originally by @login on YYYY-MM-DD · <url>`). System timestamps stay on the logical clock for determinism. |
-| Issue & PR conversation comments | Yes | Fetched repo-wide; stops cleanly on rate limit with exact count and reset time. |
-| Issue & PR labels | Yes | Original name, color, and description are created once and reused across issues and PRs. |
-| PR `draft` state | Yes | Draft PRs stay open as drafts and reject merges until marked ready for review. |
-| PR head/base branches | Partial | PRs whose head or base branch no longer exists in the mirror are skipped with a warning. |
+| Issue & PR conversation comments | Partial | Fetched repo-wide and recreated for retained items. Comments on skipped PRs are omitted. Stops cleanly on rate limit with exact imported count and reset time. |
+| Issue & PR labels | Yes (retained items) | Original name, color, and description are created once and reused across issues and PRs. |
+| PR `draft` state | Yes (retained PRs) | Draft PRs stay open as drafts and reject merges until marked ready for review. |
+| PR head/base branches | Partial | PRs from forks, deleted source repos, missing mirrored branches, or nonmatching head SHAs are skipped with a warning, even when a branch has the same name in the mirror. |
 | Exact original issue/PR numbers | No | Re-assigned sequentially from `1` (gaps or skipped PRs shift later numbers). |
 | System `user`, assignees, system timestamps | No | Mapped to the forge's viewer login and deterministic logical clock; original author/date live in the provenance footer. |
 | PR merged status, merge SHA, review state, inline review comments | No | Closed PRs are imported as `closed` (not `merged`); review history is dropped. |
 | Reactions, milestones, projects, Actions, wikis | No | Not modeled by the forge. |
+
+The import summary reports successfully created issues, PRs, conversation comments and labels, plus `prs_skipped` and `comments_skipped` (the number of fetched comments associated with skipped PRs). Each skipped PR has a warning identifying its source number and the reason it was skipped. GitHub listing fetches are capped at 50 pages of up to 100 items each, so these counts describe the fetched and recreated items. Import is a partial migration of GitHub metadata.
 
 ### Import → snapshot → replay offline
 
@@ -214,6 +216,15 @@ GitHub-shaped CI check runs are stored per repo and keyed by `(name, head_sha)` 
 - `GET /api/v3/repos/{owner}/{repo}/commits/{ref}/check-runs` — `{total_count, check_runs}`.
 - `GET /api/v3/repos/{owner}/{repo}/commits/{ref}/status` — combined status (`failure` if any completed run failed or was cancelled, `pending` if any run is queued/in_progress or none exist, else `success`) plus per-run `statuses`.
 - `GET /api/v3/repos/{owner}/{repo}/actions/runs` & `GET .../actions/runs/{id}` — GitHub-shaped workflow-run records derived deterministically from check runs (supports `?head_sha=`, `?status=`, `?event=`). **Permanent boundary:** no workflow YAML parsing, no runners, and no code execution.
+
+## Issue comments
+
+`GET /api/v3/repos/{owner}/{repo}/issues/comments` lists conversation comments across the repository's issues and pull requests, including closed items. It returns the same comment objects as `GET /api/v3/repos/{owner}/{repo}/issues/{n}/comments`.
+
+- `page` defaults to 1, and `per_page` defaults to 30 with a maximum of 100. Follow the `Link` header for additional pages with the same sort parameters. Empty or out-of-range pages return `[]`.
+- The default order is ascending comment ID. `sort=created` and `sort=updated` both use the deterministic synthetic comment ID ordering, with `direction=asc` (default) or `direction=desc`. Following GitHub's query convention, direction is ignored when sort is omitted. IDs encode issue number and comment sequence, so the order can differ from creation chronology across issues.
+- Comment timestamps reflect the current logical clock. Historical timestamp sorting and `since` filtering are unavailable (`since` returns `422`). Imported author, date and source URL remain in the comment body's provenance footer. Other query filters and alternate body media representations are not implemented. Per-item comment lists remain unpaginated.
+- The route uses the existing REST authentication and returns `404` for a missing repository. Inline pull request review comments are listed separately at `/pulls/{n}/comments`.
 
 ## Reviews & Branch Protection
 
