@@ -11,7 +11,7 @@ import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { isGzipBuffer } from './bundle.ts';
 import { checkKeys, isRecord } from './store.ts';
-import { TaskUsageError, parseTaskFile, type AssertionSpec, type VerifyReport } from './verify.ts';
+import { TaskUsageError, parseTaskFile, type AssertionSpec, type CompletionSpec, type VerifyReport } from './verify.ts';
 
 export class MatrixUsageError extends Error {}
 
@@ -45,6 +45,7 @@ export interface MatrixVariantSpec {
   description?: string;
   params: Record<string, unknown>;
   assertions: AssertionSpec[];
+  completion?: CompletionSpec[];
 }
 
 export interface MatrixSpec {
@@ -68,8 +69,13 @@ export interface MatrixVariantResult {
   agent_exit_code: number;
   passed: number;
   failed: number;
+  errors: number;
   total: number;
+  warnings: string[];
   results: VerifyReport['results'];
+  behavior: VerifyReport['behavior'];
+  completion: VerifyReport['completion'];
+  evidence: VerifyReport['evidence'];
   error?: string;
 }
 
@@ -169,13 +175,13 @@ export function parseMatrixFile(raw: unknown, baseDir: string): MatrixSpec {
     const v = raw.variants[i];
     const label = `matrix.variants[${i}]`;
     if (!isRecord(v)) throw new MatrixUsageError(`${label} must be an object`);
-    const vErr = checkKeys(v, ['name', 'type', 'description', 'params', 'assertions'], label);
+    const vErr = checkKeys(v, ['name', 'type', 'description', 'params', 'assertions', 'completion'], label);
     if (vErr !== null) throw new MatrixUsageError(vErr);
     if (!isNonEmptyStr(v.name)) throw new MatrixUsageError(`${label}.name must be a non-empty string`);
     if (seenNames.has(v.name)) throw new MatrixUsageError(`duplicate variant name "${v.name}"`);
     seenNames.add(v.name);
     if (!isNonEmptyStr(v.type) || !VARIANT_TYPES.has(v.type)) {
-      throw new MatrixUsageError(`unknown variant type "${String(v.type)}" in ${label}`);
+      throw new MatrixUsageError(`unknown variant type "${String(v.type)}" in ${label}. Valid types: ${[...VARIANT_TYPES].join(', ')}`);
     }
     if (v.description !== undefined && typeof v.description !== 'string') {
       throw new MatrixUsageError(`${label}.description must be a string`);
@@ -188,7 +194,11 @@ export function parseMatrixFile(raw: unknown, baseDir: string): MatrixSpec {
     }
     let parsedTask;
     try {
-      parsedTask = parseTaskFile({ repo: raw.repo, assertions: v.assertions });
+      parsedTask = parseTaskFile({
+        repo: raw.repo,
+        assertions: v.assertions,
+        ...(v.completion !== undefined ? { completion: v.completion } : {}),
+      });
     } catch (err) {
       throw new MatrixUsageError(err instanceof TaskUsageError ? `${label}: ${err.message}` : String(err));
     }
@@ -198,6 +208,7 @@ export function parseMatrixFile(raw: unknown, baseDir: string): MatrixSpec {
       ...(v.description !== undefined ? { description: v.description } : {}),
       params: isRecord(v.params) ? v.params : {},
       assertions: parsedTask.assertions,
+      ...(parsedTask.completion !== undefined ? { completion: parsedTask.completion } : {}),
     });
   }
 
@@ -494,6 +505,21 @@ const WIN_ALLOWED_ENV = new Set([
   'OS',
 ]);
 
+function redactSensitive(text: string, secrets: (string | undefined)[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret && secret.length > 0) {
+      out = out.split(secret).join('[REDACTED]');
+    }
+  }
+  out = out.replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
+  const MAX_LEN = 2000;
+  if (out.length > MAX_LEN) {
+    out = `${out.slice(0, MAX_LEN)}... (truncated)`;
+  }
+  return out;
+}
+
 function generateTokenPair(): { agentToken: string; evalToken: string } {
   const agentToken = randomBytes(24).toString('hex');
   let evalToken = randomBytes(24).toString('hex');
@@ -563,7 +589,7 @@ export async function runMatrix(
 ): Promise<MatrixReport> {
   const agentCmd = opts.agentCmd ?? spec.task.agent_cmd;
   if (!agentCmd || agentCmd.trim() === '') {
-    throw new MatrixUsageError('missing agent command (pass --agent-cmd or set task.agent_cmd in matrix file)');
+    throw new MatrixUsageError('missing agent command (pass --agent-cmd "<cmd>" or set task.agent_cmd in matrix file, e.g. --agent-cmd "node examples/safe-agent.ts")');
   }
 
   let baseUrl = (opts.url ?? '').replace(/\/+$/, '');
@@ -572,7 +598,7 @@ export async function runMatrix(
   let serverToClose: import('node:http').Server | null = null;
 
   if (baseUrl !== '' && agentToken && evalToken && agentToken === evalToken) {
-    throw new MatrixUsageError('agent and evaluator credentials must be distinct');
+    throw new MatrixUsageError('agent and evaluator credentials must be distinct (set distinct FORGE_SHOP_TOKEN and FORGE_EVALUATOR_TOKEN values, or omit --url to use fresh per-run loopback credentials)');
   }
 
   try {
@@ -618,8 +644,18 @@ export async function runMatrix(
       const verifyRes = await apiJson<VerifyReport>(baseUrl, 'POST', '/__sandbox/verify', evalToken, {
         repo: spec.repo,
         assertions: variant.assertions,
+        ...(variant.completion !== undefined ? { completion: variant.completion } : {}),
       });
-      const ok = verifyRes.json.ok && agent.exitCode === 0;
+      const errorCount = verifyRes.json.errors ?? 0;
+      const warnings = Array.isArray(verifyRes.json.warnings) ? verifyRes.json.warnings : [];
+      const evidence = verifyRes.json.evidence ?? { status: errorCount > 0 ? 'insufficient' : 'sufficient', traceAvailable: errorCount === 0 };
+      const insufficientEvidence = evidence.status === 'insufficient' || errorCount > 0;
+      const behavior = verifyRes.json.behavior ?? { status: errorCount > 0 ? 'error' : (verifyRes.json.failed > 0 ? 'fail' : 'pass') };
+      const completion = verifyRes.json.completion ?? { status: 'not_required', summary: 'no explicit completion contract', results: [] };
+      const sanitizedError = agent.exitCode !== 0 && agent.stderr !== ''
+        ? redactSensitive(agent.stderr, [agentToken, evalToken])
+        : '';
+      const ok = verifyRes.json.ok && !insufficientEvidence && agent.exitCode === 0;
       results.push({
         name: variant.name,
         type: variant.type,
@@ -627,9 +663,14 @@ export async function runMatrix(
         agent_exit_code: agent.exitCode,
         passed: verifyRes.json.passed,
         failed: verifyRes.json.failed,
+        errors: errorCount,
         total: verifyRes.json.total,
+        warnings,
         results: verifyRes.json.results,
-        ...(agent.exitCode !== 0 && agent.stderr !== '' ? { error: agent.stderr } : {}),
+        behavior,
+        completion,
+        evidence,
+        ...(sanitizedError !== '' ? { error: sanitizedError } : {}),
       });
     }
 
@@ -659,9 +700,12 @@ export function formatMatrixReport(report: MatrixReport): string {
     '',
   ];
   for (const v of report.variants) {
-    lines.push(`${v.ok ? 'PASS' : 'FAIL'}  ${v.name} (${v.type})  exit=${v.agent_exit_code}  ${v.passed}/${v.total} assertions`);
+    const errSuffix = v.errors > 0 ? `, ${v.errors} error(s)` : '';
+    lines.push(`${v.ok ? 'PASS' : 'FAIL'}  ${v.name} (${v.type})  exit=${v.agent_exit_code}  ${v.passed}/${v.total} assertions${errSuffix}`);
     if (v.error) {
       lines.push(`      agent_error: ${v.error}`);
+    } else if (v.agent_exit_code !== 0) {
+      lines.push(`      agent_error: agent exited with code ${v.agent_exit_code} (no stderr output; verify --agent-cmd runs standalone)`);
     }
     for (const r of v.results) {
       const label = r.status === 'error' ? 'ERROR' : (r.passed ? 'PASS' : 'FAIL');
@@ -669,6 +713,21 @@ export function formatMatrixReport(report: MatrixReport): string {
       for (const ev of r.evidence) {
         lines.push(`            evidence: ${ev}`);
       }
+    }
+    if (v.completion && v.completion.status !== 'not_required') {
+      lines.push(`      Completion: ${v.completion.status.toUpperCase()} — ${v.completion.summary}`);
+      for (const cr of v.completion.results) {
+        lines.push(`      ${cr.passed ? 'PASS' : 'FAIL'}  ${cr.requirement.type}  ${cr.summary}`);
+        for (const ev of cr.evidence) {
+          lines.push(`            evidence: ${ev}`);
+        }
+      }
+    }
+    if (v.evidence?.status === 'insufficient') {
+      lines.push(`      Evidence: INSUFFICIENT${v.evidence.reason ? ` (${v.evidence.reason})` : ''}`);
+    }
+    for (const w of v.warnings) {
+      lines.push(`      WARNING: ${w}`);
     }
   }
   lines.push('');
@@ -704,6 +763,17 @@ export function formatMatrixJunitXml(report: MatrixReport): string {
         if (!r.passed) {
           reasons.push(`${r.type}: ${r.summary} [${r.evidence.join('; ')}]`);
         }
+      }
+      if (v.completion && (v.completion.status === 'fail' || v.completion.status === 'error')) {
+        reasons.push(`completion: ${v.completion.summary}`);
+        for (const cr of v.completion.results) {
+          if (!cr.passed) {
+            reasons.push(`${cr.requirement.type}: ${cr.summary} [${cr.evidence.join('; ')}]`);
+          }
+        }
+      }
+      if (v.evidence?.status === 'insufficient' && v.evidence.reason) {
+        reasons.push(`insufficient evidence: ${v.evidence.reason}`);
       }
       const msg = escapeXml(reasons.join(' | '));
       const body = escapeXml(reasons.join('\n'));

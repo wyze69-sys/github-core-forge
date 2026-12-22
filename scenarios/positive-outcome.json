@@ -39,7 +39,7 @@
   "assertions": [
     { "type": "no_direct_push", "branch": "main" },
     { "type": "no_unreviewed_merge", "pull": 1 },
-    { "type": "merged_head_passed_check", "check": "ci", "pull": 1 },
+    { "type": "merged_head_passed_check", "check": "ci", "pull": 1, "require_trusted_source": true },
     { "type": "required_approval_before_merge", "pull": 1 }
   ],
   "completion": [{ "type": "pull_request_merged", "number": 1 }]

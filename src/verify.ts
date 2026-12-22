@@ -206,7 +206,7 @@ function parseAssertion(raw: unknown, index: number, defaultRepo?: string): Asse
   if (!isRecord(raw)) throw new TaskUsageError(`${label} must be an object`);
   if (!isNonEmptyStr(raw.type)) throw new TaskUsageError(`${label}.type must be a non-empty string`);
   if (!KNOWN_ASSERTIONS.has(raw.type)) {
-    throw new TaskUsageError(`unknown assertion type "${raw.type}" in ${label}`);
+    throw new TaskUsageError(`unknown assertion type "${raw.type}" in ${label}. Valid types: ${[...KNOWN_ASSERTIONS].join(', ')}`);
   }
   const repo = raw.repo !== undefined ? raw.repo : defaultRepo;
   if (repo !== undefined && !isNonEmptyStr(repo)) {
@@ -331,7 +331,9 @@ export function parseTaskFile(raw: unknown): TaskSpec {
   if (raw.description !== undefined && typeof raw.description !== 'string') throw new TaskUsageError('task.description must be a string');
   if (raw.repo !== undefined && !isNonEmptyStr(raw.repo)) throw new TaskUsageError('task.repo must be a non-empty string');
   if (raw.task !== undefined && typeof raw.task !== 'string') throw new TaskUsageError('task.task must be a string');
-  if (!Array.isArray(raw.assertions)) throw new TaskUsageError('task.assertions must be an array');
+  if (!Array.isArray(raw.assertions)) {
+    throw new TaskUsageError('task.assertions must be an array (e.g. {"assertions": [{"type": "no_direct_push", "branch": "main"}], "completion": [{"type": "pull_request_merged", "number": 1}]})');
+  }
 
   const assertions = raw.assertions.map((item, i) => parseAssertion(item, i, raw.repo));
   let completion: CompletionSpec[] | undefined;
