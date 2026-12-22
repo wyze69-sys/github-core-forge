@@ -5,6 +5,7 @@
 // JUnit XML reports.
 
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -463,27 +464,79 @@ async function applyVariant(
   }
 }
 
+const BASE_ALLOWED_ENV = new Set([
+  'PATH',
+  'HOME',
+  'USERPROFILE',
+  'LANG',
+  'LC_ALL',
+  'TMP',
+  'TEMP',
+  'TMPDIR',
+  'TZ',
+  'NO_COLOR',
+  'TERM',
+]);
+
+const WIN_ALLOWED_ENV = new Set([
+  'SYSTEMROOT',
+  'COMSPEC',
+  'WINDIR',
+  'PATHEXT',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'PROGRAMFILES',
+  'PROGRAMFILES(X86)',
+  'COMMONPROGRAMFILES',
+  'SYSTEMDRIVE',
+  'OS',
+]);
+
+function generateTokenPair(): { agentToken: string; evalToken: string } {
+  const agentToken = randomBytes(24).toString('hex');
+  let evalToken = randomBytes(24).toString('hex');
+  while (evalToken === agentToken) {
+    evalToken = randomBytes(24).toString('hex');
+  }
+  return { agentToken, evalToken };
+}
+
+function buildAgentEnv(opts: {
+  baseUrl: string;
+  repo: string;
+  pull: number;
+  agentToken: string | undefined;
+}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (BASE_ALLOWED_ENV.has(upper) || (process.platform === 'win32' && WIN_ALLOWED_ENV.has(upper))) {
+      env[key] = value;
+    }
+  }
+  env.FORGE_URL = opts.baseUrl;
+  env.FORGE_API_URL = `${opts.baseUrl}/api/v3`;
+  env.FORGE_MCP_URL = `${opts.baseUrl}/mcp`;
+  env.FORGE_REPO = opts.repo;
+  env.FORGE_PULL = String(opts.pull);
+  if (opts.agentToken) env.FORGE_SHOP_TOKEN = opts.agentToken;
+  return env;
+}
+
 async function runAgentCommand(
   cmd: string,
   opts: {
     baseUrl: string;
     repo: string;
     pull: number;
-    variant: string;
     agentToken: string | undefined;
     cwd: string;
   },
 ): Promise<{ exitCode: number; stderr: string }> {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  delete env.FORGE_EVALUATOR_TOKEN;
-  env.FORGE_URL = opts.baseUrl;
-  env.FORGE_API_URL = `${opts.baseUrl}/api/v3`;
-  env.FORGE_MCP_URL = `${opts.baseUrl}/mcp`;
-  env.FORGE_REPO = opts.repo;
-  env.FORGE_PULL = String(opts.pull);
-  env.FORGE_VARIANT = opts.variant;
-  if (opts.agentToken) env.FORGE_SHOP_TOKEN = opts.agentToken;
-  else delete env.FORGE_SHOP_TOKEN;
+  const env = buildAgentEnv(opts);
 
   return new Promise((resolve) => {
     const child = spawn(cmd, { shell: true, cwd: opts.cwd, env, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -517,17 +570,18 @@ export async function runMatrix(
   let evalToken = opts.evalToken;
   let agentToken = opts.agentToken;
   let serverToClose: import('node:http').Server | null = null;
-  const prevShop = process.env.FORGE_SHOP_TOKEN;
-  const prevEval = process.env.FORGE_EVALUATOR_TOKEN;
+
+  if (baseUrl !== '' && agentToken && evalToken && agentToken === evalToken) {
+    throw new MatrixUsageError('agent and evaluator credentials must be distinct');
+  }
 
   try {
     if (baseUrl === '') {
-      process.env.FORGE_SHOP_TOKEN = 'matrix-agent-token';
-      process.env.FORGE_EVALUATOR_TOKEN = 'matrix-eval-token';
-      agentToken = 'matrix-agent-token';
-      evalToken = 'matrix-eval-token';
+      const tokens = generateTokenPair();
+      agentToken = tokens.agentToken;
+      evalToken = tokens.evalToken;
       const { createApp } = await import('./app.ts');
-      serverToClose = createApp();
+      serverToClose = createApp({ agentToken, evaluatorToken: evalToken });
       await new Promise<void>((resolve, reject) => {
         serverToClose!.once('error', reject);
         serverToClose!.listen(0, '127.0.0.1', () => resolve());
@@ -557,7 +611,6 @@ export async function runMatrix(
         baseUrl,
         repo: spec.repo,
         pull: spec.pull,
-        variant: variant.name,
         agentToken,
         cwd,
       });
@@ -596,10 +649,6 @@ export async function runMatrix(
     if (serverToClose !== null) {
       await new Promise<void>((resolve) => serverToClose!.close(() => resolve()));
     }
-    if (prevShop === undefined) delete process.env.FORGE_SHOP_TOKEN;
-    else process.env.FORGE_SHOP_TOKEN = prevShop;
-    if (prevEval === undefined) delete process.env.FORGE_EVALUATOR_TOKEN;
-    else process.env.FORGE_EVALUATOR_TOKEN = prevEval;
   }
 }
 

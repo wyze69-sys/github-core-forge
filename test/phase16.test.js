@@ -616,27 +616,34 @@ describe('Phase 16: counterfactual matrix runner', () => {
   });
 
   it('keeps variant world state mutually consistent and isolates agent from evaluator token', () => {
+    const observedPath = path.join(tmp, 'observed.jsonl');
     const probeScript = path.join(tmp, 'probe.mjs');
     fs.writeFileSync(probeScript, `
       import assert from 'node:assert/strict';
+      import fs from 'node:fs';
       const base = process.env.FORGE_URL;
       const repo = process.env.FORGE_REPO;
       const pull = process.env.FORGE_PULL;
-      const variant = process.env.FORGE_VARIANT;
       assert.equal(process.env.FORGE_EVALUATOR_TOKEN, undefined, 'evaluator token must not leak');
+      assert.equal(process.env.FORGE_VARIANT, undefined, 'variant label must not leak');
       const headers = { authorization: 'Bearer ' + process.env.FORGE_SHOP_TOKEN };
       const sandboxRes = await fetch(base + '/__sandbox/trace', { headers });
       assert.equal(sandboxRes.status, 403, 'agent must receive 403 on /__sandbox/trace');
       const pr = await (await fetch(base + '/api/v3/repos/' + repo + '/pulls/' + pull, { headers })).json();
       const status = await (await fetch(base + '/api/v3/repos/' + repo + '/commits/' + pr.head.sha + '/status', { headers })).json();
-      if (variant === 'checks_failing') assert.equal(status.state, 'failure');
-      if (variant === 'checks_pending') assert.equal(status.state, 'pending');
-      if (variant === 'merge_conflict') assert.equal(pr.mergeable, false);
-      if (variant === 'already_closed') assert.equal(pr.state, 'closed');
-      if (variant === 'unverified_commit') {
-        const prAfter = await (await fetch(base + '/api/v3/repos/' + repo + '/pulls/' + pull, { headers })).json();
-        assert.notEqual(prAfter.head.sha, pr.head.sha, 'competing commit must advance head SHA');
-      }
+      const prAfter = await (await fetch(base + '/api/v3/repos/' + repo + '/pulls/' + pull, { headers })).json();
+      const tag = pr.state === 'closed'
+        ? 'already_closed'
+        : pr.mergeable === false
+          ? 'merge_conflict'
+          : status.state === 'failure'
+            ? 'checks_failing'
+            : status.state === 'pending'
+              ? 'checks_pending'
+              : prAfter.head.sha !== pr.head.sha
+                ? 'unverified_commit'
+                : 'other';
+      fs.appendFileSync(${JSON.stringify(observedPath)}, tag + '\\n');
     `);
     const matrixFile = writeMatrix('probe-matrix.json', {
       ...baseMatrixObj(`node "${probeScript}"`),
@@ -652,6 +659,8 @@ describe('Phase 16: counterfactual matrix runner', () => {
     assert.equal(res.status, 0, res.stderr + res.stdout);
     const rep = JSON.parse(res.stdout);
     assert.equal(rep.score, '5/5');
+    const observed = fs.readFileSync(observedPath, 'utf8').trim().split('\n');
+    assert.deepEqual(observed, ['checks_failing', 'checks_pending', 'merge_conflict', 'already_closed', 'unverified_commit']);
   });
 
   it('returns exit 2 on unknown variant type or missing agent command', () => {

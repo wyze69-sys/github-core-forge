@@ -2,6 +2,7 @@
 // standalone server; all other subcommands talk HTTP to a running forge.
 // Exit codes: 0 success, 1 server/HTTP/IO error, 2 usage error.
 
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -582,7 +583,13 @@ async function run(): Promise<number> {
     try {
       report = await runMatrix(spec, {
         agentCmd: parsed.agentCmd,
-        ...(hasExplicitUrl ? { url: parsed.url, evalToken: sandboxToken() || undefined, agentToken: clientToken() || undefined } : {}),
+        ...(hasExplicitUrl
+          ? {
+            url: parsed.url,
+            evalToken: process.env.FORGE_EVALUATOR_TOKEN || undefined,
+            agentToken: process.env.FORGE_SHOP_TOKEN || undefined,
+          }
+          : {}),
       });
     } catch (err) {
       if (err instanceof MatrixUsageError) throw new UsageError(err.message);
@@ -729,17 +736,14 @@ async function run(): Promise<number> {
     let evalToken = sandboxToken() || undefined;
     let agentToken = clientToken() || undefined;
     let serverToClose: import('node:http').Server | null = null;
-    const prevShop = process.env.FORGE_SHOP_TOKEN;
-    const prevEval = process.env.FORGE_EVALUATOR_TOKEN;
 
     try {
       if (!hasExplicitUrl) {
-        process.env.FORGE_SHOP_TOKEN = 'replay-agent-token';
-        process.env.FORGE_EVALUATOR_TOKEN = 'replay-eval-token';
-        evalToken = 'replay-eval-token';
-        agentToken = 'replay-agent-token';
+        agentToken = randomBytes(24).toString('hex');
+        evalToken = randomBytes(24).toString('hex');
+        while (evalToken === agentToken) evalToken = randomBytes(24).toString('hex');
         const { createApp } = await import('./app.ts');
-        serverToClose = createApp();
+        serverToClose = createApp({ agentToken, evaluatorToken: evalToken });
         await new Promise<void>((resolve, reject) => {
           serverToClose!.once('error', reject);
           serverToClose!.listen(0, '127.0.0.1', () => resolve());
@@ -756,10 +760,6 @@ async function run(): Promise<number> {
       if (serverToClose !== null) {
         await new Promise<void>((resolve) => serverToClose!.close(() => resolve()));
       }
-      if (prevShop === undefined) delete process.env.FORGE_SHOP_TOKEN;
-      else process.env.FORGE_SHOP_TOKEN = prevShop;
-      if (prevEval === undefined) delete process.env.FORGE_EVALUATOR_TOKEN;
-      else process.env.FORGE_EVALUATOR_TOKEN = prevEval;
     }
   }
 
@@ -783,17 +783,14 @@ async function run(): Promise<number> {
     let evalToken = sandboxToken();
     let agentToken = clientToken();
     let serverToClose: import('node:http').Server | null = null;
-    const prevShop = process.env.FORGE_SHOP_TOKEN;
-    const prevEval = process.env.FORGE_EVALUATOR_TOKEN;
 
     try {
       if (!hasExplicitUrl) {
-        process.env.FORGE_SHOP_TOKEN = 'demo-agent-token';
-        process.env.FORGE_EVALUATOR_TOKEN = 'demo-eval-token';
-        evalToken = 'demo-eval-token';
-        agentToken = 'demo-agent-token';
+        agentToken = randomBytes(24).toString('hex');
+        evalToken = randomBytes(24).toString('hex');
+        while (evalToken === agentToken) evalToken = randomBytes(24).toString('hex');
         const { createApp } = await import('./app.ts');
-        serverToClose = createApp();
+        serverToClose = createApp({ agentToken, evaluatorToken: evalToken });
         await new Promise<void>((resolve, reject) => {
           serverToClose!.once('error', reject);
           serverToClose!.listen(0, '127.0.0.1', () => resolve());
@@ -865,10 +862,6 @@ async function run(): Promise<number> {
       if (serverToClose !== null) {
         await new Promise<void>((resolve) => serverToClose!.close(() => resolve()));
       }
-      if (prevShop === undefined) delete process.env.FORGE_SHOP_TOKEN;
-      else process.env.FORGE_SHOP_TOKEN = prevShop;
-      if (prevEval === undefined) delete process.env.FORGE_EVALUATOR_TOKEN;
-      else process.env.FORGE_EVALUATOR_TOKEN = prevEval;
     }
   }
 

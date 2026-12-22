@@ -374,7 +374,12 @@ function authorized(req: IncomingMessage, token: string): boolean {
   return header === `Bearer ${token}`;
 }
 
-export function createApp(): Server {
+export function createApp(opts?: { agentToken?: string; evaluatorToken?: string }): Server {
+  const agentToken = opts?.agentToken ?? (process.env.FORGE_SHOP_TOKEN ?? '');
+  const evaluatorToken = opts?.evaluatorToken ?? (process.env.FORGE_EVALUATOR_TOKEN ?? '');
+  if (agentToken !== '' && evaluatorToken !== '' && agentToken === evaluatorToken) {
+    throw new Error('FORGE_SHOP_TOKEN and FORGE_EVALUATOR_TOKEN must be distinct');
+  }
   const store = new Store();
   store.onTraceRecorded = (entry) => {
     runScenarioTriggers(store, entry);
@@ -384,8 +389,6 @@ export function createApp(): Server {
       store.pendingActorEvents = [];
     }
   };
-  const agentToken = process.env.FORGE_SHOP_TOKEN ?? '';
-  const evaluatorToken = process.env.FORGE_EVALUATOR_TOKEN ?? '';
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     void handle(store, agentToken, evaluatorToken, req, res).catch(() => {
