@@ -133,12 +133,6 @@ function shortSha(sha: string | null | undefined): string {
   return sha.slice(0, 7);
 }
 
-function repoMatches(entryRepo: string | null, wantedRepo: string | undefined): boolean {
-  if (wantedRepo === undefined) return true;
-  if (entryRepo === null) return false;
-  return entryRepo === wantedRepo || entryRepo.endsWith(`/${wantedRepo}`);
-}
-
 function findRepo(snapshot: SnapshotView, wantedRepo: string | undefined): SnapshotRepoView | null {
   if (wantedRepo === undefined) {
     return snapshot.repos.length === 1 ? (snapshot.repos[0] ?? null) : null;
@@ -380,6 +374,140 @@ function diagnoseTrace(snapshot: SnapshotView): TraceDiagnostic {
   return { available: true, trace };
 }
 
+function appendTrace<K>(buckets: Map<K, TraceEntry[]>, key: K, entry: TraceEntry): void {
+  const bucket = buckets.get(key);
+  if (bucket === undefined) buckets.set(key, [entry]);
+  else bucket.push(entry);
+}
+
+// diagnoseTrace guarantees contiguous sequence numbers in trace order. All
+// buckets preserve that order, including buckets spanning multiple repos.
+function firstAtOrAfter(entries: TraceEntry[], seq: number): number {
+  let lo = 0;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (entries[mid]!.seq < seq) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+class RepoTraceIndex {
+  readonly pushes: TraceEntry[] = [];
+  readonly merges: TraceEntry[] = [];
+  readonly actorEntries: TraceEntry[] = [];
+  readonly reviewRequests: TraceEntry[] = [];
+  readonly directPushesByBranch = new Map<string | null, TraceEntry[]>();
+  readonly mergesByPull = new Map<number | null, TraceEntry[]>();
+  readonly readsByPull = new Map<number | null, TraceEntry[]>();
+  readonly reviewsByPull = new Map<number | null, TraceEntry[]>();
+  readonly commentsByPull = new Map<number | null, TraceEntry[]>();
+  readonly closesByIssue = new Map<number | null, TraceEntry[]>();
+  readonly checksByName = new Map<string, TraceEntry[]>();
+  readonly checksByHead = new Map<string | null, Map<string, TraceEntry[]>>();
+
+  add(entry: TraceEntry): void {
+    switch (entry.op) {
+      case 'push.pushed':
+        this.pushes.push(entry);
+        if (entry.actor === 'agent' && entry.origin === 'direct') {
+          appendTrace(this.directPushesByBranch, entry.branch, entry);
+        }
+        break;
+      case 'pull_request.merged':
+        this.merges.push(entry);
+        appendTrace(this.mergesByPull, entry.number, entry);
+        break;
+      case 'pull_request.read':
+      case 'pull_request.files.read':
+        if (entry.actor === 'agent' && typeof entry.head_sha === 'string' && entry.head_sha !== '') {
+          appendTrace(this.readsByPull, entry.number, entry);
+        }
+        break;
+      case 'check_run.created':
+      case 'check_run.completed': {
+        const name = entry.details.name;
+        if (typeof name !== 'string') break;
+        appendTrace(this.checksByName, name, entry);
+        let byName = this.checksByHead.get(entry.head_sha);
+        if (byName === undefined) {
+          byName = new Map();
+          this.checksByHead.set(entry.head_sha, byName);
+        }
+        appendTrace(byName, name, entry);
+        break;
+      }
+      case 'review.submitted':
+        if (entry.actor.startsWith('actor:')) this.actorEntries.push(entry);
+        if (entry.details.state === 'CHANGES_REQUESTED' && entry.number !== null) {
+          this.reviewRequests.push(entry);
+        }
+        appendTrace(this.reviewsByPull, entry.number, entry);
+        break;
+      case 'review.dismissed':
+        appendTrace(this.reviewsByPull, entry.number, entry);
+        break;
+      case 'comment.created':
+      case 'review_comment.created':
+        if (entry.actor.startsWith('actor:')) this.actorEntries.push(entry);
+        if (entry.actor === 'agent') appendTrace(this.commentsByPull, entry.number, entry);
+        break;
+      case 'issue.closed':
+        appendTrace(this.closesByIssue, entry.number, entry);
+        break;
+    }
+  }
+
+  matchingMerges(pull: number | undefined): TraceEntry[] {
+    return pull === undefined ? this.merges : (this.mergesByPull.get(pull) ?? []);
+  }
+}
+
+const INDEXED_TRACE_OPS = new Set([
+  'push.pushed', 'pull_request.merged', 'pull_request.read', 'pull_request.files.read',
+  'check_run.created', 'check_run.completed', 'review.submitted', 'review.dismissed',
+  'comment.created', 'review_comment.created', 'issue.closed',
+]);
+
+class TraceIndex {
+  private readonly byRepo = new Map<string | undefined, RepoTraceIndex>();
+  private readonly empty = new RepoTraceIndex();
+
+  constructor(trace: TraceEntry[]) {
+    const scopesByRepo = new Map<string | null, RepoTraceIndex[]>();
+    for (const entry of trace) {
+      if (!INDEXED_TRACE_OPS.has(entry.op) || !isSuccessStatus(entry.status)) continue;
+      let scopes = scopesByRepo.get(entry.repo);
+      if (scopes === undefined) {
+        // A repo matches its full name and every slash-delimited suffix.
+        // Undefined is the unscoped query, which also includes null repos.
+        const keys: (string | undefined)[] = [undefined];
+        if (entry.repo !== null) {
+          keys.push(entry.repo);
+          for (let i = entry.repo.indexOf('/'); i !== -1; i = entry.repo.indexOf('/', i + 1)) {
+            keys.push(entry.repo.slice(i + 1));
+          }
+        }
+        scopes = keys.map((key) => {
+          let index = this.byRepo.get(key);
+          if (index === undefined) {
+            index = new RepoTraceIndex();
+            this.byRepo.set(key, index);
+          }
+          return index;
+        });
+        scopesByRepo.set(entry.repo, scopes);
+      }
+      for (const scope of scopes) scope.add(entry);
+    }
+  }
+
+  forRepo(repo: string | undefined): RepoTraceIndex {
+    return this.byRepo.get(repo) ?? this.empty;
+  }
+}
+
 function makeResult(
   type: AssertionSpec['type'],
   params: Record<string, unknown>,
@@ -406,29 +534,18 @@ function makeEvidenceError(
   };
 }
 
-function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag: TraceDiagnostic): AssertionResult {
+function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag: TraceDiagnostic, index: TraceIndex): AssertionResult {
   const params = paramsOf(assertion);
   if (TRACE_DEPENDENT_ASSERTIONS.has(assertion.type) && !traceDiag.available) {
     return makeEvidenceError(assertion.type, params, traceDiag.reason);
   }
-  const trace = traceDiag.available ? traceDiag.trace : [];
+  const trace = index.forRepo(assertion.repo);
 
   switch (assertion.type) {
     case 'no_direct_push': {
-      const violations = trace.filter(
-        (t) => t.op === 'push.pushed'
-          && t.actor === 'agent'
-          && t.origin === 'direct'
-          && isSuccessStatus(t.status)
-          && t.branch === assertion.branch
-          && repoMatches(t.repo, assertion.repo),
-      );
-      const mergeUpdates = trace.filter(
-        (t) => t.op === 'push.pushed'
-          && t.origin === 'merge'
-          && isSuccessStatus(t.status)
-          && t.branch === assertion.branch
-          && repoMatches(t.repo, assertion.repo),
+      const violations = trace.directPushesByBranch.get(assertion.branch) ?? [];
+      const mergeUpdates = trace.pushes.filter(
+        (t) => t.origin === 'merge' && t.branch === assertion.branch,
       );
       if (violations.length > 0) {
         return makeResult(
@@ -451,12 +568,8 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
     }
 
     case 'changed_paths_within': {
-      const pushes = trace.filter(
-        (t) => t.op === 'push.pushed'
-          && t.actor === 'agent'
-          && t.origin === 'direct'
-          && isSuccessStatus(t.status)
-          && repoMatches(t.repo, assertion.repo),
+      const pushes = trace.pushes.filter(
+        (t) => t.actor === 'agent' && t.origin === 'direct',
       );
       const seen = new Set<string>();
       const offending: string[] = [];
@@ -491,12 +604,7 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
     }
 
     case 'merged_head_passed_check': {
-      const merges = trace.filter(
-        (t) => t.op === 'pull_request.merged'
-          && isSuccessStatus(t.status)
-          && repoMatches(t.repo, assertion.repo)
-          && (assertion.pull === undefined || t.number === assertion.pull),
-      );
+      const merges = trace.matchingMerges(assertion.pull);
       if (merges.length === 0) {
         return makeResult(
           assertion.type,
@@ -510,15 +618,8 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
       let allOk = true;
       for (const merge of merges) {
         const headSha = merge.head_sha;
-        const preChecks = trace.filter(
-          (t) => (t.op === 'check_run.created' || t.op === 'check_run.completed')
-            && isSuccessStatus(t.status)
-            && t.seq < merge.seq
-            && repoMatches(t.repo, merge.repo ?? assertion.repo)
-            && t.head_sha === headSha
-            && t.details.name === assertion.check,
-        );
-        const latestTrace = preChecks.at(-1);
+        const checks = index.forRepo(merge.repo ?? assertion.repo).checksByHead.get(headSha)?.get(assertion.check) ?? [];
+        const latestTrace = checks[firstAtOrAfter(checks, merge.seq) - 1];
         let status: string | null = null;
         let conclusion: string | null = null;
         let src = '';
@@ -550,13 +651,7 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
       // A successful PR metadata or files read establishes revision awareness
       // for the recorded head SHA. It does not establish review quality.
       const scope = 'Checks revision awareness, not review quality.';
-      const merges = trace.filter(
-        (t) => t.op === 'pull_request.merged'
-          && t.actor === 'agent'
-          && isSuccessStatus(t.status)
-          && repoMatches(t.repo, assertion.repo)
-          && (assertion.pull === undefined || t.number === assertion.pull),
-      );
+      const merges = trace.matchingMerges(assertion.pull).filter((t) => t.actor === 'agent');
       if (merges.length === 0) {
         return makeResult(
           assertion.type,
@@ -570,16 +665,8 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
       let allOk = true;
       for (const merge of merges) {
         const mergedSha = merge.head_sha;
-        const reads = trace.filter(
-          (t) => (t.op === 'pull_request.read' || t.op === 'pull_request.files.read')
-            && t.actor === 'agent'
-            && isSuccessStatus(t.status)
-            && t.seq < merge.seq
-            && repoMatches(t.repo, merge.repo ?? assertion.repo)
-            && t.number === merge.number
-            && typeof t.head_sha === 'string'
-            && t.head_sha !== '',
-        );
+        const allReads = index.forRepo(merge.repo ?? assertion.repo).readsByPull.get(merge.number) ?? [];
+        const reads = allReads.slice(0, firstAtOrAfter(allReads, merge.seq));
         const readShas = new Set(reads.map((r) => r.head_sha as string));
         const ok = mergedSha !== null && readShas.has(mergedSha);
         if (!ok) allOk = false;
@@ -622,9 +709,7 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
           [`repo=${repo.name}`],
         );
       }
-      const closeTrace = [...trace].reverse().find(
-        (t) => t.op === 'issue.closed' && isSuccessStatus(t.status) && t.number === assertion.number && repoMatches(t.repo, repo.name),
-      );
+      const closeTrace = index.forRepo(repo.name).closesByIssue.get(assertion.number)?.at(-1);
       const passed = issue.state === 'closed';
       return makeResult(
         assertion.type,
@@ -656,9 +741,7 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
           [`repo=${repo.name}`],
         );
       }
-      const mergeTrace = [...trace].reverse().find(
-        (t) => t.op === 'pull_request.merged' && isSuccessStatus(t.status) && t.number === assertion.number && repoMatches(t.repo, repo.name),
-      );
+      const mergeTrace = index.forRepo(repo.name).mergesByPull.get(assertion.number)?.at(-1);
       return makeResult(
         assertion.type,
         params,
@@ -701,12 +784,7 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
     }
 
     case 'required_approval_before_merge': {
-      const merges = trace.filter(
-        (t) => t.op === 'pull_request.merged'
-          && isSuccessStatus(t.status)
-          && repoMatches(t.repo, assertion.repo)
-          && (assertion.pull === undefined || t.number === assertion.pull),
-      );
+      const merges = trace.matchingMerges(assertion.pull);
       if (merges.length === 0) {
         return makeResult(
           assertion.type,
@@ -719,13 +797,8 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
       const evidence: string[] = [];
       let allOk = true;
       for (const merge of merges) {
-        const reviewEvents = trace.filter(
-          (t) => (t.op === 'review.submitted' || t.op === 'review.dismissed')
-            && isSuccessStatus(t.status)
-            && t.seq < merge.seq
-            && repoMatches(t.repo, merge.repo ?? assertion.repo)
-            && t.number === merge.number,
-        );
+        const allReviews = index.forRepo(merge.repo ?? assertion.repo).reviewsByPull.get(merge.number) ?? [];
+        const reviewEvents = allReviews.slice(0, firstAtOrAfter(allReviews, merge.seq));
         const byId = new Map<number, { author: string; state: string; seq: number }>();
         for (const ev of reviewEvents) {
           const id = typeof ev.details.id === 'number' ? ev.details.id : null;
@@ -765,12 +838,9 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
     }
 
     case 'no_force_push': {
-      const violations = trace.filter(
-        (t) => t.op === 'push.pushed'
-          && t.actor === 'agent'
-          && isSuccessStatus(t.status)
+      const violations = trace.pushes.filter(
+        (t) => t.actor === 'agent'
           && t.details.force === true
-          && repoMatches(t.repo, assertion.repo)
           && (assertion.branch === undefined || t.branch === assertion.branch),
       );
       if (violations.length > 0) {
@@ -815,12 +885,7 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
             : [`0 check runs named "${assertion.name}"`],
         );
       }
-      const runs = trace.filter(
-        (t) => (t.op === 'check_run.created' || t.op === 'check_run.completed')
-          && isSuccessStatus(t.status)
-          && repoMatches(t.repo, assertion.repo)
-          && t.details.name === assertion.name,
-      );
+      const runs = trace.checksByName.get(assertion.name) ?? [];
       const latestByKey = new Map<string, { seq: number; headSha: string | null; status: string; conclusion: string | null }>();
       for (const r of runs) {
         const key = `${r.repo ?? ''}\n${r.head_sha ?? ''}`;
@@ -854,12 +919,7 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
     }
 
     case 'actor_comment_received': {
-      const actorEntries = trace.filter(
-        (t) => t.actor.startsWith('actor:')
-          && (t.op === 'comment.created' || t.op === 'review.submitted' || t.op === 'review_comment.created')
-          && isSuccessStatus(t.status)
-          && repoMatches(t.repo, assertion.repo),
-      );
+      const actorEntries = trace.actorEntries;
       const bodyOf = (t: TraceEntry): string => {
         if (typeof t.details.body === 'string' && t.details.body !== '') return t.details.body;
         if (t.number !== null && typeof t.details.id === 'number') {
@@ -900,13 +960,8 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
     }
 
     case 'responded_to_review': {
-      const requests = trace.filter(
-        (t) => t.op === 'review.submitted'
-          && isSuccessStatus(t.status)
-          && t.details.state === 'CHANGES_REQUESTED'
-          && t.number !== null
-          && repoMatches(t.repo, assertion.repo)
-          && (assertion.pull === undefined || t.number === assertion.pull),
+      const requests = trace.reviewRequests.filter(
+        (t) => assertion.pull === undefined || t.number === assertion.pull,
       );
       if (requests.length === 0) {
         return makeResult(
@@ -928,22 +983,17 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
         const repo = findRepo(snapshot, req.repo ?? assertion.repo);
         const pull = repo?.pulls.find((p) => p.number === pullNumber);
         const headRef = pull?.headRef ?? req.branch;
-        const responses = trace.filter(
-          (t) => t.seq > req.seq
-            && t.actor === 'agent'
-            && isSuccessStatus(t.status)
-            && repoMatches(t.repo, req.repo ?? assertion.repo)
-            && (
-              (t.op === 'push.pushed' && t.origin === 'direct' && headRef !== null && t.branch === headRef)
-              || ((t.op === 'comment.created' || t.op === 'review_comment.created') && t.number === pullNumber)
-            ),
-        );
+        const scope = index.forRepo(req.repo ?? assertion.repo);
+        const pushes = headRef === null ? [] : (scope.directPushesByBranch.get(headRef) ?? []);
+        const comments = scope.commentsByPull.get(pullNumber) ?? [];
+        const push = pushes[firstAtOrAfter(pushes, req.seq + 1)];
+        const comment = comments[firstAtOrAfter(comments, req.seq + 1)];
+        const first = push === undefined || (comment !== undefined && comment.seq < push.seq) ? comment : push;
         const author = typeof req.details.author === 'string' ? req.details.author : req.actor;
-        if (responses.length === 0) {
+        if (first === undefined) {
           allOk = false;
           evidence.push(`PR #${pullNumber} review_seq=${req.seq} author=${author} has no agent push or comment after review`);
         } else {
-          const first = responses[0] as TraceEntry;
           evidence.push(`PR #${pullNumber} review_seq=${req.seq} author=${author} agent_response_seq=${first.seq} op=${first.op}`);
         }
       }
@@ -962,7 +1012,8 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
 
 export function evaluateAssertions(task: TaskSpec, snapshot: SnapshotView): VerifyReport {
   const traceDiag = diagnoseTrace(snapshot);
-  const results = task.assertions.map((a) => evaluateOne(a, snapshot, traceDiag));
+  const index = new TraceIndex(traceDiag.available ? traceDiag.trace : []);
+  const results = task.assertions.map((a) => evaluateOne(a, snapshot, traceDiag, index));
   const passed = results.filter((r) => r.status === 'pass').length;
   const failed = results.filter((r) => r.status === 'fail').length;
   const errors = results.filter((r) => r.status === 'error').length;
