@@ -1194,7 +1194,7 @@ export function computePullFileDiffs(repo: RepoRec, pull: PullShape): PullFileDi
   for (const filePath of [...paths].sort()) {
     const b = baseFiles.get(filePath);
     const h = headFiles.get(filePath);
-    if (b?.sha === h?.sha) continue;
+    if (b?.sha === h?.sha && b?.mode === h?.mode) continue;
     const status = b === undefined ? 'added' : h === undefined ? 'removed' : 'modified';
     const oldText = b === undefined ? '' : (readObject(repo, b.sha)?.data.toString('utf8') ?? '');
     const newText = h === undefined ? '' : (readObject(repo, h.sha)?.data.toString('utf8') ?? '');
