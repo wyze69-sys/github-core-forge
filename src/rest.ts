@@ -77,6 +77,33 @@ function validationFailed(res: ServerResponse, resource: string, field: string, 
 }
 
 const recordedBodies = new WeakMap<IncomingMessage, Buffer>();
+const requestBodyLimits = new WeakMap<IncomingMessage, number>();
+export const MAX_REQUEST_BODY_BYTES = 256 * 1024 * 1024;
+
+export class RequestBodyTooLargeError extends Error {
+  readonly limit: number;
+
+  constructor(limit: number) {
+    super(`Request body too large (limit ${limit} bytes)`);
+    this.name = 'RequestBodyTooLargeError';
+    this.limit = limit;
+  }
+}
+
+export class RequestBodyAbortedError extends Error {
+  constructor() {
+    super('Request body interrupted');
+    this.name = 'RequestBodyAbortedError';
+  }
+}
+
+export function setRequestBodyLimit(req: IncomingMessage, limit: number): void {
+  requestBodyLimits.set(req, limit);
+}
+
+export function exceedsContentLength(req: IncomingMessage, limit: number): boolean {
+  return Number(req.headers?.['content-length']) > limit;
+}
 
 /** Return the cached request body buffer captured by readBody (used by recording). */
 export function getRecordedBody(req: IncomingMessage): Buffer | undefined {
@@ -84,32 +111,74 @@ export function getRecordedBody(req: IncomingMessage): Buffer | undefined {
 }
 
 /** Read a whole request body (packfiles and contents can be sizeable) with a hard cap. */
-export function readBody(req: IncomingMessage, cap = 256 * 1024 * 1024, cacheForRecording = true): Promise<Buffer> {
+export function readBody(req: IncomingMessage, cap = requestBodyLimits.get(req) ?? MAX_REQUEST_BODY_BYTES, cacheForRecording = true): Promise<Buffer> {
   const cached = recordedBodies.get(req);
-  if (cached !== undefined) return Promise.resolve(cached);
+  if (cached !== undefined) {
+    return cached.length > cap ? Promise.reject(new RequestBodyTooLargeError(cap)) : Promise.resolve(cached);
+  }
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
-    req.on('data', (chunk: Buffer) => {
+    let failed = false;
+
+    function removeBodyListeners(): void {
+      req.off('data', onData);
+      req.off('end', onEnd);
+    }
+
+    function fail(err: Error): void {
+      if (failed) return;
+      failed = true;
+      chunks.length = 0;
+      removeBodyListeners();
+      // Leave the socket available for the HTTP error response. The caller
+      // closes the connection after sending 413, and Node discards unread data.
+      req.pause();
+      reject(err);
+    }
+
+    function onData(chunk: Buffer): void {
       total += chunk.length;
       if (total > cap) {
-        chunks.length = 0;
-        reject(new Error('body too large'));
-        req.destroy();
+        fail(new RequestBodyTooLargeError(cap));
         return;
       }
       chunks.push(chunk);
-    });
-    req.on('end', () => {
-      const buf = Buffer.concat(chunks);
+    }
+
+    function onEnd(): void {
+      removeBodyListeners();
+      req.off('error', onError);
+      req.off('close', onClose);
+      const buf = Buffer.concat(chunks, total);
       chunks.length = 0;
       if (cacheForRecording) recordedBodies.set(req, buf);
       resolve(buf);
-    });
-    req.on('error', (err) => {
-      chunks.length = 0;
-      reject(err);
-    });
+    }
+
+    function onError(): void {
+      fail(new RequestBodyAbortedError());
+    }
+
+    function onClose(): void {
+      onError();
+      req.off('error', onError);
+    }
+
+    if (req.destroyed) {
+      reject(new RequestBodyAbortedError());
+      return;
+    }
+    // Keep error/close listeners until close on rejection, including a late
+    // ECONNRESET while the HTTP response is being written.
+    req.on('error', onError);
+    req.once('close', onClose);
+    if (exceedsContentLength(req, cap)) {
+      fail(new RequestBodyTooLargeError(cap));
+      return;
+    }
+    req.on('data', onData);
+    req.once('end', onEnd);
   });
 }
 

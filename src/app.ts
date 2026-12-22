@@ -3,8 +3,8 @@
 // the request surface.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { CHECK_CONCLUSIONS, CHECK_STATUSES, PACKAGE_VERSION, Store, checkKeys, isRecord, type BranchProtectionRec, type CheckConclusion, type CheckStatus, type RecordedOpKind, type TraceActor } from './store.ts';
-import { routeRest, sendJson, sendJsonParts, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, getRecordedBody, parseBranchProtectionPayload, resetRequestSeq, submitPullReview, upsertCheckRun, JSON_TYPE } from './rest.ts';
+import { CHECK_CONCLUSIONS, CHECK_STATUSES, PACKAGE_VERSION, Store, checkKeys, isRecord, type BranchProtectionRec, type CheckConclusion, type CheckStatus, type RecordedOpKind, type TraceActor, type TraceSurface } from './store.ts';
+import { routeRest, sendJson, sendJsonParts, notFound, badRequest, jsonBody, ensureBranch, forgeAuthor, getRecordedBody, parseBranchProtectionPayload, resetRequestSeq, submitPullReview, upsertCheckRun, JSON_TYPE, MAX_REQUEST_BODY_BYTES, RequestBodyTooLargeError, RequestBodyAbortedError, exceedsContentLength, setRequestBodyLimit } from './rest.ts';
 import { gitPathError } from './git-path.ts';
 import { branchRef, commitTree, emptyTreeSha, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 import { routeMcp } from './mcp.ts';
@@ -378,9 +378,13 @@ function authorized(req: IncomingMessage, token: string): boolean {
   return header === `Bearer ${token}`;
 }
 
-export function createApp(opts?: { agentToken?: string; evaluatorToken?: string }): Server {
+export function createApp(opts?: { agentToken?: string; evaluatorToken?: string; bodyLimitBytes?: number }): Server {
   const agentToken = opts?.agentToken ?? (process.env.FORGE_SHOP_TOKEN ?? '');
   const evaluatorToken = opts?.evaluatorToken ?? (process.env.FORGE_EVALUATOR_TOKEN ?? '');
+  const bodyLimit = opts?.bodyLimitBytes ?? Number(process.env.FORGE_MAX_BODY_BYTES ?? MAX_REQUEST_BODY_BYTES);
+  if (!Number.isSafeInteger(bodyLimit) || bodyLimit < 1 || bodyLimit > MAX_REQUEST_BODY_BYTES) {
+    throw new Error(`FORGE_MAX_BODY_BYTES must be an integer from 1 to ${MAX_REQUEST_BODY_BYTES}`);
+  }
   if (agentToken !== '' && evaluatorToken !== '' && agentToken === evaluatorToken) {
     throw new Error('FORGE_SHOP_TOKEN and FORGE_EVALUATOR_TOKEN must be distinct');
   }
@@ -394,8 +398,14 @@ export function createApp(opts?: { agentToken?: string; evaluatorToken?: string 
     }
   };
 
-  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    void handle(store, agentToken, evaluatorToken, req, res).catch(() => {
+  const onRequest = (req: IncomingMessage, res: ServerResponse): void => {
+    setRequestBodyLimit(req, bodyLimit);
+    void handle(store, agentToken, evaluatorToken, req, res).catch((err: unknown) => {
+      if (err instanceof RequestBodyTooLargeError) {
+        rejectOversizedBody(store, req, res, evaluatorToken, err);
+        return;
+      }
+      if (err instanceof RequestBodyAbortedError || res.destroyed) return;
       if (!res.headersSent) {
         res.writeHead(500, { 'content-type': JSON_TYPE });
         res.end(`${JSON.stringify({ message: 'Internal Server Error' })}\n`);
@@ -403,6 +413,11 @@ export function createApp(opts?: { agentToken?: string; evaluatorToken?: string 
         res.end();
       }
     });
+  };
+  const server = createServer(onRequest);
+  server.on('checkContinue', (req, res) => {
+    if (!exceedsContentLength(req, bodyLimit)) res.writeContinue();
+    onRequest(req, res);
   });
   // Git clients make several small sequential requests per clone on one
   // connection: keep the socket alive across them and send replies at once
@@ -410,6 +425,35 @@ export function createApp(opts?: { agentToken?: string; evaluatorToken?: string 
   server.keepAliveTimeout = 30_000;
   server.on('connection', (socket) => socket.setNoDelay(true));
   return server;
+}
+
+function rejectOversizedBody(store: Store, req: IncomingMessage, res: ServerResponse, evaluatorToken: string, err: RequestBodyTooLargeError): void {
+  const path = pathOf(req);
+  const surface: TraceSurface = path.startsWith('/__sandbox/') ? 'sandbox'
+    : path === '/api/graphql' ? 'graphql'
+    : path === '/mcp' ? 'mcp'
+    : /^\/[^/]+\/[^/]+\.git\//.test(path) ? 'git' : 'rest';
+  const actor: TraceActor = surface === 'sandbox' || (evaluatorToken !== '' && authorized(req, evaluatorToken)) ? 'evaluator' : 'agent';
+  const evBefore = store.events.length;
+  const trBefore = store.trace.length;
+  // Transport rejection happens before any domain operation. Retain only
+  // bounded metadata, omitting the request target, headers and payload.
+  store.recordTrace({ op: 'request.body_too_large', surface, actor, status: 413, details: { limit_bytes: err.limit } }, false);
+  captureRecordedOp(store, 'body_rejected', actor, { surface, limit_bytes: err.limit }, 413, evBefore, trBefore);
+  // A fully read request can be destroyed while its response is still writable.
+  if (res.destroyed || res.headersSent) return;
+  const headers = { connection: 'close' };
+  if (surface === 'git') {
+    const text = `${err.message}\n`;
+    res.writeHead(413, { ...headers, 'content-type': 'text/plain', 'content-length': Buffer.byteLength(text) });
+    res.end(text);
+  } else if (surface === 'graphql') {
+    sendJson(res, 413, { errors: [{ message: err.message }] }, headers);
+  } else if (surface === 'mcp') {
+    sendJson(res, 413, { jsonrpc: '2.0', id: null, error: { code: -32000, message: err.message } }, headers);
+  } else {
+    sendJson(res, 413, { message: err.message }, headers);
+  }
 }
 
 function captureRecordedOp(

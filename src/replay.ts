@@ -226,6 +226,22 @@ export async function replayBundle(
       scenarioActionsSkipped += 1;
       continue;
     }
+    if (op.kind === 'body_rejected') {
+      return {
+        ok: false,
+        mode: 'replay',
+        operations_replayed: operationsReplayed,
+        scenario_actions_skipped: scenarioActionsSkipped,
+        events_matched: 0,
+        snapshot_sha256: '',
+        expected_snapshot_sha256: bundle.finalStateDigest.snapshot_sha256,
+        assertions_ok: null,
+        divergence: {
+          seq: op.seq, kind: op.kind, detail: 'Oversized request body omitted from recording',
+          expected: String(op.expected.status), actual: 'not replayed',
+        },
+      };
+    }
 
     const actualStatus = await sendRecordedOp(baseUrl, op, opts.evalToken, opts.agentToken);
     operationsReplayed += 1;

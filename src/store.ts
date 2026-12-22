@@ -166,7 +166,7 @@ export interface ScenarioBundleEntry {
   installed_at_start: boolean;
 }
 
-export type RecordedOpKind = 'rest' | 'graphql' | 'mcp' | 'git' | 'scenario_install' | 'scenario_clear' | 'scenario_action' | 'actors_install' | 'actors_clear';
+export type RecordedOpKind = 'rest' | 'graphql' | 'mcp' | 'git' | 'scenario_install' | 'scenario_clear' | 'scenario_action' | 'actors_install' | 'actors_clear' | 'body_rejected';
 
 export interface RecordedOperation {
   seq: number;
@@ -394,7 +394,7 @@ export class Store {
   }
 
   /** Record an operation trace entry without advancing the logical clock. */
-  recordTrace(input: TraceInput): TraceEntry {
+  recordTrace(input: TraceInput, notify = true): TraceEntry {
     const repo = input.repo === undefined || input.repo === null
       ? null
       : (input.repo.includes('/') ? input.repo : `${this.login()}/${input.repo}`);
@@ -417,7 +417,7 @@ export class Store {
       entry.seq = this.traceSeq;
       this.trace.push(entry);
     }
-    this.onTraceRecorded?.(entry);
+    if (notify) this.onTraceRecorded?.(entry);
     return entry;
   }
 

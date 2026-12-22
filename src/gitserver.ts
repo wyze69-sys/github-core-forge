@@ -11,7 +11,7 @@ import {
   PKT_DELIM, PKT_FLUSH, ZERO_OID, collectClosure, parsePacketStream, parsePackets,
   pktLine, readPack, writePack,
 } from './pack.ts';
-import { dismissStaleReviewsForBranch, readBody } from './rest.ts';
+import { dismissStaleReviewsForBranch, readBody, RequestBodyTooLargeError, RequestBodyAbortedError } from './rest.ts';
 
 const AGENT = 'forge/1.0.0';
 
@@ -302,8 +302,7 @@ function uploadPackV0(res: ServerResponse, repo: RepoRec, body: Buffer): void {
   sendBuffer(res, 200, 'application/x-git-upload-pack-result', Buffer.concat(parts));
 }
 
-async function uploadPack(store: Store, req: IncomingMessage, res: ServerResponse, repo: RepoRec, actor: TraceActor): Promise<void> {
-  const body = await readBody(req);
+function uploadPack(store: Store, body: Buffer, res: ServerResponse, repo: RepoRec, actor: TraceActor): void {
   const isV2 = body.subarray(0, 64).toString('latin1').includes('command=');
   if (isV2) uploadPackV2(res, repo, body);
   else uploadPackV0(res, repo, body);
@@ -318,8 +317,7 @@ async function uploadPack(store: Store, req: IncomingMessage, res: ServerRespons
 }
 
 /** The receive-pack POST: ref-update commands, a pack, and a report-status reply. */
-async function receivePack(store: Store, req: IncomingMessage, res: ServerResponse, repo: RepoRec, actor: TraceActor): Promise<void> {
-  const body = await readBody(req);
+function receivePack(store: Store, body: Buffer, res: ServerResponse, repo: RepoRec, actor: TraceActor): void {
   const { packets, rest } = parsePackets(body);
   const commandLines = packets
     .filter((p) => p.kind === 'data')
@@ -594,25 +592,29 @@ export async function routeGit(
   const owner = decodeURIComponent(match[1] ?? '');
   const name = decodeURIComponent(match[2] ?? '');
   const sub = match[3] ?? '';
-  const repo = store.getRepo(owner, name);
-  if (repo === null) {
-    sendBuffer(res, 404, 'text/plain', Buffer.from('repository not found\n'));
-    return true;
-  }
+  const method = req.method ?? 'GET';
+  const packPost = method === 'POST' && (sub === 'git-upload-pack' || sub === 'git-receive-pack');
   try {
-    if (sub === 'info/refs' && (req.method ?? 'GET') === 'GET') {
+    // getRepo adopts the owner. Validate the pack body before changing the
+    // store, while preserving the early 404 for nonexistent repositories.
+    const body = packPost && store.ownerMatches(owner) && store.repos.has(name)
+      ? await readBody(req) : undefined;
+    const repo = store.getRepo(owner, name);
+    if (repo === null) {
+      sendBuffer(res, 404, 'text/plain', Buffer.from('repository not found\n'));
+      return true;
+    }
+    if (sub === 'info/refs' && method === 'GET') {
       infoRefs(store, req, res, repo, url, actor);
       return true;
     }
-    if (sub === 'git-upload-pack' && (req.method ?? 'GET') === 'POST') {
-      await uploadPack(store, req, res, repo, actor);
+    if (body !== undefined) {
+      if (sub === 'git-upload-pack') uploadPack(store, body, res, repo, actor);
+      else receivePack(store, body, res, repo, actor);
       return true;
     }
-    if (sub === 'git-receive-pack' && (req.method ?? 'GET') === 'POST') {
-      await receivePack(store, req, res, repo, actor);
-      return true;
-    }
-  } catch {
+  } catch (err) {
+    if (err instanceof RequestBodyTooLargeError || err instanceof RequestBodyAbortedError) throw err;
     if (!res.headersSent) sendBuffer(res, 400, 'text/plain', Buffer.from('bad request\n'));
     return true;
   }
