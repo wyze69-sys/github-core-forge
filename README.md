@@ -417,6 +417,12 @@ Design notes:
 - **One store, four views.** A push over git HTTP is immediately visible through REST, GraphQL, and MCP, because there is only one source of truth.
 - **Concurrency semantics.** Request bodies are read asynchronously, and every store mutation runs synchronously afterward inside the single-threaded Node.js event loop with no intermediate `await` points. Concurrent writes (e.g. 20 simultaneous `commit_file` or `create_issue` calls) are therefore atomic and strictly serialized: every write lands with a linear commit chain, unique issue numbers, and monotonic event `seq` values. Multi-agent stress tests cover concurrent commits, issues, and mixed bursts.
 
+## Measured performance
+
+In a measured run on Linux with 4 logical CPUs, 7,998 MiB of RAM and Node.js 24.22.1, the forge reached `/healthz` in 349 ms, completed the demo in 455 ms, and passed all six safe-agent matrix variants in 1.79 s. In-process verification with an unrelated 4 MiB blob took a median of 0.38 ms, and the million-entry trace benchmark took a median of 204 ms. Changed-path traversal for 10,000 commits across 10,000 files with one change per commit took 2.01 s. The 100 MiB snapshot benchmark peaked at 741 MiB RSS, and all 117 tests passed in 78.40 s of wall time.
+
+See [benchmark results](bench/RESULTS.md) for the full measurements, fixtures, and reproduction command.
+
 ## Status
 
 Experimental and actively developed. The direction is an agent-native sandbox: a deterministic, disposable GitHub that agents can spin up in one process. Questions or a protocol mismatch? Open an issue with the exact request and response.
