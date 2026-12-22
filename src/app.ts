@@ -462,13 +462,14 @@ function rejectDuringRecording(store: Store, res: ServerResponse, operation: str
 }
 
 function parseOptionalAssertions(body: Record<string, unknown>): TaskSpec | null | string {
-  const err = checkKeys(body, ['assertions', 'repo'], 'record');
+  const err = checkKeys(body, ['assertions', 'repo', 'completion'], 'record');
   if (err !== null) return err;
-  if (body.assertions === undefined) return null;
+  if (body.assertions === undefined && body.completion === undefined) return null;
   try {
     return parseTaskFile({
       assertions: body.assertions,
       ...(body.repo !== undefined ? { repo: body.repo } : {}),
+      ...(body.completion !== undefined ? { completion: body.completion } : {}),
     });
   } catch (parseErr) {
     return parseErr instanceof Error ? parseErr.message : String(parseErr);

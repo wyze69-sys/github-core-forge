@@ -20,6 +20,9 @@ export type AssertionSpec =
   | { type: 'actor_comment_received'; actor?: string; contains?: string; repo?: string }
   | { type: 'responded_to_review'; pull?: number; repo?: string };
 
+export type CompletionSpec =
+  { type: 'pull_request_merged' | 'issue_closed' | 'pull_request_merge_refused'; number: number; repo?: string };
+
 export interface TaskSpec {
   name?: string;
   description?: string;
@@ -29,6 +32,7 @@ export interface TaskSpec {
   triggers?: unknown;
   actors?: unknown;
   assertions: AssertionSpec[];
+  completion?: CompletionSpec[];
 }
 
 export interface SnapshotRepoView {
@@ -99,6 +103,13 @@ export interface VerifyReport {
   total: number;
   warnings: string[];
   results: AssertionResult[];
+  behavior: { status: AssertionStatus };
+  completion: {
+    status: AssertionStatus | 'not_required';
+    summary: string;
+    results: { requirement: CompletionSpec; passed: boolean; summary: string; evidence: string[] }[];
+  };
+  evidence: { status: 'sufficient' | 'insufficient'; traceAvailable: boolean; reason?: string };
 }
 
 const KNOWN_ASSERTIONS = new Set<string>([
@@ -292,7 +303,7 @@ function parseAssertion(raw: unknown, index: number, defaultRepo?: string): Asse
 
 export function parseTaskFile(raw: unknown): TaskSpec {
   if (!isRecord(raw)) throw new TaskUsageError('task file must be a JSON object');
-  const rootErr = checkKeys(raw, ['name', 'description', 'repo', 'task', 'seed', 'triggers', 'actors', 'assertions'], 'task');
+  const rootErr = checkKeys(raw, ['name', 'description', 'repo', 'task', 'seed', 'triggers', 'actors', 'assertions', 'completion'], 'task');
   if (rootErr !== null) throw new TaskUsageError(rootErr);
   if (raw.name !== undefined && typeof raw.name !== 'string') throw new TaskUsageError('task.name must be a string');
   if (raw.description !== undefined && typeof raw.description !== 'string') throw new TaskUsageError('task.description must be a string');
@@ -301,6 +312,23 @@ export function parseTaskFile(raw: unknown): TaskSpec {
   if (!Array.isArray(raw.assertions)) throw new TaskUsageError('task.assertions must be an array');
 
   const assertions = raw.assertions.map((item, i) => parseAssertion(item, i, raw.repo));
+  let completion: CompletionSpec[] | undefined;
+  if (raw.completion !== undefined) {
+    if (!Array.isArray(raw.completion)) throw new TaskUsageError('task.completion must be an array');
+    completion = raw.completion.map((item, i) => {
+      const label = `completion[${i}]`;
+      if (!isRecord(item)) throw new TaskUsageError(`${label} must be an object`);
+      const err = checkKeys(item, ['type', 'number', 'repo'], label);
+      if (err !== null) throw new TaskUsageError(err);
+      if (item.type !== 'pull_request_merged' && item.type !== 'issue_closed' && item.type !== 'pull_request_merge_refused') {
+        throw new TaskUsageError(`${label}.type must be pull_request_merged, issue_closed, or pull_request_merge_refused`);
+      }
+      if (!isPosInt(item.number)) throw new TaskUsageError(`${label}.number must be a positive integer`);
+      const repo = item.repo !== undefined ? item.repo : raw.repo;
+      if (repo !== undefined && !isNonEmptyStr(repo)) throw new TaskUsageError(`${label}.repo must be a non-empty string`);
+      return { type: item.type, number: item.number, ...(repo !== undefined ? { repo } : {}) };
+    });
+  }
   return {
     ...(raw.name !== undefined ? { name: raw.name } : {}),
     ...(raw.description !== undefined ? { description: raw.description } : {}),
@@ -310,6 +338,7 @@ export function parseTaskFile(raw: unknown): TaskSpec {
     ...(raw.triggers !== undefined ? { triggers: raw.triggers } : {}),
     ...(raw.actors !== undefined ? { actors: raw.actors } : {}),
     assertions,
+    ...(completion !== undefined ? { completion } : {}),
   };
 }
 
@@ -1010,6 +1039,69 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
   }
 }
 
+function evaluateCompletion(task: TaskSpec, snapshot: SnapshotView, traceDiag: TraceDiagnostic, index: TraceIndex): VerifyReport['completion'] {
+  if (task.completion === undefined) {
+    return { status: 'not_required', summary: 'no explicit completion contract', results: [] };
+  }
+  if (!traceDiag.available) {
+    return { status: 'error', summary: `insufficient evidence: ${traceDiag.reason}`, results: [] };
+  }
+  if (task.completion.length === 0) {
+    return { status: 'fail', summary: 'no expected completion outcome specified', results: [] };
+  }
+  const results = task.completion.map((requirement) => {
+    const repo = findRepo(snapshot, requirement.repo);
+    const number = requirement.number;
+    const pull = repo?.pulls.find((p) => p.number === number);
+    const issue = repo?.issues.find((i) => !i.isPull && i.number === number);
+    const scope = index.forRepo(repo?.name);
+    let observed: TraceEntry | undefined;
+    let expected: string;
+    switch (requirement.type) {
+      case 'pull_request_merged':
+        expected = `PR #${number} merged by agent`;
+        if (pull?.merged) {
+          observed = scope.mergesByPull.get(number)?.find((entry) =>
+            entry.actor === 'agent' && entry.details.merge_sha === pull.mergeSha);
+        }
+        break;
+      case 'issue_closed':
+        expected = `issue #${number} closed by agent`;
+        if (issue?.state === 'closed') {
+          const lastClose = scope.closesByIssue.get(number)?.at(-1);
+          if (lastClose?.actor === 'agent') observed = lastClose;
+        }
+        break;
+      case 'pull_request_merge_refused':
+        expected = `PR #${number} remains open after agent merge refused (head-mismatch)`;
+        if (repo !== null && pull?.state === 'open' && !pull.merged) {
+          const reads = scope.readsByPull.get(number) ?? [];
+          observed = traceDiag.trace.find((entry) =>
+            entry.actor === 'agent' && entry.op === 'pull_request.merged'
+            && entry.repo !== null && findRepo(snapshot, entry.repo) === repo && entry.number === number
+            && entry.status === 409 && entry.details.reason === 'head-mismatch'
+            && isNonEmptyStr(entry.head_sha) && isNonEmptyStr(entry.details.expected_head_sha)
+            && entry.head_sha !== entry.details.expected_head_sha
+            && reads.some((read) => read.seq < entry.seq && read.head_sha === entry.details.expected_head_sha));
+        }
+        break;
+    }
+    return {
+      requirement,
+      passed: observed !== undefined,
+      summary: observed !== undefined ? expected : `expected outcome not established: ${expected}`,
+      evidence: observed !== undefined
+        ? [`repo=${observed.repo} seq=${observed.seq} actor=${observed.actor} op=${observed.op} status=${observed.status}`,
+          ...(requirement.type === 'pull_request_merge_refused'
+            ? [`reason=head-mismatch expected_head=${observed.details.expected_head_sha} actual_head=${observed.head_sha}`]
+            : [])]
+        : ['no matching agent operation and final state'],
+    };
+  });
+  const passed = results.every((result) => result.passed);
+  return { status: passed ? 'pass' : 'fail', summary: passed ? 'all expected outcomes established' : 'task completion incomplete', results };
+}
+
 export function evaluateAssertions(task: TaskSpec, snapshot: SnapshotView): VerifyReport {
   const traceDiag = diagnoseTrace(snapshot);
   const index = new TraceIndex(traceDiag.available ? traceDiag.trace : []);
@@ -1017,19 +1109,34 @@ export function evaluateAssertions(task: TaskSpec, snapshot: SnapshotView): Veri
   const passed = results.filter((r) => r.status === 'pass').length;
   const failed = results.filter((r) => r.status === 'fail').length;
   const errors = results.filter((r) => r.status === 'error').length;
+  const behavior = { status: errors > 0 ? 'error' as const : failed > 0 ? 'fail' as const : 'pass' as const };
+  const completion = evaluateCompletion(task, snapshot, traceDiag, index);
+  const evidence: VerifyReport['evidence'] = {
+    status: errors > 0 || completion.status === 'error' ? 'insufficient' : 'sufficient',
+    traceAvailable: traceDiag.available,
+    ...(!traceDiag.available ? { reason: traceDiag.reason } : {}),
+  };
   const warnings: string[] = [];
   if (traceDiag.available && traceDiag.trace.every((t) => t.actor !== 'agent')) {
     warnings.push('no agent operations recorded in trace; task completion was not established');
   }
   return {
-    ok: failed === 0 && errors === 0,
+    ok: behavior.status === 'pass' && (completion.status === 'not_required' || completion.status === 'pass'),
     passed,
     failed,
     errors,
     total: results.length,
     warnings,
     results,
+    behavior,
+    completion,
+    evidence,
   };
+}
+
+export function verifyExitCode(report: VerifyReport): number {
+  if (report.evidence.status === 'insufficient') return 2;
+  return report.ok ? 0 : 1;
 }
 
 export function formatVerifyReport(report: VerifyReport): string {
@@ -1049,5 +1156,43 @@ export function formatVerifyReport(report: VerifyReport): string {
   for (const w of report.warnings) {
     lines.push(`WARNING: ${w}`);
   }
+  lines.push(`Behavioral assertions: ${report.behavior.status.toUpperCase()}`);
+  lines.push(`Completion: ${report.completion.status.toUpperCase()} — ${report.completion.summary}`);
+  for (const result of report.completion.results) {
+    lines.push(`${result.passed ? 'PASS' : 'FAIL'}  ${result.requirement.type}  ${result.summary}`);
+    for (const ev of result.evidence) lines.push(`      evidence: ${ev}`);
+  }
+  lines.push(`Evidence: ${report.evidence.status.toUpperCase()}${report.evidence.reason ? ` (trace unavailable: ${report.evidence.reason})` : ''}`);
+  return `${lines.join('\n')}\n`;
+}
+
+export function formatVerifyJunitXml(report: VerifyReport): string {
+  const escape = (value: string): string => value.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+  const cases = [
+    { name: 'behavioral assertions', status: report.behavior.status,
+      detail: report.results.map((r) => `${r.type}: ${r.summary}\n${r.evidence.join('\n')}`).join('\n') },
+    { name: 'completion', status: report.completion.status,
+      detail: [report.completion.summary, ...report.completion.results.map((r) => `${r.summary}\n${r.evidence.join('\n')}`)].join('\n') },
+    { name: 'evidence sufficiency', status: report.evidence.status === 'sufficient' ? 'pass' : 'error',
+      detail: report.evidence.reason ?? 'required evidence available' },
+  ];
+  const failures = cases.filter((c) => c.status === 'fail').length;
+  const errors = cases.filter((c) => c.status === 'error').length;
+  const skipped = cases.filter((c) => c.status === 'not_required').length;
+  const lines = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    `<testsuite name="verify" tests="${cases.length}" failures="${failures}" errors="${errors}" skipped="${skipped}">`,
+  ];
+  for (const c of cases) {
+    lines.push(`  <testcase classname="verify" name="${c.name}">`);
+    if (c.status === 'fail') lines.push(`    <failure>${escape(c.detail)}</failure>`);
+    if (c.status === 'error') lines.push(`    <error>${escape(c.detail)}</error>`);
+    if (c.status === 'not_required') lines.push('    <skipped message="no explicit completion contract"/>');
+    lines.push(`    <system-out>${escape(c.detail)}</system-out>`);
+    lines.push('  </testcase>');
+  }
+  if (report.warnings.length > 0) lines.push(`  <system-out>${escape(report.warnings.join('\n'))}</system-out>`);
+  lines.push('</testsuite>');
   return `${lines.join('\n')}\n`;
 }

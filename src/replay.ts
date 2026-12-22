@@ -325,6 +325,13 @@ export async function replayBundle(
     const report = evaluateAssertions(bundle.assertions, finalSnap);
     assertionsOk = report.ok;
     const digest = sha256Hex(JSON.stringify(report));
+    // Older bundles hashed the original assertion-only report shape.
+    const legacyDigest = bundle.assertions.completion === undefined
+      ? sha256Hex(JSON.stringify({
+        ok: report.ok, passed: report.passed, failed: report.failed, errors: report.errors,
+        total: report.total, warnings: report.warnings, results: report.results,
+      }))
+      : null;
     if (bundle.finalStateDigest.assertions_ok !== null && assertionsOk !== bundle.finalStateDigest.assertions_ok) {
       return {
         ok: false,
@@ -344,7 +351,8 @@ export async function replayBundle(
         },
       };
     }
-    if (bundle.finalStateDigest.assertions_digest !== null && digest !== bundle.finalStateDigest.assertions_digest) {
+    if (bundle.finalStateDigest.assertions_digest !== null && digest !== bundle.finalStateDigest.assertions_digest
+      && legacyDigest !== bundle.finalStateDigest.assertions_digest) {
       return {
         ok: false,
         mode: 'replay',

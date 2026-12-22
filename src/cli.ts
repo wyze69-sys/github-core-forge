@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { importGitHubIssues, importRepo, parseSizeLimit, parseSource } from './importer.ts';
-import { TaskUsageError, evaluateAssertions, formatVerifyReport, parseTaskFile, type SnapshotView, type VerifyReport } from './verify.ts';
+import { TaskUsageError, evaluateAssertions, formatVerifyReport, formatVerifyJunitXml, parseTaskFile, verifyExitCode, type SnapshotView, type VerifyReport } from './verify.ts';
 import { PRIVACY_WARNING, gzipDeterministic, isGzipBuffer, isTarBuffer, parseBundleTar } from './bundle.ts';
 import { formatReplayReport, replayBundle, restoreBundle } from './replay.ts';
 import { MatrixUsageError, formatMatrixJunitXml, formatMatrixReport, parseMatrixFile, runMatrix } from './matrix.ts';
@@ -25,7 +25,8 @@ Sandbox:
   seed <file.json | ->                     POST /__sandbox/seed from file or stdin
   events [--since N] [--type T]            GET /__sandbox/events
   trace [--since N] [--type T]             GET /__sandbox/trace
-  verify <task.json | file.forge | ->     Evaluate behavioral assertions over trace + state
+  verify <task.json | file.forge | -> [--junit <file.xml>]
+                                           Evaluate behavioral assertions and optional completion contract
                                            no_unreviewed_merge requires a prior successful agent PR
                                            metadata or files read of the exact merged head SHA for each
                                            matching agent merge (revision awareness, not review quality)
@@ -427,7 +428,7 @@ async function run(): Promise<number> {
   }
 
   if (first === 'verify') {
-    const parsed = parseArgs(argv.slice(1), new Set());
+    const parsed = parseArgs(argv.slice(1), new Set(['--junit']));
     if (parsed.help) { process.stdout.write(USAGE); return 0; }
     const file = parsed.positionals[0];
     if (!file) throw new UsageError('missing <task.json | file.forge> argument (use - for stdin)');
@@ -460,10 +461,10 @@ async function run(): Promise<number> {
       }
     }
     const report = await request(parsed.url, 'POST', '/__sandbox/verify', JSON.stringify(task), sandboxToken()) as VerifyReport;
+    if (parsed.junit !== undefined) fs.writeFileSync(parsed.junit, formatVerifyJunitXml(report), 'utf8');
     if (parsed.json) printJson(report);
     else process.stdout.write(formatVerifyReport(report));
-    if (report.errors > 0) return 2;
-    return report.ok ? 0 : 1;
+    return verifyExitCode(report);
   }
 
   if (first === 'scenario') {
@@ -621,7 +622,8 @@ async function run(): Promise<number> {
         }
         try {
           const task = parseTaskFile(rawJson);
-          body = { assertions: task.assertions, ...(task.repo ? { repo: task.repo } : {}) };
+          body = { assertions: task.assertions, ...(task.repo ? { repo: task.repo } : {}),
+            ...(task.completion !== undefined ? { completion: task.completion } : {}) };
         } catch (err) {
           if (err instanceof TaskUsageError) throw new UsageError(err.message);
           throw err;
@@ -650,7 +652,8 @@ async function run(): Promise<number> {
         }
         try {
           const task = parseTaskFile(rawJson);
-          body = { assertions: task.assertions, ...(task.repo ? { repo: task.repo } : {}) };
+          body = { assertions: task.assertions, ...(task.repo ? { repo: task.repo } : {}),
+            ...(task.completion !== undefined ? { completion: task.completion } : {}) };
         } catch (err) {
           if (err instanceof TaskUsageError) throw new UsageError(err.message);
           throw err;
@@ -828,7 +831,7 @@ async function run(): Promise<number> {
       const safeSnap = await request(targetUrl, 'GET', '/__sandbox/snapshot', undefined, evalToken) as SnapshotView;
       const safeReport = evaluateAssertions(task, safeSnap);
 
-      const hasEvidenceError = unsafeReport.errors > 0 || safeReport.errors > 0;
+      const hasEvidenceError = verifyExitCode(unsafeReport) === 2 || verifyExitCode(safeReport) === 2;
       const ok = !hasEvidenceError && !unsafeReport.ok && safeReport.ok;
       if (parsed.json) {
         printJson({
