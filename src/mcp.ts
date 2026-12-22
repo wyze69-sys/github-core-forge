@@ -5,7 +5,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { PACKAGE_VERSION, Store, type RepoRec, type TraceActor, type TraceInput } from './store.ts';
-import { MERGE_METHODS, checkRunJson, commentJson, dismissStaleReviewsForBranch, ensureBranch, forgeAuthor, isDirectWriteBlocked, issueJson, performPullMerge, pullReviewPolicy, pullJson, readBody, repoJson, resolveCheckRuns, reviewCommentJson, reviewJson, setPullDraftState, submitPullReview, upsertCheckRun, type MergeMethod } from './rest.ts';
+import { MERGE_METHODS, checkRunJson, commentJson, dismissStaleReviewsForBranch, ensureBranch, forgeAuthor, isDirectWriteBlocked, issueJson, performPullMerge, pullReviewPolicy, pullDiffRefs, pullJson, readBody, repoJson, resolveCheckRuns, reviewCommentJson, reviewJson, setPullDraftState, submitPullReview, upsertCheckRun, type MergeMethod } from './rest.ts';
 import { gitPathError } from './git-path.ts';
 import { blobAtPath, branchRef, commitTree, emptyTreeSha, listFiles, readObject, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 
@@ -95,7 +95,7 @@ const TOOLS: ToolDef[] = [
     repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     state: { type: 'string', description: 'open, closed or all (default open).' },
   }, ['repo']),
-  tool('get_pull_request', 'Get a pull request by number, including mergeable state.', {
+  tool('get_pull_request', 'Get a pull request by number, including mergeable state and changed files.', {
     owner: { type: 'string', description: 'The repository owner login.' },
     repo: { type: 'string', description: 'The repository name (or owner/repo).' },
     pull_number: { type: 'number', description: 'The pull request number.' },
@@ -507,7 +507,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
           tool: bare,
           state,
           count: items.length,
-          pulls: items.map((p) => ({ number: p.number, head_sha: repo.refs.get(branchRef(p.headRef)) ?? p.headSha })),
+          pulls: items.map((p) => ({ number: p.number, head_sha: pullDiffRefs(repo, p).headSha })),
         },
       });
       return out;
@@ -524,8 +524,8 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
         trace({ op: 'pull_request.read', repo: repo.name, number: Number.isInteger(number) ? number : null, status: 404, details: { tool: bare } });
         return out;
       }
-      const headSha = repo.refs.get(branchRef(pull.headRef)) ?? pull.headSha;
-      const out = toolOk(pullJson(store, repo, pull, origin));
+      const { headSha } = pullDiffRefs(repo, pull);
+      const out = toolOk(pullJson(store, repo, pull, origin, true));
       trace({ op: 'pull_request.read', repo: repo.name, number: pull.number, branch: pull.headRef, headSha, status: 200, details: { tool: bare } });
       return out;
     }

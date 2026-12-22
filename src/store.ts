@@ -238,6 +238,7 @@ export interface PullRec {
   mergeSha: string | null;
   headRef: string;
   baseRef: string;
+  /** Last captured review commits (at opening, closing, or merging). */
   headSha: string;
   baseSha: string;
   seq: number;

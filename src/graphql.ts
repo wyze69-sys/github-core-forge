@@ -7,7 +7,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { reviewerId } from './reviews.ts';
 import { nodeId, type IssueRec, type PullRec, type PullReviewRec, type RepoRec, type Store, type TraceActor, type TraceInput } from './store.ts';
-import { computePullFileDiffs, performPullMerge, pullReviewPolicy, pullMergeable, pullMergeableState, pullReviewDecision, readBody, sendJson, setPullDraftState, submitPullReview, type MergeMethod } from './rest.ts';
+import { computePullFileDiffs, pullDiffRefs, performPullMerge, pullReviewPolicy, pullMergeable, pullMergeableState, pullReviewDecision, readBody, sendJson, setPullDraftState, submitPullReview, type MergeMethod } from './rest.ts';
 
 // ---------------------------------------------------------------- lexer
 
@@ -743,7 +743,7 @@ function resolveField(ctx: Ctx, typeName: string, source: GObj | null, field: st
         if (decoded.kind === 'PullRequest') {
           const found = findPullByGlobalId(store, String(args.id ?? ''));
           if (found !== null) {
-            const headSha = found.repo.refs.get(`refs/heads/${found.pull.headRef}`) ?? found.pull.headSha;
+            const { headSha } = pullDiffRefs(found.repo, found.pull);
             ctx.pendingTraces.push({ op: 'pull_request.read', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.headRef, headSha, status: 200 });
           }
           return found === null ? null : pullGObj(found.repo, found.pull);
@@ -999,7 +999,7 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
         case 'pullRequest': {
           const pull = repo.pulls.get(Number(args.number ?? 0));
           if (pull !== undefined) {
-            const headSha = repo.refs.get(`refs/heads/${pull.headRef}`) ?? pull.headSha;
+            const { headSha } = pullDiffRefs(repo, pull);
             ctx.pendingTraces.push({ op: 'pull_request.read', surface: 'graphql', actor: ctx.actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha, status: 200 });
           }
           return pull === undefined ? null : pullGObj(repo, pull);
@@ -1022,7 +1022,7 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
             status: 200,
             details: {
               count: items.length,
-              pulls: items.map((p) => ({ number: p.number, head_sha: repo.refs.get(`refs/heads/${p.headRef}`) ?? p.headSha })),
+              pulls: items.map((p) => ({ number: p.number, head_sha: pullDiffRefs(repo, p).headSha })),
             },
           });
           return connectionGObj('PullRequestConnection', connection);

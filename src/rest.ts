@@ -1218,10 +1218,28 @@ export interface PullFileDiffRec {
   changes: number;
 }
 
+/** Closed PRs retain their last reviewable commit pair; open PRs follow live refs. */
+export function pullDiffRefs(repo: RepoRec, pull: PullShape): { headSha: string; baseSha: string } {
+  if (pull.merged || pull.state === 'closed') {
+    return { headSha: pull.headSha ?? '', baseSha: pull.baseSha ?? '' };
+  }
+  return {
+    headSha: repo.refs.get(branchRef(pull.headRef)) ?? pull.headSha ?? '',
+    baseSha: repo.refs.get(branchRef(pull.baseRef)) ?? pull.baseSha ?? '',
+  };
+}
+
+/** Capture the live diff endpoints on an unmerged PR's transition to closed. */
+export function closePullDiffRefs(repo: RepoRec, pull: PullShape): void {
+  if (pull.state !== 'open' || pull.merged) return;
+  const { headSha, baseSha } = pullDiffRefs(repo, pull);
+  pull.headSha = headSha;
+  pull.baseSha = baseSha;
+}
+
 /** Three-dot PR file diff from merge-base(base, head) -> head (falls back to base when no common ancestor exists). */
 export function computePullFileDiffs(repo: RepoRec, pull: PullShape): PullFileDiffRec[] {
-  const headSha = repo.refs.get(branchRef(pull.headRef)) ?? pull.headSha ?? '';
-  const baseSha = repo.refs.get(branchRef(pull.baseRef)) ?? pull.baseSha ?? '';
+  const { headSha, baseSha } = pullDiffRefs(repo, pull);
   const ancestorSha = (baseSha !== '' && headSha !== '' ? mergeBase(repo, baseSha, headSha) : null) ?? baseSha;
   const baseTree = ancestorSha === '' ? null : tipTree(repo, ancestorSha);
   const headTree = headSha === '' ? null : tipTree(repo, headSha);
@@ -1510,11 +1528,10 @@ export function pullMergeable(repo: RepoRec, pull: { number: number; author: str
   return pullMergeableState(repo, pull).mergeable;
 }
 
-export function pullJson(store: Store, repo: RepoRec, pull: PullShape, origin: string): Record<string, unknown> {
+export function pullJson(store: Store, repo: RepoRec, pull: PullShape, origin: string, includeFiles = false): Record<string, unknown> {
   const login = store.login();
   const stamp = store.peekIso();
-  const headSha = repo.refs.get(branchRef(pull.headRef)) ?? '';
-  const baseSha = repo.refs.get(branchRef(pull.baseRef)) ?? '';
+  const { headSha, baseSha } = pullDiffRefs(repo, pull);
   const { mergeable, state: mergeableState } = pullMergeableState(repo, pull);
   const diffs = computePullFileDiffs(repo, pull);
   const additions = diffs.reduce((sum, f) => sum + f.additions, 0);
@@ -1557,6 +1574,7 @@ export function pullJson(store: Store, repo: RepoRec, pull: PullShape, origin: s
     additions,
     deletions,
     changed_files: diffs.length,
+    ...(includeFiles ? { files: diffs } : {}),
   };
 }
 
@@ -1615,7 +1633,7 @@ async function routePulls(
         details: {
           state,
           count: items.length,
-          pulls: items.map((p) => ({ number: p.number, head_sha: repo.refs.get(branchRef(p.headRef)) ?? p.headSha })),
+          pulls: items.map((p) => ({ number: p.number, head_sha: pullDiffRefs(repo, p).headSha })),
         },
       });
       sendPage(res, req, url, items, (pull) => pullJson(store, repo, pull, origin));
@@ -1695,7 +1713,7 @@ async function routePulls(
 
   // /pulls/{n} — read one.
   if (parts.length === 5 && method === 'GET') {
-    const headSha = repo.refs.get(branchRef(pull.headRef)) ?? pull.headSha;
+    const { headSha } = pullDiffRefs(repo, pull);
     const payload = pullJson(store, repo, pull, origin);
     store.recordTrace({ op: 'pull_request.read', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha, status: 200 });
     sendJson(res, 200, payload);
@@ -1714,6 +1732,7 @@ async function routePulls(
     if (typeof body.title === 'string') pull.title = body.title;
     if (typeof body.body === 'string') pull.body = body.body;
     const prevState = pull.state;
+    if (body.state === 'closed') closePullDiffRefs(repo, pull);
     if (body.state === 'open' || body.state === 'closed') pull.state = body.state;
     if (Array.isArray(body.labels)) pull.labels = ensureRepoLabels(repo, body.labels);
     const tick = store.nextTick();
@@ -1734,7 +1753,7 @@ async function routePulls(
       });
     }
     const payload = pullJson(store, repo, pull, origin);
-    const headSha = repo.refs.get(branchRef(pull.headRef)) ?? pull.headSha;
+    const { headSha } = pullDiffRefs(repo, pull);
     const op = prevState !== pull.state
       ? (pull.state === 'closed' ? 'pull_request.closed' : 'pull_request.reopened')
       : 'pull_request.updated';
@@ -1844,7 +1863,8 @@ async function routePulls(
   // /pulls/{n}/files — three-dot file-level diff from merge base to head.
   if (parts.length === 6 && parts[5] === 'files' && method === 'GET') {
     const login = store.login();
-    const headSha = repo.refs.get(branchRef(pull.headRef)) ?? pull.headSha;
+    const { headSha } = pullDiffRefs(repo, pull);
+    const fileRef = pull.state === 'closed' || pull.merged ? headSha : pull.headRef;
     const files = computePullFileDiffs(repo, pull).map((d) => ({
       sha: d.sha,
       filename: d.filename,
@@ -1853,8 +1873,8 @@ async function routePulls(
       deletions: d.deletions,
       changes: d.changes,
       blob_url: `${origin}/api/v3/repos/${login}/${repo.name}/git/blobs/${d.sha}`,
-      raw_url: `${origin}/${login}/${repo.name}/raw/${pull.headRef}/${d.filename}`,
-      contents_url: `${origin}/api/v3/repos/${login}/${repo.name}/contents/${d.filename}?ref=${pull.headRef}`,
+      raw_url: `${origin}/${login}/${repo.name}/raw/${fileRef}/${d.filename}`,
+      contents_url: `${origin}/api/v3/repos/${login}/${repo.name}/contents/${d.filename}?ref=${fileRef}`,
     }));
     store.recordTrace({ op: 'pull_request.files.read', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha, status: 200, details: { count: files.length } });
     sendJson(res, 200, files);
@@ -2483,6 +2503,9 @@ export function performPullMerge(
     mergeSha = currentTip;
   }
 
+  // Preserve the pre-merge endpoints for historical reads.
+  pull.headSha = headTip;
+  pull.baseSha = baseTip;
   pull.state = 'closed';
   pull.merged = true;
   pull.mergeSha = mergeSha;

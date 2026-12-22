@@ -20,7 +20,7 @@ import {
 } from './store.ts';
 import { gitPathError } from './git-path.ts';
 import { branchRef, commitTree, emptyTreeSha, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
-import { dismissStaleReviewsForBranch, ensureBranch, forgeAuthor, submitPullReview, upsertCheckRun } from './rest.ts';
+import { closePullDiffRefs, dismissStaleReviewsForBranch, ensureBranch, forgeAuthor, submitPullReview, upsertCheckRun } from './rest.ts';
 import { matchGlob } from './verify.ts';
 
 const REVIEW_EVENTS = new Set<string>(['APPROVE', 'REQUEST_CHANGES', 'COMMENT']);
@@ -555,6 +555,7 @@ function executeActorAction(store: Store, rule: ActorRuleRec, event: ForgeEvent)
           if (issue.isPull) {
             const linkedPull = repo.pulls.get(issue.number);
             if (linkedPull !== undefined) {
+              closePullDiffRefs(repo, linkedPull);
               linkedPull.state = 'closed';
               linkedPull.updatedSeq = tick;
             }
