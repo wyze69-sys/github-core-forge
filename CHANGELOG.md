@@ -13,6 +13,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- R4: Allocate globally unique issue and PR conversation comment IDs from a deterministic sequence shared by REST, GraphQL, MCP, scenarios, and actors. Snapshot v3 persists `counters.commentIdSeq`. Legacy snapshots preserve unique IDs and resume above the largest stored comment ID, while duplicate IDs and invalid counters are rejected. Newly allocated numeric and GraphQL node IDs change, and old recordings may require the original forge version for exact replay or re-recording after migration.
 - GCF-02: Independent approvals require a distinct trusted reviewer; self-approval and authenticated agent reviewer-identity overrides cannot satisfy protection or verification. Evaluator and virtual collaborator fixtures retain explicit reviewer identities; legacy reviews without provenance do not establish independent approval.
 - GCF-03: PR metadata and merge mutations share eligibility rules across REST, GraphQL, and MCP. Required checks and approvals block merges when unmet; optional failed checks on unprotected branches produce `unstable` and allow the merge.
 - GCF-04: Validate virtual Git paths and raw tree entries before writing objects or replacing state, including seed, import, snapshot, REST, MCP, and Git push inputs. Reject invalid names rather than normalizing them.

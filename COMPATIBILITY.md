@@ -36,6 +36,8 @@ Status key: **Supported** = matches documented GitHub behavior in tests · **Par
 | `GET /issues/comments` | REST | Partial | Repository-wide issue and PR conversation comments, including closed items. Defaults to ascending comment ID. Accepts `sort=created\|updated` with `direction=asc\|desc` (both sort modes use synthetic ID order). Direction alone is ignored. `page` and `per_page` default to 1 and 30, capped at 100 comments per page. `Link` preserves sorting parameters. Individual comment timestamps are not stored, so `since` returns `422`. Only the standard JSON body representation is available. |
 | Assignees, milestones, reactions, timelines, issue search | REST | Unsupported | Not modeled. |
 
+**Comment ID migration.** New issue and PR conversation comments use a single store-wide, monotonically increasing ID sequence starting at 1 in a fresh or reset world. Their GraphQL node IDs derive from these numeric IDs. REST, GraphQL, MCP, scenarios, and virtual actors share the sequence. Snapshot v3 exports persist it as `counters.commentIdSeq`, including IDs allocated for subsequently deleted repositories. Older v1, v2, and v3 snapshots without this counter retain their existing unique comment IDs and resume allocation above the largest stored comment ID. Imports containing duplicate conversation comment IDs or a counter below an existing comment ID are rejected. Clients should treat IDs as opaque. Pre-migration recordings may diverge on exact replay because new allocations and canonical snapshot bytes have changed. Use the original forge version for exact replay of those bundles, or re-record them after migration.
+
 ## Pull Requests
 
 | Operation | Surface | Status | Known limits |
