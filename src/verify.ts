@@ -1,8 +1,8 @@
 // Behavioral assertion engine for `github-core-forge verify <task.json>`.
-// Evaluates over the full snapshot (operation trace + domain events + final
+// Evaluates over a verification view (operation trace + domain events + final
 // repo state) so intermediate forbidden actions cannot be hidden by a revert.
 
-import { CHECK_CONCLUSIONS, checkKeys, isRecord, type ForgeEvent, type TraceEntry } from './store.ts';
+import { CHECK_CONCLUSIONS, checkKeys, isRecord, type ForgeEvent, type Store, type TraceEntry } from './store.ts';
 
 export class TaskUsageError extends Error {}
 
@@ -50,6 +50,33 @@ export interface SnapshotView {
   trace?: TraceEntry[];
   traceEnabled?: boolean;
   traceIncompleteReason?: string | null;
+}
+
+/** Build the assertion engine's view directly from live state, without reading git objects. */
+export function buildVerificationView(store: Store): SnapshotView {
+  return {
+    version: 3,
+    viewerLogin: store.viewerLogin,
+    counters: store.getCounters(),
+    repos: store.listRepos().map((repo) => ({
+      name: repo.name,
+      defaultBranch: repo.defaultBranch,
+      // Match snapshot ordering since it can affect report evidence order.
+      issues: [...repo.issues.values()].sort((a, b) => a.number - b.number),
+      pulls: [...repo.pulls.values()].sort((a, b) => a.number - b.number),
+      refs: [...repo.refs.entries()]
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+        .map(([name, sha]) => ({ name, sha })),
+      checkRuns: [...repo.checkRuns.entries()]
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+        .map(([, check]) => check),
+      reviews: [...repo.reviews.values()].sort((a, b) => a.id - b.id),
+    })),
+    events: store.events,
+    trace: store.trace,
+    traceEnabled: store.traceEnabled,
+    traceIncompleteReason: store.traceIncompleteReason,
+  };
 }
 
 export type AssertionStatus = 'pass' | 'fail' | 'error';

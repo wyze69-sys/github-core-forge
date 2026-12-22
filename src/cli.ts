@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { importGitHubIssues, importRepo, parseSizeLimit, parseSource } from './importer.ts';
-import { TaskUsageError, evaluateAssertions, formatVerifyReport, parseTaskFile, type SnapshotView } from './verify.ts';
+import { TaskUsageError, evaluateAssertions, formatVerifyReport, parseTaskFile, type SnapshotView, type VerifyReport } from './verify.ts';
 import { PRIVACY_WARNING, gzipDeterministic, isGzipBuffer, isTarBuffer, parseBundleTar } from './bundle.ts';
 import { formatReplayReport, replayBundle, restoreBundle } from './replay.ts';
 import { MatrixUsageError, formatMatrixJunitXml, formatMatrixReport, parseMatrixFile, runMatrix } from './matrix.ts';
@@ -459,8 +459,7 @@ async function run(): Promise<number> {
         throw err;
       }
     }
-    const snapshot = await request(parsed.url, 'GET', '/__sandbox/snapshot', undefined, sandboxToken()) as SnapshotView;
-    const report = evaluateAssertions(task, snapshot);
+    const report = await request(parsed.url, 'POST', '/__sandbox/verify', JSON.stringify(task), sandboxToken()) as VerifyReport;
     if (parsed.json) printJson(report);
     else process.stdout.write(formatVerifyReport(report));
     if (report.errors > 0) return 2;

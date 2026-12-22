@@ -13,7 +13,7 @@ import { applySnapshot, exportSnapshot, parseSnapshot } from './snapshot.ts';
 import { installScenario, parseScenarioPayload, runScenarioTriggers } from './scenarios.ts';
 import { drainActorEvents, installActors, parseActorsPayload } from './actors.ts';
 import { BUNDLE_FORMAT_VERSION, buildBundleTar, sha256Hex } from './bundle.ts';
-import { TaskUsageError, evaluateAssertions, parseTaskFile, type SnapshotView, type TaskSpec } from './verify.ts';
+import { TaskUsageError, buildVerificationView, evaluateAssertions, parseTaskFile, type SnapshotView, type TaskSpec } from './verify.ts';
 
 interface SeedFile { path: string; content: string }
 interface SeedBranch { name: string; files: SeedFile[] }
@@ -675,8 +675,7 @@ async function handle(
       badRequest(res, err instanceof TaskUsageError ? err.message : String(err));
       return;
     }
-    const snap = exportSnapshot(store) as unknown as SnapshotView;
-    sendJson(res, 200, evaluateAssertions(task, snap));
+    sendJson(res, 200, evaluateAssertions(task, buildVerificationView(store)));
     return;
   }
 
