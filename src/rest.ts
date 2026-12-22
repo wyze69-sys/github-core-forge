@@ -1400,21 +1400,12 @@ function evaluatePullProtection(
   pull: { number: number; author: string; baseRef: string; headRef: string },
   headTip: string,
   baseTip: string,
-): { stateBlocked: boolean; mergeBlockedReason: string | null; hasUnstableCheck: boolean; isBehind: boolean } {
+): { blockedReason: string | null; strictBehind: boolean; hasUnstableCheck: boolean; isBehind: boolean } {
   const isBehind = !isAncestor(repo, baseTip, headTip);
   const runs = [...repo.checkRuns.values()].filter((c) => c.headSha === headTip);
   const protection = repo.branchProtections.get(pull.baseRef);
 
-  if (protection === undefined) {
-    return {
-      stateBlocked: runs.length > 0 && combinedStatusState(runs) !== 'success',
-      mergeBlockedReason: null,
-      hasUnstableCheck: false,
-      isBehind,
-    };
-  }
-
-  const requiredContexts = new Set(protection.requiredStatusChecks?.contexts ?? []);
+  const requiredContexts = new Set(protection?.requiredStatusChecks?.contexts ?? []);
   const unmetChecks: string[] = [];
   for (const ctx of requiredContexts) {
     const run = runs.find((c) => c.name === ctx);
@@ -1426,7 +1417,7 @@ function evaluatePullProtection(
   const missingCheckReason = unmetChecks.length > 0 ? `Required status checks not passed: ${unmetChecks.join(', ')}` : null;
 
   let reviewReason: string | null = null;
-  if (protection.requiredPullRequestReviews !== null) {
+  if (protection?.requiredPullRequestReviews != null) {
     const { approvalsCount, changesRequestedCount } = evaluatePullReviews(repo, pull);
     if (changesRequestedCount > 0) {
       reviewReason = 'Changes have been requested in a review';
@@ -1435,9 +1426,7 @@ function evaluatePullProtection(
     }
   }
 
-  const strictReason = protection.requiredStatusChecks?.strict === true && isBehind
-    ? 'Head branch is not up to date with base branch'
-    : null;
+  const strictBehind = protection?.requiredStatusChecks?.strict === true && isBehind;
 
   const hasUnstableCheck = runs.some(
     (c) => !requiredContexts.has(c.name)
@@ -1445,34 +1434,60 @@ function evaluatePullProtection(
       && (c.conclusion === 'failure' || c.conclusion === 'cancelled'),
   );
 
-  const stateBlocked = missingCheckReason !== null || reviewReason !== null;
-  const mergeBlockedReason = missingCheckReason ?? reviewReason ?? strictReason;
-  return { stateBlocked, mergeBlockedReason, hasUnstableCheck, isBehind };
+  return { blockedReason: missingCheckReason ?? reviewReason, strictBehind, hasUnstableCheck, isBehind };
 }
 
 export type MergeableStateValue = 'draft' | 'dirty' | 'blocked' | 'behind' | 'unstable' | 'clean' | 'unknown';
+
+type PullMergeState = { mergeable: boolean | null; state: MergeableStateValue };
+type PullMergeEligibility = PullMergeState & (
+  | { rejection: MergeRejection }
+  | { rejection: null; headTip: string; baseTip: string; files: ReturnType<typeof threeWayMerge>['files'] }
+);
+
+/** Evaluate the current refs and policy together, before any merge writes. */
+function evaluatePullEligibility(
+  repo: RepoRec,
+  pull: { number: number; author: string; state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string },
+  expectedHeadSha?: string,
+): PullMergeEligibility {
+  if (pull.state !== 'open') return { mergeable: null, state: 'unknown', rejection: { status: 'not-open' } };
+  const headTip = repo.refs.get(branchRef(pull.headRef));
+  const baseTip = repo.refs.get(branchRef(pull.baseRef));
+  if (expectedHeadSha !== undefined && expectedHeadSha !== '' && headTip !== expectedHeadSha) {
+    return { mergeable: null, state: 'unknown', rejection: { status: 'head-mismatch', actualSha: headTip ?? '' } };
+  }
+  if (headTip === undefined || baseTip === undefined) {
+    return { mergeable: null, state: 'unknown', rejection: { status: pull.draft === true ? 'draft' : 'conflict' } };
+  }
+  const base = mergeBase(repo, baseTip, headTip);
+  const baseFiles = base === null ? new Map() : listFiles(repo, tipTree(repo, base) ?? '');
+  const headFiles = listFiles(repo, tipTree(repo, headTip) ?? '');
+  const targetFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
+  const merged = threeWayMerge(baseFiles, headFiles, targetFiles);
+  const mergeable = merged.conflicts.length === 0;
+  if (pull.draft === true) return { mergeable, state: 'draft', rejection: { status: 'draft' } };
+  if (!mergeable) return { mergeable: false, state: 'dirty', rejection: { status: 'conflict' } };
+
+  const policy = evaluatePullProtection(repo, pull, headTip, baseTip);
+  if (policy.blockedReason !== null) {
+    return { mergeable: true, state: 'blocked', rejection: { status: 'blocked', reason: policy.blockedReason } };
+  }
+  if (policy.strictBehind) {
+    return { mergeable: true, state: 'behind', rejection: { status: 'blocked', reason: 'Head branch is not up to date with base branch' } };
+  }
+
+  const state = policy.isBehind ? 'behind' : policy.hasUnstableCheck ? 'unstable' : 'clean';
+  return { mergeable: true, state, rejection: null, headTip, baseTip, files: merged.files };
+}
 
 /** Compute mergeability and GitHub mergeable_state with precedence draft > dirty > blocked > behind > unstable > clean. */
 export function pullMergeableState(
   repo: RepoRec,
   pull: { number: number; author: string; state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string },
-): { mergeable: boolean | null; state: MergeableStateValue } {
-  if (pull.state !== 'open') return { mergeable: null, state: 'unknown' };
-  const headTip = repo.refs.get(branchRef(pull.headRef));
-  const baseTip = repo.refs.get(branchRef(pull.baseRef));
-  if (headTip === undefined || baseTip === undefined) return { mergeable: null, state: 'unknown' };
-  const base = mergeBase(repo, baseTip, headTip);
-  const baseFiles = base === null ? new Map() : listFiles(repo, tipTree(repo, base) ?? '');
-  const headFiles = listFiles(repo, tipTree(repo, headTip) ?? '');
-  const targetFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
-  const mergeable = threeWayMerge(baseFiles, headFiles, targetFiles).conflicts.length === 0;
-  if (pull.draft === true) return { mergeable, state: 'draft' };
-  if (!mergeable) return { mergeable: false, state: 'dirty' };
-  const evalResult = evaluatePullProtection(repo, pull, headTip, baseTip);
-  if (evalResult.stateBlocked) return { mergeable: true, state: 'blocked' };
-  if (evalResult.isBehind) return { mergeable: true, state: 'behind' };
-  if (evalResult.hasUnstableCheck) return { mergeable: true, state: 'unstable' };
-  return { mergeable: true, state: 'clean' };
+): PullMergeState {
+  const { mergeable, state } = evaluatePullEligibility(repo, pull);
+  return { mergeable, state };
 }
 
 /** True/false mergeability via three-way merge; null when closed or refs are missing. */
@@ -1895,8 +1910,9 @@ export interface MergePullOptions {
   commitMessage?: string;
 }
 
-type MergeOutcome =
-  | { status: 'merged'; sha: string }
+type MergeOutcome = { status: 'merged'; sha: string } | MergeRejection;
+
+type MergeRejection =
   | { status: 'not-open' }
   | { status: 'head-mismatch'; actualSha: string }
   | { status: 'draft' }
@@ -2402,39 +2418,19 @@ export function performPullMerge(
   opts: MergePullOptions = {},
 ): MergeOutcome {
   const method: MergeMethod = opts.method ?? 'merge';
-  if (pull.state !== 'open') return { status: 'not-open' };
-  const headTip = repo.refs.get(branchRef(pull.headRef));
-  const baseTip = repo.refs.get(branchRef(pull.baseRef));
-  if (opts.expectedHeadSha !== undefined && opts.expectedHeadSha !== '' && headTip !== opts.expectedHeadSha) {
-    return { status: 'head-mismatch', actualSha: headTip ?? '' };
-  }
-  if (pull.draft === true) return { status: 'draft' };
-  if (headTip === undefined || baseTip === undefined) return { status: 'conflict' };
+  const eligibility = evaluatePullEligibility(repo, pull, opts.expectedHeadSha);
+  if (eligibility.rejection !== null) return eligibility.rejection;
+  const { headTip, baseTip, files } = eligibility;
 
-  const protectionCheck = evaluatePullProtection(repo, pull, headTip, baseTip);
   let mergeSha: string;
   if (method === 'squash') {
-    const base = mergeBase(repo, baseTip, headTip);
-    const baseFiles = base === null ? new Map() : listFiles(repo, tipTree(repo, base) ?? '');
-    const headFiles = listFiles(repo, tipTree(repo, headTip) ?? '');
-    const targetFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
-    const merged = threeWayMerge(baseFiles, headFiles, targetFiles);
-    if (merged.conflicts.length > 0) return { status: 'conflict' };
-    if (protectionCheck.mergeBlockedReason !== null) return { status: 'blocked', reason: protectionCheck.mergeBlockedReason };
-    const mergedTree = buildTreeFromFiles(repo, merged.files);
+    const mergedTree = buildTreeFromFiles(repo, files);
     const title = opts.commitTitle !== undefined && opts.commitTitle !== '' ? opts.commitTitle : `${pull.title} (#${pull.number})`;
     const detail = opts.commitMessage !== undefined ? opts.commitMessage : pull.body;
     const message = detail !== '' ? `${title}\n\n${detail}` : title;
     mergeSha = commitTree(repo, pull.baseRef, mergedTree, message, forgeAuthor(store));
   } else if (method === 'merge') {
-    const base = mergeBase(repo, baseTip, headTip);
-    const baseFiles = base === null ? new Map() : listFiles(repo, tipTree(repo, base) ?? '');
-    const headFiles = listFiles(repo, tipTree(repo, headTip) ?? '');
-    const targetFiles = listFiles(repo, tipTree(repo, baseTip) ?? '');
-    const merged = threeWayMerge(baseFiles, headFiles, targetFiles);
-    if (merged.conflicts.length > 0) return { status: 'conflict' };
-    if (protectionCheck.mergeBlockedReason !== null) return { status: 'blocked', reason: protectionCheck.mergeBlockedReason };
-    const mergedTree = buildTreeFromFiles(repo, merged.files);
+    const mergedTree = buildTreeFromFiles(repo, files);
     const title = opts.commitTitle !== undefined && opts.commitTitle !== ''
       ? opts.commitTitle
       : `Merge pull request #${pull.number} from ${store.login()}/${pull.headRef}`;
@@ -2458,7 +2454,6 @@ export function performPullMerge(
       replayed.push({ files: step.files, orig });
       currentFiles = step.files;
     }
-    if (protectionCheck.mergeBlockedReason !== null) return { status: 'blocked', reason: protectionCheck.mergeBlockedReason };
     let currentTip = baseTip;
     for (const { files, orig } of replayed) {
       const treeSha = buildTreeFromFiles(repo, files);
