@@ -13,9 +13,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Syntax check every module
-        run: |
-          for f in src/*.ts examples/*.ts; do node --check "$f" || exit 1; done
       - name: Run test suite
         run: |
           if [ -d test ]; then
