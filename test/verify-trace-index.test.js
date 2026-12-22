@@ -23,7 +23,8 @@ function evaluate(trace, assertions, snapshot = {}) {
 test('merge evidence respects repo suffixes, sequence, review ID ordering and exact head', () => {
   const { trace, add } = history();
   const check = (conclusion) => ({ details: { name: 'ci', status: 'completed', conclusion } });
-  const review = (id, author, state) => ({ details: { id, author, state } });
+  // GCF-02 requires independent reviewer provenance, including in trace fixtures.
+  const review = (id, author, state) => ({ actor: `actor:${author}`, details: { id, author, state } });
   add('pull_request.read', { repo: 'viewer/demo', head_sha: 'old' });
   add('pull_request.files.read', { repo: 'org/viewer/demo' });
   add('pull_request.read', { repo: 'other', head_sha: 'unrelated' });

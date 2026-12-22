@@ -211,6 +211,8 @@ async function buildCompleteSnapshot(baseUrl, request = jsonReq, unrelatedFileSi
   assert.equal((await request(`${baseUrl}/api/v3/repos/viewer/demo/pulls/1/reviews`, 'POST', {
     event: 'APPROVE',
     body: 'LGTM',
+    // GCF-02 requires an independent reviewer; the default author is the PR author.
+    author: 'maintainer',
   })).status, 200);
   assert.equal((await request(`${baseUrl}/api/v3/repos/viewer/demo/pulls/1`, 'GET')).status, 200);
   assert.equal((await request(`${baseUrl}/api/v3/repos/viewer/demo/pulls/1/merge`, 'PUT', {

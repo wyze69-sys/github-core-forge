@@ -998,7 +998,8 @@ describe('fidelity fixes and sweep', () => {
     assert.equal(m4b.errors, undefined, JSON.stringify(m4b.errors));
     const m4c = await gql(url, `mutation { markPullRequestReadyForReview(input: { pullRequestId: "${pr.node_id}" }) { pullRequest { id isDraft } clientMutationId } }`);
     assert.equal(m4c.errors, undefined, JSON.stringify(m4c.errors));
-    const m4d = await gql(url, `mutation { addPullRequestReview(input: { pullRequestId: "${pr.node_id}", event: APPROVE, body: "lgtm" }) { pullRequestReview { id state } clientMutationId } }`);
+    // Approval must come from a distinct reviewer under GCF-02.
+    const m4d = await gql(url, `mutation { addPullRequestReview(input: { pullRequestId: "${pr.node_id}", event: APPROVE, body: "lgtm", author: "reviewer" }) { pullRequestReview { id state } clientMutationId } }`);
     assert.equal(m4d.errors, undefined, JSON.stringify(m4d.errors));
     const m5 = await gql(url, `mutation { mergePullRequest(input: { pullRequestId: "${pr.node_id}" }) { pullRequest { id } clientMutationId } }`);
     assert.equal(m5.errors, undefined, JSON.stringify(m5.errors));
