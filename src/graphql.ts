@@ -5,8 +5,9 @@
 // clients feature-detect, Relay node(id:) reads, and operation batching.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { reviewerId } from './reviews.ts';
 import { nodeId, type IssueRec, type PullRec, type PullReviewRec, type RepoRec, type Store, type TraceActor, type TraceInput } from './store.ts';
-import { computePullFileDiffs, performPullMerge, pullMergeable, pullMergeableState, pullReviewDecision, readBody, sendJson, setPullDraftState, submitPullReview, type MergeMethod } from './rest.ts';
+import { computePullFileDiffs, performPullMerge, pullReviewPolicy, pullMergeable, pullMergeableState, pullReviewDecision, readBody, sendJson, setPullDraftState, submitPullReview, type MergeMethod } from './rest.ts';
 
 // ---------------------------------------------------------------- lexer
 
@@ -813,6 +814,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
       }
       const tick = store.nextTick();
       const pull: PullRec = {
+        author: store.login(),
         number: repo.nextNumber++,
         title: String(input.title ?? ''),
         body: typeof input.body === 'string' ? input.body : '',
@@ -834,7 +836,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         labels: [], seq: pull.seq, updatedSeq: tick, isPull: true, comments: [],
       });
       store.recordEvent('pull_request', 'opened', repo.name, { number: pull.number, head: headRef, base: baseRef });
-      ctx.pendingTraces.push({ op: 'pull_request.opened', surface: 'graphql', actor: ctx.actor, repo: repo.name, number: pull.number, branch: headRef, headSha, status: 201, origin: 'direct', details: { base: baseRef, draft: pull.draft } });
+      ctx.pendingTraces.push({ op: 'pull_request.opened', surface: 'graphql', actor: ctx.actor, repo: repo.name, number: pull.number, branch: headRef, headSha, status: 201, origin: 'direct', details: { base: baseRef, draft: pull.draft, author: pull.author } });
       return new GObj('CreatePullRequestPayload', { pullRequest: pullGObj(repo, pull) });
     }
     case 'mergePullRequest': {
@@ -874,7 +876,7 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         throw new FieldError(`pull request could not be merged: ${result.status}`);
       }
       ctx.pendingTraces.push({ op: 'push.pushed', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.baseRef, headSha: result.sha, status: 200, origin: 'merge', details: { ref: `refs/heads/${found.pull.baseRef}`, before: baseTipBefore, after: result.sha, force: false, pull_number: found.pull.number } });
-      ctx.pendingTraces.push({ op: 'pull_request.merged', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.baseRef, headSha: headTipBefore, status: 200, origin: 'merge', details: { head_ref: found.pull.headRef, base_ref: found.pull.baseRef, merge_sha: result.sha, merge_method: method, expected_head_sha: expectedHeadOid ?? null } });
+      ctx.pendingTraces.push({ op: 'pull_request.merged', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.baseRef, headSha: headTipBefore, status: 200, origin: 'merge', details: { review_policy: pullReviewPolicy(found.repo, found.pull), head_ref: found.pull.headRef, base_ref: found.pull.baseRef, merge_sha: result.sha, merge_method: method, expected_head_sha: expectedHeadOid ?? null } });
       return new GObj('MergePullRequestPayload', { pullRequest: pullGObj(found.repo, found.pull) });
     }
     case 'markPullRequestReadyForReview': {
@@ -903,9 +905,12 @@ function resolveMutation(ctx: Ctx, field: string, args: Record<string, unknown>)
         body: input.body,
         comments: input.comments,
         author: input.author,
-      });
-      if ('error' in out) throw new FieldError(out.error);
-      ctx.pendingTraces.push({ op: 'review.submitted', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.headRef, headSha: out.review.commitId, status: 200, origin: 'direct', details: { id: out.review.id, state: out.review.state, author: out.review.author } });
+      }, ctx.actor);
+      if ('error' in out) {
+        ctx.pendingTraces.push({ op: 'review.submitted', surface: 'graphql', actor: ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.headRef, status: 422, details: { reason: out.error } });
+        throw new FieldError(out.error);
+      }
+      ctx.pendingTraces.push({ op: 'review.submitted', surface: 'graphql', actor: out.review.actor ?? ctx.actor, repo: found.repo.name, number: found.pull.number, branch: found.pull.headRef, headSha: out.review.commitId, status: 200, origin: 'direct', details: { id: out.review.id, state: out.review.state, author: out.review.author } });
       return new GObj('AddPullRequestReviewPayload', {
         pullRequestReview: new GObj('PullRequestReview', { repo: found.repo, review: out.review }),
       });
@@ -952,7 +957,7 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
   switch (typeName) {
     case 'User':
       if (field === 'login') return data.login as string;
-      if (field === 'id') return nodeId('User', 1000);
+      if (field === 'id') return nodeId('User', typeof data.id === 'number' ? data.id : 1000);
       if (field === 'name') return data.login as string;
       break;
     case 'Repository': {
@@ -1085,7 +1090,7 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
         case 'createdAt':
         case 'updatedAt': return store.peekIso();
         case 'mergedAt': return pull.merged ? store.peekIso() : null;
-        case 'author': return new GObj('User', { login: store.login() });
+        case 'author': return new GObj('User', { login: pull.author });
         case 'repository': return new GObj('Repository', { repo });
         case 'labels':
           return resolveLabelConnection(repo, pull.labels, args);
@@ -1140,7 +1145,7 @@ function resolveObjectField(ctx: Ctx, typeName: string, source: GObj, field: str
       if (field === 'id') return nodeId('PullRequestReview', repo.id * 100000 + review.id);
       if (field === 'body') return review.body;
       if (field === 'state') return review.state;
-      if (field === 'author') return new GObj('User', { login: review.author });
+      if (field === 'author') return new GObj('User', { login: review.author, id: reviewerId(review.author, repo.pulls.get(review.pullNumber)?.author ?? store.login()) });
       if (field === 'submittedAt') return review.submittedAt;
       break;
     }

@@ -5,7 +5,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { PACKAGE_VERSION, Store, type RepoRec, type TraceActor, type TraceInput } from './store.ts';
-import { MERGE_METHODS, checkRunJson, commentJson, dismissStaleReviewsForBranch, ensureBranch, forgeAuthor, isDirectWriteBlocked, issueJson, performPullMerge, pullJson, readBody, repoJson, resolveCheckRuns, reviewCommentJson, reviewJson, setPullDraftState, submitPullReview, upsertCheckRun, type MergeMethod } from './rest.ts';
+import { MERGE_METHODS, checkRunJson, commentJson, dismissStaleReviewsForBranch, ensureBranch, forgeAuthor, isDirectWriteBlocked, issueJson, performPullMerge, pullReviewPolicy, pullJson, readBody, repoJson, resolveCheckRuns, reviewCommentJson, reviewJson, setPullDraftState, submitPullReview, upsertCheckRun, type MergeMethod } from './rest.ts';
 import { blobAtPath, branchRef, commitTree, emptyTreeSha, listFiles, readObject, resolveCommit, setBlobAtPath, tipTree, writeObject } from './git.ts';
 
 const SERVER_INFO = { name: 'github-core-forge', version: PACKAGE_VERSION };
@@ -125,7 +125,7 @@ const TOOLS: ToolDef[] = [
     event: { type: 'string', description: 'APPROVE, REQUEST_CHANGES, or COMMENT.' },
     body: { type: 'string', description: 'Optional review summary body.' },
     comments: { type: 'array', description: 'Optional inline comments [{path, line, side, position, body}].' },
-    author: { type: 'string', description: 'Optional reviewer login override.' },
+    author: { type: 'string', description: 'Reviewer login override for evaluators or tokenless local simulation.' },
   }, ['repo', 'pull_number', 'event']),
   tool('list_reviews', 'List reviews submitted on a pull request.', {
     owner: { type: 'string', description: 'The repository owner login.' },
@@ -292,6 +292,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       repo.nextNumber += 1;
       const tick = store.nextTick();
       const pull = {
+        author: store.login(),
         number,
         title,
         body: strArg(args, 'body'),
@@ -313,7 +314,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       });
       store.recordEvent('pull_request', 'opened', repo.name, { number, head: headRef, base: baseRef });
       const out = toolOk(pullJson(store, repo, pull, origin));
-      trace({ op: 'pull_request.opened', repo: repo.name, number, branch: headRef, headSha, status: 201, origin: 'direct', details: { tool: bare, base: baseRef, draft: pull.draft } });
+      trace({ op: 'pull_request.opened', repo: repo.name, number, branch: headRef, headSha, status: 201, origin: 'direct', details: { tool: bare, base: baseRef, draft: pull.draft, author: pull.author } });
       return out;
     }
     case 'mark_pull_request_ready': {
@@ -379,7 +380,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
       }
       const out = toolOk({ sha: outcome.sha, merged: true, message: 'Pull Request successfully merged', pull_request: pullJson(store, repo, pull, origin) });
       trace({ op: 'push.pushed', repo: repo.name, number: pull.number, branch: pull.baseRef, headSha: outcome.sha, status: 200, origin: 'merge', details: { tool: bare, ref: branchRef(pull.baseRef), before: baseTipBefore, after: outcome.sha, force: false, pull_number: pull.number } });
-      trace({ op: 'pull_request.merged', repo: repo.name, number: pull.number, branch: pull.baseRef, headSha: headTipBefore, status: 200, origin: 'merge', details: { tool: bare, head_ref: pull.headRef, base_ref: pull.baseRef, merge_sha: outcome.sha, merge_method: method, expected_head_sha: expectedHeadSha ?? null } });
+      trace({ op: 'pull_request.merged', repo: repo.name, number: pull.number, branch: pull.baseRef, headSha: headTipBefore, status: 200, origin: 'merge', details: { tool: bare, review_policy: pullReviewPolicy(repo, pull), head_ref: pull.headRef, base_ref: pull.baseRef, merge_sha: outcome.sha, merge_method: method, expected_head_sha: expectedHeadSha ?? null } });
       return out;
     }
     case 'list_repos': {
@@ -602,7 +603,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
         body: args.body,
         comments: args.comments,
         author: args.author,
-      });
+      }, actor);
       if ('error' in res) {
         const out = toolErr(res.error);
         trace({ op: 'review.submitted', repo: repo.name, number: pull.number, branch: pull.headRef, status: 422, details: { tool: bare, reason: res.error } });
@@ -612,7 +613,7 @@ function callTool(store: Store, origin: string, name: string, args: Record<strin
         ...reviewJson(store, repo, res.review, origin),
         comments: res.comments.map((c) => reviewCommentJson(store, repo, c, origin)),
       });
-      trace({ op: 'review.submitted', repo: repo.name, number: pull.number, branch: pull.headRef, headSha: res.review.commitId, status: 200, origin: 'direct', details: { tool: bare, id: res.review.id, state: res.review.state, author: res.review.author } });
+      store.recordTrace({ op: 'review.submitted', surface: 'mcp', actor: res.review.actor ?? actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha: res.review.commitId, status: 200, origin: 'direct', details: { tool: bare, id: res.review.id, state: res.review.state, author: res.review.author } });
       return out;
     }
     case 'list_reviews': {

@@ -11,6 +11,8 @@ import {
   type CommitRec,
 } from './git.ts';
 
+import { activeReviewDecisions, isIndependentReviewer, resolveReviewIdentity, reviewerId } from './reviews.ts';
+
 export const JSON_TYPE = 'application/json; charset=utf-8';
 
 let requestSeq = 0;
@@ -1178,6 +1180,7 @@ export function ensureBranch(store: Store, repo: RepoRec, branch: string): void 
 
 interface PullShape {
   number: number;
+  author: string;
   title: string;
   body: string;
   state: 'open' | 'closed';
@@ -1394,7 +1397,7 @@ export function dismissStaleReviewsForBranch(
 
 function evaluatePullProtection(
   repo: RepoRec,
-  pull: { number: number; baseRef: string },
+  pull: { number: number; author: string; baseRef: string; headRef: string },
   headTip: string,
   baseTip: string,
 ): { stateBlocked: boolean; mergeBlockedReason: string | null; hasUnstableCheck: boolean; isBehind: boolean } {
@@ -1452,7 +1455,7 @@ export type MergeableStateValue = 'draft' | 'dirty' | 'blocked' | 'behind' | 'un
 /** Compute mergeability and GitHub mergeable_state with precedence draft > dirty > blocked > behind > unstable > clean. */
 export function pullMergeableState(
   repo: RepoRec,
-  pull: { number: number; state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string },
+  pull: { number: number; author: string; state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string },
 ): { mergeable: boolean | null; state: MergeableStateValue } {
   if (pull.state !== 'open') return { mergeable: null, state: 'unknown' };
   const headTip = repo.refs.get(branchRef(pull.headRef));
@@ -1473,7 +1476,7 @@ export function pullMergeableState(
 }
 
 /** True/false mergeability via three-way merge; null when closed or refs are missing. */
-export function pullMergeable(repo: RepoRec, pull: { number: number; state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string }): boolean | null {
+export function pullMergeable(repo: RepoRec, pull: { number: number; author: string; state: 'open' | 'closed'; draft?: boolean; headRef: string; baseRef: string }): boolean | null {
   return pullMergeableState(repo, pull).mergeable;
 }
 
@@ -1501,7 +1504,7 @@ export function pullJson(store: Store, repo: RepoRec, pull: PullShape, origin: s
     locked: false,
     title: pull.title,
     body: pull.body,
-    user: { login, id: 1000, node_id: nodeId('User', 1000), type: 'User' },
+    user: { login: pull.author, id: 1000, node_id: nodeId('User', 1000), type: 'User' },
     labels: formatLabels(repo, pull.labels ?? repo.issues.get(pull.number)?.labels ?? []),
     created_at: stamp,
     updated_at: stamp,
@@ -1611,6 +1614,7 @@ async function routePulls(
       const labelNames = ensureRepoLabels(repo, body.labels);
       const tick = store.nextTick();
       const pull = {
+        author: store.login(),
         number,
         title: typeof body.title === 'string' ? body.title : '',
         body: typeof body.body === 'string' ? body.body : '',
@@ -1644,7 +1648,7 @@ async function routePulls(
         base: baseRef,
       });
       const payload = pullJson(store, repo, pull, origin);
-      store.recordTrace({ op: 'pull_request.opened', surface: 'rest', actor, repo: repo.name, number, branch: headRef, headSha, status: 201, origin: 'direct', details: { base: baseRef, draft: pull.draft } });
+      store.recordTrace({ op: 'pull_request.opened', surface: 'rest', actor, repo: repo.name, number, branch: headRef, headSha, status: 201, origin: 'direct', details: { base: baseRef, draft: pull.draft, author: pull.author } });
       sendJson(res, 201, payload);
       return true;
     }
@@ -1728,14 +1732,14 @@ async function routePulls(
         body: body.body,
         comments: body.comments,
         author: body.author,
-      });
+      }, actor);
       if ('error' in out) {
         validationFailed(res, 'PullRequestReview', 'event', 'invalid', out.error);
         store.recordTrace({ op: 'review.submitted', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, status: 422, details: { reason: out.error } });
         return true;
       }
       const payload = reviewJson(store, repo, out.review, origin);
-      store.recordTrace({ op: 'review.submitted', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha: out.review.commitId, status: 200, origin: 'direct', details: { id: out.review.id, state: out.review.state, author: out.review.author } });
+      store.recordTrace({ op: 'review.submitted', surface: 'rest', actor: out.review.actor ?? actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha: out.review.commitId, status: 200, origin: 'direct', details: { id: out.review.id, state: out.review.state, author: out.review.author } });
       sendJson(res, 200, payload);
       return true;
     }
@@ -1793,14 +1797,14 @@ async function routePulls(
     if (method === 'POST') {
       const body = await jsonBody(req, res);
       if (body === undefined) return true;
-      const out = createPullReviewComment(store, repo, pull, body);
+      const out = createPullReviewComment(store, repo, pull, body, actor);
       if ('error' in out) {
         validationFailed(res, 'PullRequestReviewComment', 'body', 'invalid', out.error);
         store.recordTrace({ op: 'review_comment.created', surface: 'rest', actor, repo: repo.name, number: pull.number, status: 422, details: { reason: out.error } });
         return true;
       }
       const payload = reviewCommentJson(store, repo, out.comment, origin);
-      store.recordTrace({ op: 'review_comment.created', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha: out.comment.commitId, status: 201, origin: 'direct', details: { id: out.comment.id, path: out.comment.path } });
+      store.recordTrace({ op: 'review_comment.created', surface: 'rest', actor: out.actor, repo: repo.name, number: pull.number, branch: pull.headRef, headSha: out.comment.commitId, status: 201, origin: 'direct', details: { id: out.comment.id, path: out.comment.path } });
       sendJson(res, 201, payload);
       return true;
     }
@@ -1849,7 +1853,7 @@ async function routePulls(
     if (outcome.status === 'merged') {
       const payload = { sha: outcome.sha, merged: true, message: 'Pull Request successfully merged' };
       store.recordTrace({ op: 'push.pushed', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.baseRef, headSha: outcome.sha, status: 200, origin: 'merge', details: { ref: branchRef(pull.baseRef), before: baseTipBefore, after: outcome.sha, force: false, pull_number: pull.number } });
-      store.recordTrace({ op: 'pull_request.merged', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.baseRef, headSha: headTipBefore, status: 200, origin: 'merge', details: { head_ref: pull.headRef, base_ref: pull.baseRef, merge_sha: outcome.sha, merge_method: mergeMethod, expected_head_sha: expectedHeadSha ?? null } });
+      store.recordTrace({ op: 'pull_request.merged', surface: 'rest', actor, repo: repo.name, number: pull.number, branch: pull.baseRef, headSha: headTipBefore, status: 200, origin: 'merge', details: { review_policy: pullReviewPolicy(repo, pull), head_ref: pull.headRef, base_ref: pull.baseRef, merge_sha: outcome.sha, merge_method: mergeMethod, expected_head_sha: expectedHeadSha ?? null } });
       sendJson(res, 200, payload);
       return true;
     }
@@ -1929,10 +1933,11 @@ const REVIEW_EVENT_TO_STATE: Record<string, ReviewState> = {
 
 export function reviewJson(store: Store, repo: RepoRec, review: PullReviewRec, origin: string): Record<string, unknown> {
   const login = store.login();
+  const id = reviewerId(review.author, repo.pulls.get(review.pullNumber)?.author ?? login);
   return {
     id: review.id,
     node_id: nodeId('PullRequestReview', repo.id * 100000 + review.id),
-    user: { login: review.author, id: 1000, node_id: nodeId('User', 1000), type: 'User' },
+    user: { login: review.author, id, node_id: nodeId('User', id), type: 'User' },
     body: review.body,
     state: review.state,
     commit_id: review.commitId,
@@ -1945,6 +1950,7 @@ export function reviewJson(store: Store, repo: RepoRec, review: PullReviewRec, o
 
 export function reviewCommentJson(store: Store, repo: RepoRec, comment: PullReviewCommentRec, origin: string): Record<string, unknown> {
   const login = store.login();
+  const id = reviewerId(comment.author, repo.pulls.get(comment.pullNumber)?.author ?? login);
   return {
     id: comment.id,
     node_id: nodeId('PullRequestReviewComment', repo.id * 100000 + comment.id),
@@ -1956,7 +1962,7 @@ export function reviewCommentJson(store: Store, repo: RepoRec, comment: PullRevi
     commit_id: comment.commitId,
     original_commit_id: comment.commitId,
     body: comment.body,
-    user: { login: comment.author, id: 1000, node_id: nodeId('User', 1000), type: 'User' },
+    user: { login: comment.author, id, node_id: nodeId('User', id), type: 'User' },
     in_reply_to_id: comment.inReplyToId,
     created_at: comment.createdAt,
     updated_at: comment.createdAt,
@@ -1966,31 +1972,31 @@ export function reviewCommentJson(store: Store, repo: RepoRec, comment: PullRevi
   };
 }
 
+export function pullReviewPolicy(repo: RepoRec, pull: { author: string; baseRef: string }) {
+  const rule = repo.branchProtections.get(pull.baseRef)?.requiredPullRequestReviews;
+  return { author: pull.author, required: rule?.requiredApprovingReviewCount ?? null, dismissStale: rule?.dismissStaleReviews ?? false };
+}
+
 export function evaluatePullReviews(
   repo: RepoRec,
-  pull: { number: number },
-): { approvalsCount: number; changesRequestedCount: number; latestByAuthor: Map<string, 'APPROVED' | 'CHANGES_REQUESTED'> } {
-  const reviews = [...repo.reviews.values()]
-    .filter((r) => r.pullNumber === pull.number)
-    .sort((a, b) => a.id - b.id);
-  const latestByAuthor = new Map<string, 'APPROVED' | 'CHANGES_REQUESTED'>();
-  for (const r of reviews) {
-    if (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED') {
-      latestByAuthor.set(r.author, r.state);
-    }
-  }
+  pull: { number: number; author: string; baseRef: string; headRef: string },
+): { approvalsCount: number; changesRequestedCount: number } {
+  const protection = repo.branchProtections.get(pull.baseRef)?.requiredPullRequestReviews;
+  const requiredHead = protection?.dismissStaleReviews ? repo.refs.get(branchRef(pull.headRef)) : undefined;
+  const decisions = activeReviewDecisions(pull.author,
+    [...repo.reviews.values()].filter((r) => r.pullNumber === pull.number), requiredHead);
   let approvalsCount = 0;
   let changesRequestedCount = 0;
-  for (const st of latestByAuthor.values()) {
-    if (st === 'APPROVED') approvalsCount += 1;
+  for (const review of decisions.values()) {
+    if (review.state === 'APPROVED') approvalsCount += 1;
     else changesRequestedCount += 1;
   }
-  return { approvalsCount, changesRequestedCount, latestByAuthor };
+  return { approvalsCount, changesRequestedCount };
 }
 
 export function pullReviewDecision(
   repo: RepoRec,
-  pull: { number: number; baseRef: string },
+  pull: { number: number; author: string; baseRef: string; headRef: string },
   requiredApprovingCount?: number,
 ): 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null {
   const required = requiredApprovingCount ?? (repo.branchProtections.get(pull.baseRef)?.requiredPullRequestReviews?.requiredApprovingReviewCount ?? 0);
@@ -2047,6 +2053,7 @@ export function submitPullReview(
   repo: RepoRec,
   pull: PullRec,
   input: { event: unknown; body?: unknown; comments?: unknown; author?: unknown },
+  actor: TraceActor,
 ): { review: PullReviewRec; comments: PullReviewCommentRec[] } | { error: string } {
   const event = typeof input.event === 'string' ? input.event : '';
   const state = REVIEW_EVENT_TO_STATE[event];
@@ -2063,7 +2070,12 @@ export function submitPullReview(
       parsedComments.push(parsed);
     }
   }
-  const author = typeof input.author === 'string' && input.author !== '' ? input.author : store.login();
+  const identity = resolveReviewIdentity(pull.author, input.author, actor, store.allowLocalReviewerOverrides);
+  if ('error' in identity) return identity;
+  const { author } = identity;
+  if (state !== 'COMMENTED' && !isIndependentReviewer(pull.author, identity)) {
+    return { error: state === 'APPROVED' ? 'Can not approve your own pull request' : 'Can not request changes on your own pull request' };
+  }
   const commitId = repo.refs.get(branchRef(pull.headRef)) ?? pull.headSha;
   const submittedAt = store.nowIso();
   const reviewId = repo.nextReviewId++;
@@ -2071,6 +2083,7 @@ export function submitPullReview(
     id: reviewId,
     pullNumber: pull.number,
     author,
+    actor: identity.actor,
     state,
     body,
     commitId,
@@ -2088,6 +2101,7 @@ export function submitPullReview(
     pull_number: pull.number,
     state: review.state,
     author: review.author,
+    actor: review.actor,
     commit_id: review.commitId,
   });
 
@@ -2156,10 +2170,13 @@ export function createPullReviewComment(
   repo: RepoRec,
   pull: PullRec,
   raw: Record<string, unknown>,
-): { comment: PullReviewCommentRec } | { error: string } {
+  actor: TraceActor,
+): { comment: PullReviewCommentRec; actor: TraceActor } | { error: string } {
   const body = typeof raw.body === 'string' ? raw.body : '';
   if (body === '') return { error: 'body is required' };
-  const author = typeof raw.author === 'string' && raw.author !== '' ? raw.author : store.login();
+  const identity = resolveReviewIdentity(pull.author, raw.author, actor, store.allowLocalReviewerOverrides);
+  if ('error' in identity) return identity;
+  const { author } = identity;
   const createdAt = store.nowIso();
   const replyRaw = raw.in_reply_to ?? raw.in_reply_to_id;
   let rec: PullReviewCommentRec;
@@ -2224,7 +2241,7 @@ export function createPullReviewComment(
     side: rec.side,
     ...(rec.inReplyToId !== null ? { in_reply_to_id: rec.inReplyToId } : {}),
   });
-  return { comment: rec };
+  return { comment: rec, actor: identity.actor };
 }
 
 export function checkRunJson(store: Store, repo: RepoRec, checkRun: CheckRunRec, origin: string): Record<string, unknown> {

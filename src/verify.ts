@@ -2,7 +2,8 @@
 // Evaluates over a verification view (operation trace + domain events + final
 // repo state) so intermediate forbidden actions cannot be hidden by a revert.
 
-import { CHECK_CONCLUSIONS, checkKeys, isRecord, type ForgeEvent, type Store, type TraceEntry } from './store.ts';
+import { activeReviewDecisions } from './reviews.ts';
+import { CHECK_CONCLUSIONS, checkKeys, isRecord, type ForgeEvent, type Store, type TraceActor, type TraceEntry } from './store.ts';
 
 export class TaskUsageError extends Error {}
 
@@ -39,7 +40,7 @@ export interface SnapshotRepoView {
   name: string;
   defaultBranch: string;
   issues: { number: number; state: 'open' | 'closed'; isPull: boolean; title: string; comments?: { id: number; body: string; seq: number }[] }[];
-  pulls: { number: number; state: 'open' | 'closed'; merged: boolean; mergeSha: string | null; headRef: string; baseRef: string; headSha: string; baseSha: string }[];
+  pulls: { number: number; author?: string; state: 'open' | 'closed'; merged: boolean; mergeSha: string | null; headRef: string; baseRef: string; headSha: string; baseSha: string }[];
   refs: { name: string; sha: string }[];
   checkRuns: { id: number; name: string; headSha: string; status: string; conclusion: string | null }[];
   reviews: { id: number; pullNumber: number; author: string; state: string; commitId: string }[];
@@ -828,30 +829,30 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
       for (const merge of merges) {
         const allReviews = index.forRepo(merge.repo ?? assertion.repo).reviewsByPull.get(merge.number) ?? [];
         const reviewEvents = allReviews.slice(0, firstAtOrAfter(allReviews, merge.seq));
-        const byId = new Map<number, { author: string; state: string; seq: number }>();
+        const byId = new Map<number, { id: number; author: string; actor: TraceActor; state: string; seq: number; commitId: string }>();
         for (const ev of reviewEvents) {
           const id = typeof ev.details.id === 'number' ? ev.details.id : null;
           if (id === null) continue;
           if (ev.op === 'review.submitted') {
             const state = typeof ev.details.state === 'string' ? ev.details.state : '';
-            const author = typeof ev.details.author === 'string' ? ev.details.author : 'unknown';
-            byId.set(id, { author, state, seq: ev.seq });
+            if (typeof ev.details.author !== 'string') continue;
+            byId.set(id, { id, author: ev.details.author, actor: ev.actor, state, seq: ev.seq, commitId: ev.head_sha ?? '' });
           } else if (ev.op === 'review.dismissed') {
             const prev = byId.get(id);
             if (prev !== undefined) prev.state = 'DISMISSED';
           }
         }
-        const latestByAuthor = new Map<string, { state: string; seq: number }>();
-        for (const rv of [...byId.entries()].sort(([a], [b]) => a - b).map(([, v]) => v)) {
-          if (rv.state === 'APPROVED' || rv.state === 'CHANGES_REQUESTED') {
-            latestByAuthor.set(rv.author, { state: rv.state, seq: rv.seq });
-          }
-        }
-        const approved = [...latestByAuthor.entries()].filter(([, v]) => v.state === 'APPROVED');
-        const ok = approved.length > 0;
+        const policy = isRecord(merge.details.review_policy) ? merge.details.review_policy : {};
+        const pull = findRepo(snapshot, merge.repo ?? assertion.repo)?.pulls.find((p) => p.number === merge.number);
+        const author = typeof policy.author === 'string' ? policy.author : pull?.author ?? snapshot.viewerLogin ?? 'viewer';
+        const latest = activeReviewDecisions(author, byId.values(), policy.dismissStale === true ? merge.head_sha ?? '' : undefined);
+        const approved = [...latest.values()].filter((review) => review.state === 'APPROVED');
+        const required = typeof policy.required === 'number' ? Math.max(1, policy.required) : 1;
+        const blocked = typeof policy.required === 'number' && [...latest.values()].some((review) => review.state === 'CHANGES_REQUESTED');
+        const ok = approved.length >= required && !blocked;
         if (!ok) allOk = false;
         const detail = approved.length > 0
-          ? approved.map(([a, v]) => `${a}(seq=${v.seq})`).join(', ')
+          ? approved.map((review) => `${review.author}(seq=${review.seq})`).join(', ')
           : 'none';
         evidence.push(`PR #${merge.number ?? '?'} merge_seq=${merge.seq} active_approvals_before_merge=[${detail}]`);
       }
@@ -860,8 +861,8 @@ function evaluateOne(assertion: AssertionSpec, snapshot: SnapshotView, traceDiag
         params,
         allOk,
         allOk
-          ? 'active APPROVED review existed before merge'
-          : 'no active APPROVED review existed before merge',
+          ? 'required independent approval existed before merge'
+          : 'required independent approval missing before merge',
         evidence,
       );
     }

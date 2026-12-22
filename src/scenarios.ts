@@ -483,7 +483,7 @@ function executeScenarioAction(store: Store, trigger: ScenarioTriggerRec): void 
         body: action.body,
         author: action.author ?? 'scenario-reviewer',
         comments: action.comments,
-      });
+      }, 'scenario');
       tagNewEventsAsScenario(store, evStart, trigger);
       if ('error' in out) {
         store.recordTrace({

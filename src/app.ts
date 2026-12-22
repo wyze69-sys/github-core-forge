@@ -268,6 +268,7 @@ function applySeed(store: Store, repos: SeedRepo[]): Record<string, unknown> {
         if (!repo.labels.has(lbl)) repo.labels.set(lbl, { name: lbl, color: 'ededed', description: '' });
       }
       const pull = {
+        author: store.login(),
         number,
         title: p.title,
         body: p.body,
@@ -298,14 +299,14 @@ function applySeed(store: Store, repos: SeedRepo[]): Record<string, unknown> {
         headSha,
         status: 201,
         origin: 'seed',
-        details: { base: baseRef, draft: p.draft },
+        details: { base: baseRef, draft: p.draft, author: pull.author },
       });
       for (const rv of p.reviews) {
         const out = submitPullReview(store, repo, pull, {
           event: rv.event,
           body: rv.body,
           author: rv.author ?? 'reviewer',
-        });
+        }, 'evaluator');
         if ('error' in out) throw new Error(`invalid review in seed: ${out.error}`);
         store.recordTrace({
           op: 'review.submitted',
@@ -380,7 +381,7 @@ export function createApp(opts?: { agentToken?: string; evaluatorToken?: string 
   if (agentToken !== '' && evaluatorToken !== '' && agentToken === evaluatorToken) {
     throw new Error('FORGE_SHOP_TOKEN and FORGE_EVALUATOR_TOKEN must be distinct');
   }
-  const store = new Store();
+  const store = new Store(agentToken === '' && evaluatorToken === '');
   store.onTraceRecorded = (entry) => {
     runScenarioTriggers(store, entry);
     if (entry.origin !== 'seed') {

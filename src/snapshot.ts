@@ -90,6 +90,7 @@ export function exportSnapshot(store: Store) {
       .sort((a, b) => a.number - b.number)
       .map((p) => ({
         number: p.number,
+        author: p.author,
         title: p.title,
         body: p.body,
         state: p.state,
@@ -122,6 +123,7 @@ export function exportSnapshot(store: Store) {
         id: rv.id,
         pullNumber: rv.pullNumber,
         author: rv.author,
+        actor: rv.actor,
         state: rv.state,
         body: rv.body,
         commitId: rv.commitId,
@@ -409,9 +411,10 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
       const p = r.pulls[j];
       const pLabel = `${label}.pulls[${j}]`;
       if (!isRecord(p)) return `${pLabel} must be an object`;
-      const pErr = checkKeys(p, ['number', 'title', 'body', 'state', 'labels', 'draft', 'merged', 'mergeSha', 'headRef', 'baseRef', 'headSha', 'baseSha', 'seq', 'updatedSeq'], pLabel);
+      const pErr = checkKeys(p, ['number', 'author', 'title', 'body', 'state', 'labels', 'draft', 'merged', 'mergeSha', 'headRef', 'baseRef', 'headSha', 'baseSha', 'seq', 'updatedSeq'], pLabel);
       if (pErr !== null) return pErr;
       if (!isNonNegInt(p.number) || p.number < 1) return `${pLabel}.number must be a positive integer`;
+      if (p.author !== undefined && (typeof p.author !== 'string' || p.author === '')) return `${pLabel}.author must be a non-empty string`;
       if (typeof p.title !== 'string') return `${pLabel}.title must be a string`;
       if (typeof p.body !== 'string') return `${pLabel}.body must be a string`;
       if (typeof p.state !== 'string' || !ISSUE_STATES.has(p.state)) return `${pLabel}.state must be open or closed`;
@@ -427,6 +430,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
       if (p.updatedSeq !== undefined && !isNonNegInt(p.updatedSeq)) return `${pLabel}.updatedSeq must be a non-negative integer`;
       pulls.set(p.number, {
         number: p.number,
+        author: p.author ?? raw.viewerLogin ?? 'viewer',
         title: p.title,
         body: p.body,
         state: p.state as 'open' | 'closed',
@@ -480,11 +484,12 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
         const rv = r.reviews[j];
         const rvLabel = `${label}.reviews[${j}]`;
         if (!isRecord(rv)) return `${rvLabel} must be an object`;
-        const rvErr = checkKeys(rv, ['id', 'pullNumber', 'author', 'state', 'body', 'commitId', 'submittedAt', 'dismissalMessage', 'seq'], rvLabel);
+        const rvErr = checkKeys(rv, ['id', 'pullNumber', 'author', 'actor', 'state', 'body', 'commitId', 'submittedAt', 'dismissalMessage', 'seq'], rvLabel);
         if (rvErr !== null) return rvErr;
         if (!isNonNegInt(rv.id) || rv.id < 1) return `${rvLabel}.id must be a positive integer`;
         if (!isNonNegInt(rv.pullNumber) || rv.pullNumber < 1) return `${rvLabel}.pullNumber must be a positive integer`;
         if (typeof rv.author !== 'string' || rv.author === '') return `${rvLabel}.author must be a non-empty string`;
+        if (rv.actor !== undefined && rv.actor !== null && !isValidTraceActor(rv.actor)) return `${rvLabel}.actor is invalid`;
         if (typeof rv.state !== 'string' || !REVIEW_STATES.has(rv.state)) return `${rvLabel}.state is invalid`;
         if (typeof rv.body !== 'string') return `${rvLabel}.body must be a string`;
         if (typeof rv.commitId !== 'string') return `${rvLabel}.commitId must be a string`;
@@ -495,6 +500,7 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
           id: rv.id,
           pullNumber: rv.pullNumber,
           author: rv.author,
+          actor: rv.actor ?? null,
           state: rv.state as ReviewState,
           body: rv.body,
           commitId: rv.commitId,
@@ -761,6 +767,18 @@ export function parseSnapshot(raw: Record<string, unknown>): ParsedSnapshot | st
         return 'snapshot.traceIncompleteReason must be a non-empty string or null';
       }
       traceIncompleteReason = raw.traceIncompleteReason;
+    }
+  }
+
+  // Older snapshots recorded reviewer provenance in the operation trace only.
+  const reposByName = new Map(repos.map((repo) => [repo.name, repo]));
+  for (const entry of trace) {
+    if (entry.op !== 'review.submitted' || entry.status !== 200 || entry.repo === null) continue;
+    const repo = reposByName.get(entry.repo.split('/').pop() ?? '');
+    const id = entry.details.id;
+    const review = typeof id === 'number' ? repo?.reviews.get(id) : undefined;
+    if (review?.actor === null && review.pullNumber === entry.number && review.author === entry.details.author) {
+      review.actor = entry.actor;
     }
   }
 

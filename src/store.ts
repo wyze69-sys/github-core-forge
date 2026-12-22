@@ -228,6 +228,7 @@ export interface IssueRec {
 
 export interface PullRec {
   number: number;
+  author: string;
   title: string;
   body: string;
   state: 'open' | 'closed';
@@ -264,6 +265,7 @@ export interface PullReviewRec {
   id: number;
   pullNumber: number;
   author: string;
+  actor: TraceActor | null;
   state: ReviewState;
   body: string;
   commitId: string;
@@ -333,6 +335,12 @@ export interface RepoRec {
 const CLOCK_BASE_MS = Date.UTC(2026, 0, 1, 0, 0, 0);
 
 export class Store {
+  readonly allowLocalReviewerOverrides: boolean;
+
+  constructor(allowLocalReviewerOverrides = false) {
+    this.allowLocalReviewerOverrides = allowLocalReviewerOverrides;
+  }
+
   repos: Map<string, RepoRec> = new Map();
   /** The adopted login of the token's owner; learned from the first owner-named request. */
   viewerLogin: string | null = null;

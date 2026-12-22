@@ -473,7 +473,7 @@ function executeActorAction(store: Store, rule: ActorRuleRec, event: ForgeEvent)
           body: action.body,
           author: action.author ?? rule.name,
           comments: action.comments,
-        });
+        }, actorId);
         tagNewEventsAsActor(store, evStart, rule, actorId);
         if ('error' in out) {
           store.recordTrace({
