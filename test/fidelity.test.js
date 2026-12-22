@@ -550,7 +550,7 @@ describe('fidelity fixes and sweep', () => {
       assert.deepEqual(mainLatest.parents.map((p) => p.sha), [sq1Sha]);
     }
 
-    // --- Rebase merge (diverged replay, determinism, fast-forward, conflict atomicity) ---
+    // --- Rebase merge (diverged and linear replay, determinism, conflict atomicity) ---
     const runRebaseScenario = async (name) => {
       const base = await setupRepo(name);
       const init = await putFile(base, 'shared.txt', 'base\n', 'init');
@@ -610,7 +610,7 @@ describe('fidelity fixes and sweep', () => {
     const r2 = await runRebaseScenario('mm-rebase');
     assert.equal(r2.mergedSha, r1.mergedSha);
 
-    // Fast-forward rebase (already based on base tip): does NOT rewrite SHAs.
+    // Rebase already based on the base tip still rewrites commit SHAs.
     await createBranch(r2.base, 'ff', r2.mergedSha);
     const ffTip = (await putFile(r2.base, 'ff.txt', 'ff\n', 'ff commit', 'ff')).commit.sha;
     const ffPr = await (await fetch(`${r2.base}/pulls`, {
@@ -623,11 +623,14 @@ describe('fidelity fixes and sweep', () => {
     }`, { id: ffPr.node_id });
     assert.equal(ffOut.errors, undefined);
     const ffPrAfter = await (await fetch(`${r2.base}/pulls/${ffPr.number}`)).json();
-    assert.equal(ffPrAfter.merge_commit_sha, ffTip);
-    assert.equal((await (await fetch(`${r2.base}/commits?sha=main`)).json())[0].sha, ffTip);
+    assert.notEqual(ffPrAfter.merge_commit_sha, ffTip);
+    const ffCommit = (await (await fetch(`${r2.base}/commits?sha=main`)).json())[0];
+    assert.equal(ffCommit.sha, ffPrAfter.merge_commit_sha);
+    assert.deepEqual(ffCommit.parents.map((p) => p.sha), [r2.mergedSha]);
+    assert.equal(ffPrAfter.head.sha, ffTip);
 
     // Rebase conflict on 2nd of 2 commits: 405 and ENTIRE snapshot unchanged.
-    await createBranch(r2.base, 'rconf', ffTip);
+    await createBranch(r2.base, 'rconf', ffCommit.sha);
     const sharedSha = (await (await fetch(`${r2.base}/contents/shared.txt`)).json()).sha;
     await fetch(`${r2.base}/contents/shared.txt`, {
       method: 'PUT',
