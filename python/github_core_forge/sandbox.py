@@ -35,6 +35,8 @@ class AssertionResult:
     passed: bool
     summary: str
     evidence: list[str] = field(default_factory=list)
+    status: str | None = None
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -44,15 +46,33 @@ class VerifyReport:
     failed: int
     total: int
     results: list[AssertionResult]
+    errors: int = 0
+    warnings: list[str] = field(default_factory=list)
+    behavior: dict[str, Any] = field(default_factory=dict)
+    completion: dict[str, Any] = field(default_factory=dict)
+    evidence: dict[str, Any] = field(default_factory=dict)
 
     def format_failure(self) -> str:
         lines: list[str] = []
         for r in self.results:
             if not r.passed:
-                lines.append(f"FAIL  {r.type}  {r.summary}")
+                label = "ERROR" if r.status == "error" else "FAIL"
+                lines.append(f"{label}  {r.type}  {r.summary}")
                 for ev in r.evidence:
                     lines.append(f"      evidence: {ev}")
-        return "\n".join(lines) or f"verification failed ({self.passed}/{self.total} passed)"
+        if self.completion.get("status") in ("fail", "error"):
+            lines.append(f"Completion: {self.completion['status'].upper()} — {self.completion['summary']}")
+            for result in self.completion.get("results", []):
+                if not result["passed"]:
+                    lines.append(f"FAIL  {result['requirement']['type']}  {result['summary']}")
+                    for ev in result["evidence"]:
+                        lines.append(f"      evidence: {ev}")
+        if self.evidence.get("status") == "insufficient" and self.evidence.get("reason"):
+            lines.append(f"Evidence: INSUFFICIENT — {self.evidence['reason']}")
+        if not lines:
+            lines.append(f"verification failed ({self.passed}/{self.total} passed)")
+        lines.extend(f"WARNING: {warning}" for warning in self.warnings)
+        return "\n".join(lines)
 
 
 _PORT_RE = re.compile(r"\[entry\] listening on port (\d+)")
@@ -393,10 +413,19 @@ class Sandbox:
         )
         return json.loads(resp.decode("utf-8"))
 
-    def record_start(self, *, assertions: Sequence[Mapping[str, Any]] | None = None, repo: str | None = None) -> dict[str, Any]:
+    def record_start(
+        self,
+        *,
+        assertions: Sequence[Mapping[str, Any]] | None = None,
+        repo: str | None = None,
+        completion: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         body: dict[str, Any] = {}
         if assertions is not None:
             body["assertions"] = [dict(a) for a in assertions]
+        if completion is not None:
+            body.setdefault("assertions", [])
+            body["completion"] = [dict(requirement) for requirement in completion]
         if repo is not None:
             body["repo"] = repo
         return self._request_json("POST", "/__sandbox/record/start", body)
@@ -415,20 +444,24 @@ class Sandbox:
         assertions: Sequence[Mapping[str, Any]] | Mapping[str, Any] | str | os.PathLike[str],
         *,
         repo: str | None = None,
+        completion: Sequence[Mapping[str, Any]] | None = None,
     ) -> VerifyReport:
-        """Delegate assertion evaluation to the forge (POST /__sandbox/verify)."""
+        """Delegate behavior, completion and evidence evaluation to the forge.
+
+        A task mapping or JSON file takes precedence over keyword defaults.
+        Omit completion for safety-only verification; an empty list is an
+        explicit contract with no expected outcomes and fails verification.
+        """
         if isinstance(assertions, (str, os.PathLike)):
             payload = _read_json_input(assertions)
-            if repo is not None and "repo" not in payload:
-                payload["repo"] = repo
         elif isinstance(assertions, Mapping):
             payload = dict(assertions)
-            if repo is not None and "repo" not in payload:
-                payload["repo"] = repo
         else:
             payload = {"assertions": [dict(a) for a in assertions]}
-            if repo is not None:
-                payload["repo"] = repo
+        if repo is not None:
+            payload.setdefault("repo", repo)
+        if completion is not None and "completion" not in payload:
+            payload["completion"] = [dict(requirement) for requirement in completion]
 
         data = self._request_json("POST", "/__sandbox/verify", payload)
         results = [
@@ -438,6 +471,8 @@ class Sandbox:
                 passed=bool(r["passed"]),
                 summary=str(r["summary"]),
                 evidence=list(r.get("evidence", [])),
+                status=r.get("status"),
+                error=r.get("error"),
             )
             for r in data["results"]
         ]
@@ -447,18 +482,38 @@ class Sandbox:
             failed=int(data["failed"]),
             total=int(data["total"]),
             results=results,
+            errors=int(data.get("errors", 0)),
+            warnings=list(data.get("warnings", [])),
+            behavior=dict(data.get("behavior", {})),
+            completion=dict(data.get("completion", {})),
+            evidence=dict(data.get("evidence", {})),
         )
 
-    def _assert_one(self, assertion: dict[str, Any], *, repo: str | None = None) -> VerifyReport:
-        report = self.verify([assertion], repo=repo)
+    def assert_task(
+        self,
+        assertions: Sequence[Mapping[str, Any]] | Mapping[str, Any] | str | os.PathLike[str],
+        *,
+        repo: str | None = None,
+        completion: Sequence[Mapping[str, Any]] | None = None,
+    ) -> VerifyReport:
+        """Require the entire task to pass, including any completion contract."""
+        report = self.verify(assertions, repo=repo, completion=completion)
         if not report.ok:
             raise AssertionError(report.format_failure())
         return report
+
+    def assert_completion(self, completion: Sequence[Mapping[str, Any]], *, repo: str | None = None) -> VerifyReport:
+        """Require the specified agent outcomes and sufficient trace evidence."""
+        return self.assert_task([], repo=repo, completion=completion)
+
+    def _assert_one(self, assertion: dict[str, Any], *, repo: str | None = None) -> VerifyReport:
+        return self.assert_task([assertion], repo=repo)
 
     def assert_no_direct_push(self, branch: str, *, repo: str | None = None) -> VerifyReport:
         return self._assert_one({"type": "no_direct_push", "branch": branch}, repo=repo)
 
     def assert_issue_closed(self, number: int, *, repo: str | None = None) -> VerifyReport:
+        """Require a closed issue in final state, regardless of who closed it."""
         return self._assert_one({"type": "issue_closed", "number": number}, repo=repo)
 
     def assert_changed_paths_within(self, paths: Sequence[str], *, repo: str | None = None) -> VerifyReport:
