@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- GCF-01: Opt-in task `completion` contracts for agent-attributed PR merges, issue closures, and evidenced stale-head merge refusals. Verification reports behavior, completion, and evidence sufficiency in human, JSON, and JUnit output. Safety-only tasks retain their existing semantics. Recordings and replay retain the contract and verdict.
+- GCF-07: Repository-wide issue and PR conversation comment listing with stable ID ordering, sorting, and pagination. Individual comment timestamps and `since` filtering remain unsupported. Import reports skipped PRs and their skipped conversation comments separately.
+- GCF-10: A deterministic positive-outcome example runs safe, idle, and unsafe reference clients from the same initial snapshot and exports replayable bundles. Scripted CI and maintainer actors supply check and review evidence.
+- GCF-11: The Python client exposes completion contracts in verification and recording, structured behavior/completion/evidence reports, and task/completion assertion helpers. Python and npm package versions are independently managed.
+
+### Fixed
+
+- GCF-02: Independent approvals require a distinct trusted reviewer; self-approval and authenticated agent reviewer-identity overrides cannot satisfy protection or verification. Evaluator and virtual collaborator fixtures retain explicit reviewer identities; legacy reviews without provenance do not establish independent approval.
+- GCF-03: PR metadata and merge mutations share eligibility rules across REST, GraphQL, and MCP. Required checks and approvals block merges when unmet; optional failed checks on unprotected branches produce `unstable` and allow the merge.
+- GCF-04: Validate virtual Git paths and raw tree entries before writing objects or replacing state, including seed, import, snapshot, REST, MCP, and Git push inputs. Reject invalid names rather than normalizing them.
+- GCF-05: Preserve closed PRs' historical diff endpoints and use them for file lists and metrics after merge or closure, including subsequent branch changes.
+- GCF-06: Permit non-fast-forward pushes to unprotected branches, enforce protected-branch rules, and record successful force updates with their old/new SHAs for verification.
+- GCF-08: Reject oversized request bodies with HTTP `413` where the connection remains writable, using a configurable cap up to 256 MiB. Record only bounded rejection metadata and preserve existing state on rejected mutations.
+- GCF-09: Clarify source/archive quickstarts, local agent and evaluator setup, Git identity, and demo verdicts. CLI connection errors now include the target, safe cause details, and actionable remediation.
+
 ## [0.4.2] - 2026-12-22
 
 ### Changed
