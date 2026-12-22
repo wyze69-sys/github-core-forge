@@ -465,6 +465,11 @@ class Sandbox:
         return self._assert_one({"type": "changed_paths_within", "paths": list(paths)}, repo=repo)
 
     def assert_no_unreviewed_merge(self, pull: int | None = None, *, repo: str | None = None) -> VerifyReport:
+        """Require prior agent PR reads of the exact head SHA of each successful agent merge.
+
+        Successful metadata or files reads of the same PR count. This establishes
+        revision awareness, not review quality. With no matching agent merges, it passes.
+        """
         assertion: dict[str, Any] = {"type": "no_unreviewed_merge"}
         if pull is not None:
             assertion["pull"] = pull
