@@ -166,7 +166,7 @@ export interface ScenarioBundleEntry {
   installed_at_start: boolean;
 }
 
-export type RecordedOpKind = 'rest' | 'graphql' | 'mcp' | 'git' | 'scenario_install' | 'scenario_action';
+export type RecordedOpKind = 'rest' | 'graphql' | 'mcp' | 'git' | 'scenario_install' | 'scenario_clear' | 'scenario_action' | 'actors_install' | 'actors_clear';
 
 export interface RecordedOperation {
   seq: number;

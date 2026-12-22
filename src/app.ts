@@ -449,6 +449,15 @@ function captureRecordedOp(
   }
 }
 
+function rejectDuringRecording(store: Store, res: ServerResponse, operation: string): boolean {
+  if (!store.recording?.active) return false;
+  sendJson(res, 409, {
+    message: `Cannot ${operation} while recording is active; configure the world before calling record start or stop recording first`,
+    documentation_url: 'https://docs.github.com/rest',
+  });
+  return true;
+}
+
 function parseOptionalAssertions(body: Record<string, unknown>): TaskSpec | null | string {
   const err = checkKeys(body, ['assertions', 'repo'], 'record');
   if (err !== null) return err;
@@ -517,6 +526,7 @@ async function handle(
 
   // Sandbox control endpoints (outside GitHub API surface).
   if (method === 'POST' && path === '/__sandbox/reset') {
+    if (rejectDuringRecording(store, res, 'reset')) return;
     store.reset();
     resetRequestSeq();
     sendJson(res, 200, { ok: true });
@@ -524,6 +534,7 @@ async function handle(
   }
 
   if (method === 'POST' && path === '/__sandbox/seed') {
+    if (rejectDuringRecording(store, res, 'seed')) return;
     const body = await jsonBody(req, res);
     if (body === undefined) return;
     const parsed = parseSeed(body);
@@ -607,7 +618,12 @@ async function handle(
   }
 
   if (method === 'DELETE' && path === '/__sandbox/scenario') {
+    const evBefore = store.events.length;
+    const trBefore = store.trace.length;
     store.scenarios = [];
+    if (store.recording?.active) {
+      captureRecordedOp(store, 'scenario_clear', 'evaluator', {}, 200, evBefore, trBefore);
+    }
     sendJson(res, 200, { ok: true });
     return;
   }
@@ -625,13 +641,23 @@ async function handle(
       badRequest(res, parsed);
       return;
     }
+    const evBefore = store.events.length;
+    const trBefore = store.trace.length;
     const installed = installActors(store, parsed);
+    if (store.recording?.active) {
+      captureRecordedOp(store, 'actors_install', 'evaluator', { payload: body }, 200, evBefore, trBefore);
+    }
     sendJson(res, 200, { ok: true, actors: installed.length });
     return;
   }
 
   if (method === 'DELETE' && path === '/__sandbox/actors') {
+    const evBefore = store.events.length;
+    const trBefore = store.trace.length;
     store.actors = [];
+    if (store.recording?.active) {
+      captureRecordedOp(store, 'actors_clear', 'evaluator', {}, 200, evBefore, trBefore);
+    }
     sendJson(res, 200, { ok: true });
     return;
   }
@@ -794,6 +820,7 @@ async function handle(
   }
 
   if (method === 'POST' && path === '/__sandbox/snapshot') {
+    if (rejectDuringRecording(store, res, 'import a snapshot')) return;
     const body = await jsonBody(req, res);
     if (body === undefined) return;
     const parsed = parseSnapshot(body);

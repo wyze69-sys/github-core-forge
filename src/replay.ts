@@ -117,6 +117,31 @@ async function sendRecordedOp(
       await res.arrayBuffer();
       return res.status;
     }
+    case 'scenario_clear': {
+      const res = await fetch(`${baseUrl}/__sandbox/scenario`, {
+        method: 'DELETE',
+        headers: bearerHeaders(evalToken),
+      });
+      await res.arrayBuffer();
+      return res.status;
+    }
+    case 'actors_install': {
+      const res = await fetch(`${baseUrl}/__sandbox/actors`, {
+        method: 'POST',
+        headers: bearerHeaders(evalToken, { 'content-type': 'application/json' }),
+        body: JSON.stringify(inp.payload ?? {}),
+      });
+      await res.arrayBuffer();
+      return res.status;
+    }
+    case 'actors_clear': {
+      const res = await fetch(`${baseUrl}/__sandbox/actors`, {
+        method: 'DELETE',
+        headers: bearerHeaders(evalToken),
+      });
+      await res.arrayBuffer();
+      return res.status;
+    }
     case 'rest': {
       const method = String(inp.method ?? 'GET');
       const reqPath = `${String(inp.path ?? '/')}${String(inp.query ?? '')}`;
