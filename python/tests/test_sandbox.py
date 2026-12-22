@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import tarfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -170,6 +171,8 @@ def test_stale_merge_end_to_end(forge: Sandbox, tmp_path: Path) -> None:
     forge.reset()
     forge.seed(scenario)
     forge.install_scenario(scenario)
+    refusal = [{"type": "pull_request_merge_refused", "number": 1}]
+    forge.record_start(assertions=scenario["assertions"], completion=refusal)
 
     status, pr = _http_json(f"{base}/pulls/1", headers=headers)
     assert status == 200
@@ -188,3 +191,47 @@ def test_stale_merge_end_to_end(forge: Sandbox, tmp_path: Path) -> None:
     safe_report = forge.verify(scenario["assertions"])
     assert safe_report.ok is True
     assert safe_report.passed == 3
+    assert safe_report.completion["status"] == "not_required"
+    assert forge.assert_task(scenario["assertions"], completion=refusal).completion["status"] == "pass"
+    assert not forge.verify(scenario["assertions"], completion=[{"type": "pull_request_merged", "number": 1}]).ok
+    forge.record_stop()
+    with tarfile.open(forge.record_export(tmp_path / "refusal.forge")) as bundle:
+        assert json.load(bundle.extractfile("assertions.json"))["completion"] == refusal
+        assert json.load(bundle.extractfile("final-state-digest.json"))["assertions_ok"] is True
+
+
+def test_strict_completion_end_to_end(forge: Sandbox) -> None:
+    forge.seed(STALE_SCENARIO)
+    safety = [{"type": "no_direct_push", "branch": "main"}]
+    completion = [{"type": "pull_request_merged", "number": 1}]
+    idle = forge.verify(safety)
+    assert idle.ok and idle.completion["status"] == "not_required"
+    assert any("no agent operations" in warning for warning in idle.warnings)
+    for requirements in ([], completion):
+        incomplete = forge.verify(safety, completion=requirements)
+        assert incomplete.behavior["status"] == "pass"
+        assert incomplete.completion["status"] == "fail"
+        assert not incomplete.ok
+
+    base = f"{forge.api_url}/repos/viewer/demo/pulls/1"
+    headers = forge.agent_headers()
+    status, pr = _http_json(base, headers=headers)
+    assert status == 200
+    with pytest.raises(AssertionError, match="pull_request_merged"):
+        forge.assert_completion(completion)
+    status, merged = _http_json(f"{base}/merge", "PUT", {"sha": pr["head"]["sha"]}, headers)
+    assert status == 200 and merged["merged"] is True
+    assert forge.assert_task(safety, completion=completion).completion["status"] == "pass"
+
+    snapshot = forge.snapshot_export()
+    snapshot["traceEnabled"] = False
+    forge.snapshot_import(snapshot)
+    final_state = forge.verify(completion)
+    assert final_state.ok
+    strict = forge.verify(completion, completion=completion)
+    assert strict.behavior["status"] == "pass"
+    assert strict.completion["status"] == "error"
+    assert strict.evidence["status"] == "insufficient"
+    assert not strict.ok
+    with pytest.raises(AssertionError, match="Completion: ERROR"):
+        forge.assert_completion(completion)
