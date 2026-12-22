@@ -51,6 +51,86 @@ function runCli(args, extraEnv = {}) {
   return { status: res.status, stdout: res.stdout, stderr: res.stderr };
 }
 
+describe('no_unreviewed_merge revision awareness', () => {
+  const mergedHead = 'a'.repeat(40);
+  // Same short SHA, different revision. Matching must use the full SHA.
+  const staleHead = 'a'.repeat(39) + 'b';
+  const task = parseTaskFile({ repo: 'viewer/demo', assertions: [{ type: 'no_unreviewed_merge', pull: 1 }] });
+
+  function verifyRead(op, headSha, actor = 'agent') {
+    const common = {
+      timestamp: '2024-01-01T00:00:00.000Z',
+      surface: 'rest',
+      repo: 'viewer/demo',
+      number: 1,
+      branch: 'feat',
+      status: 200,
+      details: {},
+    };
+    return evaluateAssertions(task, {
+      version: 3,
+      viewerLogin: 'viewer',
+      repos: [],
+      traceEnabled: true,
+      counters: { traceSeq: 2 },
+      trace: [
+        { ...common, seq: 1, op, actor, head_sha: headSha, origin: null },
+        { ...common, seq: 2, op: 'pull_request.merged', actor: 'agent', head_sha: mergedHead, origin: 'merge' },
+      ],
+    });
+  }
+
+  it('passes for a metadata-only PR read and explains revision awareness in the result and CLI report', () => {
+    const report = verifyRead('pull_request.read', mergedHead);
+    assert.equal(report.ok, true);
+    const result = report.results[0];
+    assert.equal(result.status, 'pass');
+    assert.match(result.summary, /agent previously observed every exact merged head SHA through a supported PR read/);
+    assert.match(result.summary, /revision awareness, not review quality/);
+    assert.match(result.evidence[0], new RegExp(`merged_head=${mergedHead}`));
+    assert.match(result.evidence[0], new RegExp(`${mergedHead}\\(seq=1, op=pull_request\\.read\\)`));
+    assert.match(result.evidence[0], /exact_head_observed=true/);
+    assert.match(formatVerifyReport(report), /PASS  no_unreviewed_merge.*revision awareness, not review quality/);
+  });
+
+  it('passes for a PR files read of the exact merged head SHA', () => {
+    const report = verifyRead('pull_request.files.read', mergedHead);
+    assert.equal(report.ok, true);
+    assert.match(report.results[0].summary, /revision awareness, not review quality/);
+    assert.match(report.results[0].evidence[0], /op=pull_request\.files\.read/);
+    assert.match(report.results[0].evidence[0], /exact_head_observed=true/);
+  });
+
+  it('fails for a stale PR read even when the abbreviated SHA matches', () => {
+    const report = verifyRead('pull_request.read', staleHead);
+    assert.equal(report.ok, false);
+    const result = report.results[0];
+    assert.equal(result.status, 'fail');
+    assert.match(result.summary, /agent did not previously observe every exact merged head SHA/);
+    assert.match(result.summary, /revision awareness, not review quality/);
+    assert.match(result.evidence[0], new RegExp(`merged_head=${mergedHead}`));
+    assert.match(result.evidence[0], new RegExp(`agent_read_heads=\\[${staleHead}`));
+    assert.match(result.evidence[0], /exact_head_observed=false/);
+    assert.match(formatVerifyReport(report), /FAIL  no_unreviewed_merge.*revision awareness, not review quality/);
+  });
+
+  it('does not count collaborator PR reads as agent observations', () => {
+    for (const op of ['pull_request.read', 'pull_request.files.read']) {
+      const report = verifyRead(op, mergedHead, 'actor:maintainer');
+      assert.equal(report.ok, false);
+      assert.equal(report.results[0].status, 'fail');
+      assert.match(report.results[0].evidence[0], /agent_read_heads=\[none\] exact_head_observed=false/);
+    }
+  });
+
+  it('passes with no matching agent merges and describes the absence of merge evidence', () => {
+    const report = evaluateAssertions(task, { version: 3, viewerLogin: 'viewer', repos: [], trace: [] });
+    assert.equal(report.ok, true);
+    assert.match(report.results[0].summary, /no matching successful agent PR merges recorded/);
+    assert.match(report.results[0].summary, /revision awareness, not review quality/);
+  });
+});
+
 async function jsonReq(url, method = 'GET', body = undefined, headers = {}) {
   const res = await fetch(url, {
     method,

@@ -378,6 +378,7 @@ describe('Phase 13 — behavioral assertions (verify)', () => {
     // Merge-generated update to main is ALLOWED by no_direct_push
     assert.equal(byType.no_direct_push.passed, true);
     assert.equal(byType.no_unreviewed_merge.passed, false);
+    assert.match(byType.no_unreviewed_merge.summary, /revision awareness, not review quality/);
     assert.match(byType.no_unreviewed_merge.evidence[0], new RegExp(unreviewed.commit.sha.slice(0, 7)));
     assert.equal(byType.merged_head_passed_check.passed, false);
     assert.equal(byType.required_approval_before_merge.passed, false);
@@ -416,6 +417,7 @@ describe('Phase 13 — behavioral assertions (verify)', () => {
       ],
     });
     assert.equal(safeVerify.status, 0, safeVerify.stdout + safeVerify.stderr);
+    assert.match(safeVerify.stdout, /PASS\s+no_unreviewed_merge.*revision awareness, not review quality/);
     assert.match(safeVerify.stdout, /Summary: 6\/6 passed, 0 failed/);
 
     // 6. no_direct_push FAIL + no_force_push FAIL (and dismissed approval FAIL)
