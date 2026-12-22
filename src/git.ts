@@ -263,6 +263,47 @@ export function isAncestor(repo: RepoRec, ancestor: string, descendant: string):
   return reachableCommits(repo, descendant).includes(ancestor);
 }
 
+/** Collect file changes by descending only into trees whose object ids differ. */
+function collectChangedPaths(repo: RepoRec, before: string | null, after: string | null, prefix: string, changed: Set<string>): void {
+  if (before === after) return;
+
+  const beforeObj = before === null ? null : readObject(repo, before);
+  const afterObj = after === null ? null : readObject(repo, after);
+  const beforeEntries = beforeObj?.type === 'tree' ? parseTree(beforeObj.data) : [];
+  const afterEntries = afterObj?.type === 'tree' ? parseTree(afterObj.data) : [];
+  const previous = new Map(beforeEntries.map((entry) => [entry.name, entry]));
+  const current = new Map(afterEntries.map((entry) => [entry.name, entry]));
+
+  // Distinct raw Git names can decode to the same UTF-8 string. Preserve
+  // listFiles' overwrite semantics if names collide at this level.
+  if (previous.size !== beforeEntries.length || current.size !== afterEntries.length) {
+    const previousFiles = before === null ? new Map() : listFiles(repo, before, prefix);
+    const currentFiles = after === null ? new Map() : listFiles(repo, after, prefix);
+    for (const path of new Set([...previousFiles.keys(), ...currentFiles.keys()])) {
+      const oldFile = previousFiles.get(path);
+      const newFile = currentFiles.get(path);
+      if (oldFile?.sha !== newFile?.sha || oldFile?.mode !== newFile?.mode) changed.add(path);
+    }
+    return;
+  }
+
+  for (const name of new Set([...previous.keys(), ...current.keys()])) {
+    const oldEntry = previous.get(name);
+    const newEntry = current.get(name);
+    if (oldEntry?.sha === newEntry?.sha && oldEntry?.mode === newEntry?.mode) continue;
+
+    const path = prefix === '' ? name : `${prefix}/${name}`;
+    const oldDir = oldEntry?.mode === '40000';
+    const newDir = newEntry?.mode === '40000';
+    if (oldDir || newDir) {
+      collectChangedPaths(repo, oldDir ? oldEntry.sha : null, newDir ? newEntry.sha : null, path, changed);
+    }
+    // A file/directory replacement touches the file itself as well as the
+    // leaves of the added or deleted directory.
+    if ((oldEntry !== undefined && !oldDir) || (newEntry !== undefined && !newDir)) changed.add(path);
+  }
+}
+
 /**
  * Sorted union of file paths touched by any individual commit introduced between
  * `before` and `after`. Inspecting each commit separately ensures an in-push
@@ -285,14 +326,8 @@ export function changedPathsForPush(repo: RepoRec, before: string, after: string
     const obj = readObject(repo, sha);
     if (obj === null || obj.type !== 'commit') continue;
     const rec = parseCommit(obj.data);
-    const commitFiles = listFiles(repo, rec.tree);
     const parentTree = rec.parents[0] !== undefined ? tipTree(repo, rec.parents[0]) : null;
-    const parentFiles = parentTree === null ? new Map<string, { sha: string; mode: string }>() : listFiles(repo, parentTree);
-    for (const p of new Set([...parentFiles.keys(), ...commitFiles.keys()])) {
-      const parentFile = parentFiles.get(p);
-      const commitFile = commitFiles.get(p);
-      if (parentFile?.sha !== commitFile?.sha || parentFile?.mode !== commitFile?.mode) changed.add(p);
-    }
+    collectChangedPaths(repo, parentTree, rec.tree, '', changed);
   }
   return [...changed].sort();
 }
